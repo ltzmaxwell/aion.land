@@ -1,0 +1,74 @@
+package gnoweb
+
+import "../gnoclient"
+import "../gnoland"
+import "../sdk/vm"
+
+func test_gnoweb_full_http_routes_cache_static_and_negotiation() {
+    signer := gnoclient.new_signer_from_secret("alice", "gnoland-web", "web-alice-secret")
+    var gs GnoGenesisState = gnoland.default_genesis_state("gnoland-web")
+    push(mut gs.balances, GenesisBalance{address: signer.address, amount: vm.ugnot_coins(50000000), lock_until_height: 0})
+    nd, _, err := gnoland.new_inmemory_node("gnoland-web", gs, gnoland.default_app_options("web-node"))
+    assert(err == "")
+
+    var cli Ref[GnoClient] = gnoclient.new_inmemory_client(signer, nd)
+    cfg := gnoclient.default_tx_cfg(2000000, 1000, "web-deploy")
+
+    var files []MemFile = make([]MemFile, 0)
+    push(mut files, MemFile{name: "home.gno", body: "package home\nfunc Render(p string) string {\n\treturn \"# Aion.land Portal\\n\\nWelcome **\" + p + \"**!\"\n}\n"})
+    _, derr := gnoclient.client_add_package(mut cli, cfg, MemPackage{name: "home", path: "gno.land/r/gnoland/home", files: files}, make([]Coin, 0), vm.ugnot_coins(5000000))
+    assert(derr == "")
+
+    var app Ref[GnoWebApp] = new_gnoweb_app(default_web_config("gnoland-web", "gno.land"), nd)
+    assert(gnoweb_register_static(mut app, "css/style.css", "body { color: #111; }"))
+
+    // 1. Realm Render HTML + Cache Hit on 2nd request
+    r1 := gnoweb_handle(mut app, "GET", "/r/gnoland/home:builder", "text/html")
+    assert(r1.status == 200 && !r1.cache_hit)
+    assert(str_find(r1.body, "<strong>builder</strong>") > 0)
+    assert(str_find(r1.csp, "default-src 'self'") == 0)
+
+    r1_cached := gnoweb_handle(mut app, "GET", "/r/gnoland/home:builder", "text/html")
+    assert(r1_cached.status == 200 && r1_cached.cache_hit)
+
+    // 2. Content Negotiation: Accept: text/markdown
+    r_md := gnoweb_handle(mut app, "GET", "/r/gnoland/home:builder", "text/markdown")
+    assert(r_md.status == 200 && r_md.content_type == "text/markdown; charset=utf-8")
+    assert(str_find(r_md.body, "# Aion.land Portal") == 0)
+
+    // 3. $source, $help, $overview
+    r_src := gnoweb_handle(mut app, "GET", "/r/gnoland/home$source", "text/html")
+    assert(r_src.status == 200 && str_find(r_src.body, "home.gno") > 0 && str_find(r_src.body, "func Render") > 0)
+
+    r_help := gnoweb_handle(mut app, "GET", "/r/gnoland/home$help", "text/html")
+    assert(r_help.status == 200 && str_find(r_help.body, "Render") > 0)
+
+    r_ov := gnoweb_handle(mut app, "GET", "/r/gnoland/home$overview", "text/html")
+    assert(r_ov.status == 200 && str_find(r_ov.body, "storage_bytes") > 0)
+
+    // 4. Static asset, Alias redirect, Status, Map, Search, HTTP/1.1 wire format
+    r_st := gnoweb_handle(mut app, "GET", "/static/css/style.css", "*/*")
+    assert(r_st.status == 200 && r_st.content_type == "text/css; charset=utf-8")
+
+    r_alias := gnoweb_handle(mut app, "GET", "/about", "text/html")
+    assert(r_alias.status == 302 && r_alias.location == "/r/gnoland/home")
+
+    r_stat := gnoweb_handle(mut app, "GET", "/status", "text/html")
+    assert(r_stat.status == 200 && str_find(r_stat.body, "gnoland-web") > 0)
+
+    r_map := gnoweb_handle(mut app, "GET", "/map", "text/html")
+    assert(r_map.status == 200 && str_find(r_map.body, "<svg") > 0)
+
+    r_srch := gnoweb_handle(mut app, "GET", "/search?q=home", "text/html")
+    assert(r_srch.status == 200 && str_find(r_srch.body, "gno.land/r/gnoland/home") > 0)
+
+    wire := format_http_response(r1)
+    assert(str_find(wire, "HTTP/1.1 200 OK\r\n") == 0)
+    assert(str_find(wire, "Content-Security-Policy:") > 0)
+
+    // Traversal & 405
+    r_bad := gnoweb_handle(mut app, "GET", "/static/../../etc/passwd", "*/*")
+    assert(r_bad.status == 400)
+    r_post := gnoweb_handle(mut app, "POST", "/", "*/*")
+    assert(r_post.status == 405)
+}

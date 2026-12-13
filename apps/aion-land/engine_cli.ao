@@ -1,0 +1,143 @@
+package main
+
+import "std/encoding"
+import "realms/vault"
+import "realms/bank"
+import "realms/boards"
+
+// aion.land deterministic tx execution & append-only log replay verification.
+// Format of each tx line in txlog:
+//   mint|<addr>|<amt>
+//   transfer|<from>|<to>|<amt>
+//   post|<author>|<id>|<fee>|<body>
+
+func split_field(s str, idx i64) str {
+    var cur str = s
+    var i i64 = 0
+    for i < idx {
+        p := str_find(cur, "|")
+        if p < 0 {
+            return ""
+        }
+        cur = str_slice(cur, p + 1, len(cur))
+        i++
+    }
+    p := str_find(cur, "|")
+    if p < 0 {
+        return cur
+    }
+    return str_slice(cur, 0, p)
+}
+
+func apply_tx(mut balances Map[str, i64], mut posts Map[str, str], line str) i64 {
+    kind := split_field(line, 0)
+    if kind == "mint" {
+        addr := split_field(line, 1)
+        amt := str_to_i64(split_field(line, 2))
+        if amt >= 0 {
+            bank.mint(mut balances, addr, amt)
+            return 100
+        }
+        return 0
+    }
+    if kind == "transfer" {
+        from := split_field(line, 1)
+        to := split_field(line, 2)
+        amt := str_to_i64(split_field(line, 3))
+        if amt >= 0 {
+            bank.transfer(mut balances, from, to, amt)
+            return 100
+        }
+        return 0
+    }
+    if kind == "post" {
+        author := split_field(line, 1)
+        id := split_field(line, 2)
+        fee := str_to_i64(split_field(line, 3))
+        body := split_field(line, 4)
+        if fee >= 0 {
+            boards.create_post(mut posts, mut balances, author, "treasury", id, body, fee)
+            return 100
+        }
+        return 0
+    }
+    return 0
+}
+
+func compute_root(balances Map[str, i64], posts Map[str, str]) str {
+    jb := encoding.json_map_i64(balances)
+    jp := encoding.json_map_str(posts)
+    return sha256_hex(jb + "|" + jp)
+}
+
+func replay_log(log_path str, mut balances Map[str, i64], mut posts Map[str, str]) i64 {
+    raw := file_read_text(log_path)
+    var gas i64 = 0
+    var rem str = raw
+    for len(rem) > 0 {
+        nl := str_find(rem, "\n")
+        var line str = rem
+        if nl < 0 {
+            rem = ""
+        } else {
+            line = str_slice(rem, 0, nl)
+            rem = str_slice(rem, nl + 1, len(rem))
+        }
+        if len(line) > 0 {
+            gas += apply_tx(mut balances, mut posts, line)
+        }
+    }
+    return gas
+}
+
+func main() i64 {
+    if args_len() < 2 {
+        print_str("usage: engine_cli <txlog.txt>\n")
+        return 1
+    }
+    log_path := args_get(1)
+
+    // 1. Live execution across r/bank, r/boards (cross-realm fee), and r/vault.
+    var live_bal = make(Map[str, i64])
+    var live_posts = make(Map[str, str])
+    var txs = make([]str, 0)
+    push(mut txs, "mint|alice|1000")
+    push(mut txs, "mint|bob|200")
+    push(mut txs, "transfer|alice|bob|150")
+    push(mut txs, "post|alice|p1|25|welcome to aion.land")
+    push(mut txs, "post|bob|p2|25|zero-gc verified realms")
+
+    var gas i64 = 0
+    var i i64 = 0
+    for i < len(txs) {
+        tx := txs[i]
+        gas += apply_tx(mut live_bal, mut live_posts, tx)
+        file_append_line(log_path, tx)
+        i++
+    }
+    live_root := compute_root(live_bal, live_posts)
+
+    // Verify r/vault proof-carrying struct state transitions.
+    var v = Vault{balance: 100, limit: 500}
+    vault.deposit(mut v, 150)
+    vault.withdraw(mut v, 80)
+
+    // 2. Replay append-only tx log from clean state and compare SHA-256 state roots.
+    var rep_bal = make(Map[str, i64])
+    var rep_posts = make(Map[str, str])
+    replay_log(log_path, mut rep_bal, mut rep_posts)
+    replay_root := compute_root(rep_bal, rep_posts)
+
+    print_str("live_root=")
+    print_str(live_root)
+    print_str("\nreplay_root=")
+    print_str(replay_root)
+    print_str("\nvault_balance=")
+    print_i64(v.balance)
+    print_str("\ngas_used=")
+    print_i64(gas)
+    print_str("\n")
+    print_str(bank.render(rep_bal))
+    print_str(boards.render(rep_posts))
+    return 0
+}

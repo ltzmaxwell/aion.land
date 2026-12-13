@@ -1,0 +1,263 @@
+package main
+
+import "std/http"
+import "std/encoding"
+import "std/ml"
+import "realms/vault"
+import "realms/bank"
+import "realms/boards"
+import "realms/ai"
+
+// aion.land — Full Vertical Slice Node & `aionweb` Server in Pure Aion v0.2:
+//   aion_land <port|--pipe> <txlog.txt> <model.safetensors> <cert_dir>
+//
+// Unites:
+//   #1 Verified realms (r/bank, r/boards, r/vault) with deterministic SHA-256 state roots & replay
+//   #2 Zero-GC HTTP/1.1 `aionweb` server (`std/http`) with per-request `region req_arena`
+//   #3 On-node BF16 Transformer inference realm (`r/ai` via `packages/nn`)
+
+func split_field(s str, idx i64) str {
+    var cur str = s
+    var i i64 = 0
+    for i < idx {
+        p := str_find(cur, "|")
+        if p < 0 {
+            return ""
+        }
+        cur = str_slice(cur, p + 1, len(cur))
+        i++
+    }
+    p := str_find(cur, "|")
+    if p < 0 {
+        return cur
+    }
+    return str_slice(cur, 0, p)
+}
+
+func apply_tx(
+    mut balances Map[str, i64],
+    mut posts Map[str, str],
+    mut v Vault,
+    line str,
+) i64 {
+    kind := split_field(line, 0)
+    if kind == "mint" {
+        addr := split_field(line, 1)
+        amt := str_to_i64(split_field(line, 2))
+        if amt >= 0 {
+            bank.mint(mut balances, addr, amt)
+            return 1
+        }
+        return 0
+    }
+    if kind == "transfer" {
+        from := split_field(line, 1)
+        to := split_field(line, 2)
+        amt := str_to_i64(split_field(line, 3))
+        if amt >= 0 {
+            return bank.transfer(mut balances, from, to, amt)
+        }
+        return 0
+    }
+    if kind == "post" {
+        author := split_field(line, 1)
+        id := split_field(line, 2)
+        fee := str_to_i64(split_field(line, 3))
+        body := split_field(line, 4)
+        if fee >= 0 {
+            return boards.create_post(mut posts, mut balances, author, "treasury", id, body, fee)
+        }
+        return 0
+    }
+    if kind == "vault_deposit" {
+        amt := str_to_i64(split_field(line, 1))
+        if v.balance >= 0 && amt >= 0 && v.balance + amt <= v.limit {
+            vault.deposit(mut v, amt)
+            return 1
+        }
+        return 0
+    }
+    if kind == "vault_withdraw" {
+        amt := str_to_i64(split_field(line, 1))
+        if amt >= 0 && v.balance >= amt {
+            vault.withdraw(mut v, amt)
+            return 1
+        }
+        return 0
+    }
+    return 0
+}
+
+func compute_state_root(balances Map[str, i64], posts Map[str, str], v Vault) str {
+    jb := encoding.json_map_i64(balances)
+    jp := encoding.json_map_str(posts)
+    return sha256_hex(jb + "|" + jp + "|" + i64_to_str(v.balance))
+}
+
+func replay_persisted(
+    log_path str,
+    mut balances Map[str, i64],
+    mut posts Map[str, str],
+    mut v Vault,
+) i64 {
+    if file_exists(log_path) == 0 {
+        return 0
+    }
+    raw := file_read_text(log_path)
+    var count i64 = 0
+    var rem str = raw
+    for len(rem) > 0 {
+        nl := str_find(rem, "\n")
+        var line str = rem
+        if nl < 0 {
+            rem = ""
+        } else {
+            line = str_slice(rem, 0, nl)
+            rem = str_slice(rem, nl + 1, len(rem))
+        }
+        if len(line) > 0 {
+            ok := apply_tx(mut balances, mut posts, mut v, line)
+            if ok == 1 {
+                count++
+            }
+        }
+    }
+    return count
+}
+
+func render_home(root str, tx_count i64, cert_dir str) str {
+    v_cert := file_read_text(cert_dir + "/vault.cert.json")
+    var badge str = "unverified"
+    if str_find(v_cert, "\"proven\"") >= 0 {
+        badge = "proven"
+    }
+    return "<!doctype html><html><head><title>aion.land</title></head><body>" +
+        "<h1>aion.land — Verified Zero-GC Realms</h1>" +
+        "<p>State Root: <code>" + root + "</code> | Txs: " + i64_to_str(tx_count) +
+        " | Proof Certs: <strong>" + badge + "</strong></p>" +
+        "<ul>" +
+        "<li><a href=\"/r/bank\">/r/bank</a> (deterministic ledger)</li>" +
+        "<li><a href=\"/r/boards\">/r/boards</a> (cross-realm fee board)</li>" +
+        "<li><a href=\"/r/vault\">/r/vault</a> (proof-carrying treasury)</li>" +
+        "<li><a href=\"/r/ai?prompt=to_be_or_not\">/r/ai</a> (BF16 Transformer inference)</li>" +
+        "</ul><footer>Built on <a href=\"https://gno.land\" rel=\"noopener noreferrer\">gno.land</a></footer></body></html>"
+}
+
+func main() i64 {
+    if args_len() < 5 {
+        print_str("usage: aion_land <port|--pipe> <txlog.txt> <model.safetensors> <cert_dir>\n")
+        return 1
+    }
+    var pipe_mode i64 = 0
+    var port i64 = 8888
+    if str_eq(args_get(1), "--pipe") == 1 {
+        pipe_mode = 1
+    } else {
+        port = str_to_i64(args_get(1))
+    }
+    txlog := args_get(2)
+    ckpt := args_get(3)
+    cert_dir := args_get(4)
+
+    var balances = make(Map[str, i64])
+    var posts = make(Map[str, str])
+    var v = Vault{balance: 100, limit: 500}
+    var tx_count i64 = replay_persisted(txlog, mut balances, mut posts, mut v)
+
+    var lfd i64 = -1
+    if pipe_mode == 0 {
+        lfd = tcp_listen(port)
+        if lfd < 0 {
+            print_str("error: failed to bind port\n")
+            return 1
+        }
+        bound := tcp_port(lfd)
+        print_str("listening=127.0.0.1:")
+        print_i64(bound)
+        print_str("\n")
+        flush_stdout()
+    }
+
+    var running i64 = 1
+    for running == 1 {
+        var rfd i64 = 0
+        var wfd i64 = 1
+        if pipe_mode == 0 {
+            cfd := tcp_accept(lfd)
+            if cfd < 0 {
+                running = 0
+            }
+            rfd = cfd
+            wfd = cfd
+        }
+        if running == 1 {
+            region req_arena {
+                raw := tcp_read(rfd, 65536)
+                if len(raw) == 0 {
+                    running = 0
+                } else {
+                    method := http.parse_method(raw)
+                    target := http.parse_target(raw)
+                    path := http.parse_path(target)
+                    query := http.parse_query(target)
+                    body := http.parse_body(raw)
+
+                    var resp str = ""
+                    if method == "GET" && path == "/" {
+                        root := compute_state_root(balances, posts, v)
+                        resp = http.response(200, "text/html; charset=utf-8", render_home(root, tx_count, cert_dir))
+                    } else if method == "GET" && path == "/state" {
+                        root := compute_state_root(balances, posts, v)
+                        jb := "{\"state_root\":\"" + root + "\",\"tx_count\":" + i64_to_str(tx_count) +
+                            ",\"vault_balance\":" + i64_to_str(v.balance) +
+                            ",\"bank\":" + encoding.json_map_i64(balances) +
+                            ",\"posts\":" + encoding.json_map_str(posts) + "}"
+                        resp = http.response(200, "application/json", jb)
+                    } else if method == "GET" && path == "/r/bank" {
+                        md := bank.render(balances)
+                        resp = http.response(200, "text/plain; charset=utf-8", md)
+                    } else if method == "GET" && path == "/r/boards" {
+                        md := boards.render(posts)
+                        resp = http.response(200, "text/plain; charset=utf-8", md)
+                    } else if method == "GET" && path == "/r/vault" {
+                        md := "# r/vault\nbalance=" + i64_to_str(v.balance) + " limit=" + i64_to_str(v.limit) + "\n"
+                        resp = http.response(200, "text/plain; charset=utf-8", md)
+                    } else if method == "GET" && path == "/r/ai" {
+                        var pr str = map_get(query, "prompt")
+                        if len(pr) == 0 {
+                            pr = "to_be_or_not"
+                        }
+                        gen := ai.infer(ckpt, pr, 24)
+                        jb := "{\"realm\":\"r/ai\",\"prompt\":\"" + encoding.json_escape(pr) +
+                            "\",\"generated\":\"" + encoding.json_escape(gen) + "\"}"
+                        resp = http.response(200, "application/json", jb)
+                    } else if method == "POST" && path == "/tx" {
+                        ok := apply_tx(mut balances, mut posts, mut v, body)
+                        if ok == 1 {
+                            file_append_line(txlog, body)
+                            tx_count++
+                            root := compute_state_root(balances, posts, v)
+                            jb := "{\"ok\":true,\"tx_count\":" + i64_to_str(tx_count) + ",\"state_root\":\"" + root + "\"}"
+                            resp = http.response(200, "application/json", jb)
+                        } else {
+                            resp = http.response(400, "application/json", "{\"ok\":false,\"error\":\"tx_rejected\"}")
+                        }
+                    } else if method == "POST" && path == "/shutdown" {
+                        resp = http.response(200, "application/json", "{\"status\":\"bye\"}")
+                        running = 0
+                    } else {
+                        resp = http.response(404, "application/json", "{\"error\":\"not_found\"}")
+                    }
+                    tcp_write(wfd, resp)
+                }
+                if pipe_mode == 0 {
+                    tcp_close(rfd)
+                }
+            }
+        }
+    }
+    if pipe_mode == 0 {
+        tcp_close(lfd)
+    }
+    return 0
+}

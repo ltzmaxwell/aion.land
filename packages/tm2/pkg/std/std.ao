@@ -1,0 +1,840 @@
+package std
+
+import "../crypto"
+import "../overflow"
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/std
+// (Coin, Coins, Denom validation & RealmDenom, GasPrice with 128-bit cross-mul,
+//  Fee, Signature, Tx, SignDoc, BaseAccount, KVPair / KI64Pair).
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `coin_add_amount_safe` / `coin_sub_amount_safe`: overflow/underflow-free non-negative coin arithmetic
+// - `coin_transfer_conserves`: proves sender non-negative, recipient no-overflow, and exact supply conservation
+// - `gas_wanted_valid`: enforces 0 <= gas_wanted <= MAX_GAS_WANTED (2^60 - 1)
+// - `gas_price_operands_valid`: enforces strictly positive gas denominators (prevents cross-mul sign-flip bug)
+// - `account_seq_next`: enforces overflow-safe strict monotonic sequence replay protection
+// - `denom_len_valid` / `coin_expr_len_valid` / `coins_count_valid`: unbilled pre-ante DoS bounds
+
+const MAX_I64              i64 = 9223372036854775807
+const MAX_GAS_WANTED       i64 = 1152921504606846975 // (1 << 60) - 1
+const PKG_PATH_LIMIT       i64 = 256
+const MAX_BASE_DENOM_LEN   i64 = 16
+const MAX_DENOM_LENGTH     i64 = 274 // 1 + 256 + 1 + 16
+const MAX_COIN_EXPR_LEN    i64 = 294 // MAX_DENOM_LENGTH + 20
+const MAX_COINS_COUNT      i64 = 256
+
+type Coin struct {
+    denom  str
+    amount i64
+}
+
+type GasPrice struct {
+    gas   i64
+    price Coin
+}
+
+type Fee struct {
+    gas_wanted i64
+    gas_fee    Coin
+}
+
+type Signature struct {
+    pub_key   PubKeyEd25519
+    signature []u8
+}
+
+type MsgData struct {
+    type_url str
+    signers  []Address
+    payload  []u8
+}
+
+type Tx struct {
+    msgs       []MsgData
+    fee        Fee
+    signatures []Signature
+    memo       str
+}
+
+type SignDoc struct {
+    chain_id       str
+    account_number i64
+    sequence       i64
+    fee            Fee
+    msgs           []MsgData
+    memo           str
+}
+
+type BaseAccount struct {
+    address        Address
+    coins          []Coin
+    pub_key        PubKeyEd25519
+    has_pub_key    bool
+    account_number i64
+    sequence       i64
+}
+
+type KVPair struct {
+    key   []u8
+    value []u8
+}
+
+type KI64Pair struct {
+    key   []u8
+    value i64
+}
+
+// =========================================================================
+// 1. Formally Verified Financial, Gas & Replay-Protection Kernels (nopanic)
+// =========================================================================
+
+// Overflow-safe non-negative coin addition with exact sum postcondition.
+func coin_add_amount_safe(a i64, b i64) (i64, bool)
+    nopanic
+    requires a >= 0
+    requires b >= 0
+    ensures r1 ==> (r0 >= a && r0 >= b && r0 == a + b)
+    ensures r1 ==> (a <= MAX_I64 - b)
+{
+    if a > MAX_I64 - b {
+        return 0, false
+    }
+    s := a + b
+    proof_assert(s >= a && s >= b && s == a + b)
+    return s, true
+}
+
+// Underflow-safe non-negative coin subtraction with exact conservation postcondition.
+func coin_sub_amount_safe(a i64, b i64) (i64, bool)
+    nopanic
+    requires a >= 0
+    requires b >= 0
+    ensures r1 ==> (r0 >= 0 && r0 == a - b && r0 + b == a)
+    ensures (a < b) ==> !r1
+{
+    if a < b {
+        return 0, false
+    }
+    d := a - b
+    proof_assert(d >= 0 && d + b == a)
+    return d, true
+}
+
+// Atomic transfer conservation theorem: proves non-negativity, no recipient overflow, and exact supply conservation.
+func coin_transfer_conserves(from_bal i64, to_bal i64, amt i64) (i64, i64, bool)
+    nopanic
+    requires from_bal >= 0
+    requires to_bal >= 0
+    requires amt >= 0
+    ensures r2 ==> (r0 >= 0 && r1 >= 0 && r0 == from_bal - amt && r1 == to_bal + amt && r0 + r1 == from_bal + to_bal)
+    ensures (from_bal < amt) ==> !r2
+    ensures r2 ==> (to_bal <= MAX_I64 - amt)
+{
+    if from_bal < amt {
+        return from_bal, to_bal, false
+    }
+    if to_bal > MAX_I64 - amt {
+        return from_bal, to_bal, false
+    }
+    new_from := from_bal - amt
+    new_to := to_bal + amt
+    proof_assert(new_from >= 0 && new_to >= 0)
+    proof_assert(new_from + new_to == from_bal + to_bal)
+    return new_from, new_to, true
+}
+
+// GasWanted cap invariant matching tm2/pkg/std/tx.go (`maxGasWanted = (1 << 60) - 1`).
+func gas_wanted_valid(gas i64) bool
+    nopanic
+    ensures result ==> (gas >= 0 && gas <= MAX_GAS_WANTED)
+    ensures (gas < 0) ==> !result
+    ensures (gas > MAX_GAS_WANTED) ==> !result
+{
+    if gas < 0 {
+        return false
+    }
+    if gas > MAX_GAS_WANTED {
+        return false
+    }
+    return true
+}
+
+// GasPrice cross-multiplication precondition guard: strictly positive gas denominators prevent sign-flip bypass.
+func gas_price_operands_valid(gas_a i64, price_a i64, gas_b i64, price_b i64) bool
+    nopanic
+    ensures result ==> (gas_a > 0 && gas_b > 0 && price_a >= 0 && price_b >= 0)
+    ensures (gas_a <= 0) ==> !result
+    ensures (gas_b <= 0) ==> !result
+    ensures (price_a < 0) ==> !result
+    ensures (price_b < 0) ==> !result
+{
+    if gas_a <= 0 {
+        return false
+    }
+    if gas_b <= 0 {
+        return false
+    }
+    if price_a < 0 {
+        return false
+    }
+    if price_b < 0 {
+        return false
+    }
+    return true
+}
+
+// Overflow-safe strict monotonic account sequence increment (replay protection).
+func account_seq_next(seq i64) (i64, bool)
+    nopanic
+    requires seq >= 0
+    ensures r1 ==> (r0 == seq + 1 && r0 > seq)
+    ensures (seq >= MAX_I64) ==> !r1
+{
+    if seq >= MAX_I64 {
+        return seq, false
+    }
+    ns := seq + 1
+    proof_assert(ns > seq)
+    return ns, true
+}
+
+func denom_len_valid(n i64) bool
+    nopanic
+    ensures result ==> (n >= 3 && n <= MAX_DENOM_LENGTH)
+    ensures (n < 3) ==> !result
+    ensures (n > MAX_DENOM_LENGTH) ==> !result
+{
+    if n < 3 {
+        return false
+    }
+    if n > MAX_DENOM_LENGTH {
+        return false
+    }
+    return true
+}
+
+func coin_expr_len_valid(n i64) bool
+    nopanic
+    ensures result ==> (n >= 1 && n <= MAX_COIN_EXPR_LEN)
+    ensures (n < 1) ==> !result
+    ensures (n > MAX_COIN_EXPR_LEN) ==> !result
+{
+    if n < 1 {
+        return false
+    }
+    if n > MAX_COIN_EXPR_LEN {
+        return false
+    }
+    return true
+}
+
+func coins_count_valid(n i64) bool
+    nopanic
+    ensures result ==> (n >= 0 && n <= MAX_COINS_COUNT)
+    ensures (n < 0) ==> !result
+    ensures (n > MAX_COINS_COUNT) ==> !result
+{
+    if n < 0 {
+        return false
+    }
+    if n > MAX_COINS_COUNT {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 2. Denom & RealmDenom Validation (1:1 coin.go Parity)
+// =========================================================================
+
+func is_valid_denom_bytes(denom str) bool {
+    n := len(denom)
+    if !denom_len_valid(n) {
+        return false
+    }
+    c0 := str_byte(denom, 0)
+    if !((c0 >= 97 && c0 <= 122) || c0 == 47) { // [a-z/]
+        return false
+    }
+    var i i64 = 1
+    for i < n {
+        c := str_byte(denom, i)
+        ok := (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 58 || c == 47 || c == 45
+        if !ok {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+func validate_denom(denom str) str {
+    if len(denom) > MAX_DENOM_LENGTH {
+        return "denom length exceeds limit 274"
+    }
+    if !is_valid_denom_bytes(denom) {
+        return "invalid denom: " + denom
+    }
+    return ""
+}
+
+func is_realm_denom(denom str) bool {
+    return len(denom) > 0 && str_byte(denom, 0) == 47
+}
+
+func parse_realm_denom(denom str) (str, str, str) {
+    if !is_realm_denom(denom) {
+        return "", "", "denom is not realm-qualified"
+    }
+    rest := str_slice(denom, 1, len(denom))
+    colon := str_find(rest, ":")
+    if colon < 0 {
+        return "", "", "realm denom has no base name"
+    }
+    pkg_path := str_slice(rest, 0, colon)
+    base := str_slice(rest, colon + 1, len(rest))
+    if len(pkg_path) > PKG_PATH_LIMIT {
+        return "", "", "denom package path exceeds 256 bytes"
+    }
+    if len(base) == 0 {
+        return "", "", "denom has an empty base name"
+    }
+    if len(base) > MAX_BASE_DENOM_LEN {
+        return "", "", "denom base name exceeds 16 bytes"
+    }
+    b0 := str_byte(base, 0)
+    if b0 < 97 || b0 > 122 {
+        return "", "", "denom base name must start with a-z"
+    }
+    var i i64 = 1
+    for i < len(base) {
+        c := str_byte(base, i)
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) {
+            return "", "", "denom base name must be [a-z][a-z0-9]*"
+        }
+        i++
+    }
+    return pkg_path, base, ""
+}
+
+// =========================================================================
+// 3. Coin & Coins Operations (1:1 coin.go Parity)
+// =========================================================================
+
+func new_coin_safe(denom str, amount i64) (Coin, str) {
+    derr := validate_denom(denom)
+    if derr != "" {
+        return Coin{denom: "", amount: 0}, derr
+    }
+    if amount < 0 {
+        return Coin{denom: "", amount: 0}, "negative coin amount"
+    }
+    return Coin{denom: denom, amount: amount}, ""
+}
+
+func coin_is_valid(c Coin) bool {
+    return validate_denom(c.denom) == "" && c.amount >= 0
+}
+
+func coin_is_zero(c Coin) bool {
+    return c.amount == 0
+}
+
+func coin_to_string(c Coin) str {
+    if c.amount == 0 {
+        return ""
+    }
+    return i64_to_str(c.amount) + c.denom
+}
+
+func coin_add_safe(a Coin, b Coin) (Coin, str) {
+    if a.denom != b.denom {
+        return Coin{denom: "", amount: 0}, "invalid coin denominations"
+    }
+    if a.amount < 0 || b.amount < 0 {
+        return Coin{denom: "", amount: 0}, "negative coin amount"
+    }
+    s, ok := coin_add_amount_safe(a.amount, b.amount)
+    if !ok {
+        return Coin{denom: "", amount: 0}, "coin add overflow"
+    }
+    return new_coin_safe(a.denom, s)
+}
+
+func coin_sub_safe(a Coin, b Coin) (Coin, str) {
+    if a.denom != b.denom {
+        return Coin{denom: "", amount: 0}, "invalid coin denominations"
+    }
+    if a.amount < 0 || b.amount < 0 {
+        return Coin{denom: "", amount: 0}, "negative coin amount"
+    }
+    d, ok := coin_sub_amount_safe(a.amount, b.amount)
+    if !ok {
+        return Coin{denom: "", amount: 0}, "insufficient coin amount"
+    }
+    return new_coin_safe(a.denom, d)
+}
+
+func trim_ascii_space(s str) str {
+    n := len(s)
+    var lo i64 = 0
+    for lo < n {
+        c := str_byte(s, lo)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            lo++
+        } else {
+            break
+        }
+    }
+    var hi i64 = n
+    for hi > lo {
+        c := str_byte(s, hi - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            hi--
+        } else {
+            break
+        }
+    }
+    return str_slice(s, lo, hi)
+}
+
+func parse_nonneg_i64_checked(digits str) (i64, bool) {
+    n := len(digits)
+    if n == 0 {
+        return 0, false
+    }
+    var acc i64 = 0
+    var i i64 = 0
+    for i < n {
+        c := str_byte(digits, i)
+        if c < 48 || c > 57 {
+            return 0, false
+        }
+        d := c - 48
+        p, ok1 := overflow.mul_i64(acc, 10)
+        if !ok1 {
+            return 0, false
+        }
+        s, ok2 := overflow.add_i64(p, d)
+        if !ok2 {
+            return 0, false
+        }
+        acc = s
+        i++
+    }
+    return acc, true
+}
+
+func parse_coin(raw str) (Coin, str) {
+    s := trim_ascii_space(raw)
+    if !coin_expr_len_valid(len(s)) {
+        return Coin{denom: "", amount: 0}, "invalid coin expression length"
+    }
+    // Leading digits
+    var pos i64 = 0
+    for pos < len(s) {
+        c := str_byte(s, pos)
+        if c >= 48 && c <= 57 {
+            pos++
+        } else {
+            break
+        }
+    }
+    if pos == 0 {
+        return Coin{denom: "", amount: 0}, "invalid coin expression: missing amount"
+    }
+    amt_str := str_slice(s, 0, pos)
+    // Optional whitespace between amount and denom
+    for pos < len(s) {
+        c := str_byte(s, pos)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pos++
+        } else {
+            break
+        }
+    }
+    denom_str := str_slice(s, pos, len(s))
+    amt, ok := parse_nonneg_i64_checked(amt_str)
+    if !ok {
+        return Coin{denom: "", amount: 0}, "coin amount overflows int64"
+    }
+    return new_coin_safe(denom_str, amt)
+}
+
+func coins_sort(cs []Coin) []Coin {
+    var out []Coin = make([]Coin, 0)
+    var i i64 = 0
+    for i < len(cs) {
+        push(mut out, cs[i])
+        i++
+    }
+    i = 1
+    for i < len(out) {
+        cur := out[i]
+        var j i64 = i - 1
+        for j >= 0 && str_cmp(out[j].denom, cur.denom) > 0 {
+            out[j + 1] = out[j]
+            j--
+        }
+        out[j + 1] = cur
+        i++
+    }
+    return out
+}
+
+// Validates Coins canonical invariant: valid denoms, strictly positive amounts, strictly sorted & unique.
+func coins_validate(cs []Coin) str {
+    n := len(cs)
+    if !coins_count_valid(n) {
+        return "coin count exceeds limit 256"
+    }
+    var i i64 = 0
+    for i < n {
+        c := cs[i]
+        derr := validate_denom(c.denom)
+        if derr != "" {
+            return derr
+        }
+        if c.amount <= 0 {
+            return "coin amount is not positive"
+        }
+        if i > 0 {
+            cmp := str_cmp(cs[i - 1].denom, c.denom)
+            if cmp == 0 {
+                return "duplicate denomination: " + c.denom
+            }
+            if cmp > 0 {
+                return "denominations are not sorted"
+            }
+        }
+        i++
+    }
+    return ""
+}
+
+func coins_is_valid(cs []Coin) bool {
+    return coins_validate(cs) == ""
+}
+
+func coins_amount_of(cs []Coin, denom str) i64 {
+    var i i64 = 0
+    for i < len(cs) {
+        if cs[i].denom == denom {
+            return cs[i].amount
+        }
+        i++
+    }
+    return 0
+}
+
+func coins_add(a []Coin, b []Coin) ([]Coin, str) {
+    sa := coins_sort(a)
+    sb := coins_sort(b)
+    var out []Coin = make([]Coin, 0)
+    var ia i64 = 0
+    var ib i64 = 0
+    for ia < len(sa) && ib < len(sb) {
+        ca := sa[ia]
+        cb := sb[ib]
+        cmp := str_cmp(ca.denom, cb.denom)
+        if cmp < 0 {
+            if ca.amount > 0 {
+                push(mut out, ca)
+            }
+            ia++
+        } else if cmp > 0 {
+            if cb.amount > 0 {
+                push(mut out, cb)
+            }
+            ib++
+        } else {
+            sum_c, err := coin_add_safe(ca, cb)
+            if err != "" {
+                return make([]Coin, 0), err
+            }
+            if sum_c.amount > 0 {
+                push(mut out, sum_c)
+            }
+            ia++
+            ib++
+        }
+    }
+    for ia < len(sa) {
+        if sa[ia].amount > 0 {
+            push(mut out, sa[ia])
+        }
+        ia++
+    }
+    for ib < len(sb) {
+        if sb[ib].amount > 0 {
+            push(mut out, sb[ib])
+        }
+        ib++
+    }
+    verr := coins_validate(out)
+    if verr != "" {
+        return make([]Coin, 0), verr
+    }
+    return out, ""
+}
+
+func coins_sub(a []Coin, b []Coin) ([]Coin, str) {
+    sa := coins_sort(a)
+    sb := coins_sort(b)
+    var out []Coin = make([]Coin, 0)
+    var ia i64 = 0
+    var ib i64 = 0
+    for ia < len(sa) && ib < len(sb) {
+        ca := sa[ia]
+        cb := sb[ib]
+        cmp := str_cmp(ca.denom, cb.denom)
+        if cmp < 0 {
+            if ca.amount > 0 {
+                push(mut out, ca)
+            }
+            ia++
+        } else if cmp > 0 {
+            if cb.amount > 0 {
+                return make([]Coin, 0), "insufficient funds for denom: " + cb.denom
+            }
+            ib++
+        } else {
+            diff_c, err := coin_sub_safe(ca, cb)
+            if err != "" {
+                return make([]Coin, 0), err
+            }
+            if diff_c.amount > 0 {
+                push(mut out, diff_c)
+            }
+            ia++
+            ib++
+        }
+    }
+    for ia < len(sa) {
+        if sa[ia].amount > 0 {
+            push(mut out, sa[ia])
+        }
+        ia++
+    }
+    for ib < len(sb) {
+        if sb[ib].amount > 0 {
+            return make([]Coin, 0), "insufficient funds for denom: " + sb[ib].denom
+        }
+        ib++
+    }
+    return out, ""
+}
+
+func coins_is_all_gte(a []Coin, b []Coin) bool {
+    var i i64 = 0
+    for i < len(b) {
+        if coins_amount_of(a, b[i].denom) < b[i].amount {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+func coins_to_string(cs []Coin) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(cs) {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + coin_to_string(cs[i])
+        i++
+    }
+    return out
+}
+
+func parse_coins(raw str) ([]Coin, str) {
+    s := trim_ascii_space(raw)
+    if len(s) == 0 {
+        return make([]Coin, 0), ""
+    }
+    var out []Coin = make([]Coin, 0)
+    n := len(s)
+    var pos i64 = 0
+    for pos <= n {
+        if len(out) >= MAX_COINS_COUNT {
+            return make([]Coin, 0), "coin count exceeds limit 256"
+        }
+        var end i64 = pos
+        for end < n && str_byte(s, end) != 44 { // ','
+            end++
+        }
+        part := str_slice(s, pos, end)
+        c, err := parse_coin(part)
+        if err != "" {
+            return make([]Coin, 0), err
+        }
+        push(mut out, c)
+        if end == n {
+            break
+        }
+        pos = end + 1
+    }
+    sorted := coins_sort(out)
+    verr := coins_validate(sorted)
+    if verr != "" {
+        return make([]Coin, 0), verr
+    }
+    return sorted, ""
+}
+
+// =========================================================================
+// 4. GasPrice (Exact Overflow-Free 128-bit Cross-Multiplication)
+// =========================================================================
+
+// Exact 64x64 -> 128-bit unsigned product (hi, lo) for non-negative i64 values.
+func mul_u64_128(a u64, b u64) (u64, u64) {
+    mask32 := u64(4294967295)
+    alo := a & mask32
+    ahi := a >> u64(32)
+    blo := b & mask32
+    bhi := b >> u64(32)
+
+    p0 := u64(wrap_mul(i64(alo), i64(blo)))
+    p1 := u64(wrap_mul(i64(ahi), i64(blo)))
+    p2 := u64(wrap_mul(i64(alo), i64(bhi)))
+    p3 := u64(wrap_mul(i64(ahi), i64(bhi)))
+
+    mid1 := u64(wrap_add(i64(p0 >> u64(32)), i64(p1 & mask32)))
+    mid2 := u64(wrap_add(i64(mid1), i64(p2 & mask32)))
+
+    lo := (p0 & mask32) | ((mid2 & mask32) << u64(32))
+    hi1 := u64(wrap_add(i64(p3), i64(p1 >> u64(32))))
+    hi2 := u64(wrap_add(i64(hi1), i64(p2 >> u64(32))))
+    hi := u64(wrap_add(i64(hi2), i64(mid2 >> u64(32))))
+    return hi, lo
+}
+
+func parse_gas_price(s str) (GasPrice, str) {
+    zero := GasPrice{gas: 0, price: Coin{denom: "", amount: 0}}
+    slash := str_find(s, "/")
+    if slash < 0 {
+        return zero, "invalid gas price: missing '/'"
+    }
+    left := str_slice(s, 0, slash)
+    right := str_slice(s, slash + 1, len(s))
+    if str_find(right, "/") >= 0 {
+        return zero, "invalid gas price: multiple '/'"
+    }
+    price, err1 := parse_coin(left)
+    if err1 != "" {
+        return zero, "invalid gas price: " + err1
+    }
+    gas_c, err2 := parse_coin(right)
+    if err2 != "" {
+        return zero, "invalid gas price gas part: " + err2
+    }
+    if gas_c.denom != "gas" {
+        return zero, "invalid gas price denom (expected gas)"
+    }
+    if gas_c.amount <= 0 {
+        return zero, "invalid gas price gas amount (must be > 0)"
+    }
+    return GasPrice{gas: gas_c.amount, price: price}, ""
+}
+
+// Exact 1:1 GasPrice.IsGTE: checks gp.price/gp.gas >= gp_b.price/gp_b.gas using 128-bit cross-mul.
+func gas_price_is_gte(gp GasPrice, gp_b GasPrice) (bool, str) {
+    if gp.price.denom != gp_b.price.denom {
+        return false, "gas price denominations should be equal"
+    }
+    if !gas_price_operands_valid(gp.gas, gp.price.amount, gp_b.gas, gp_b.price.amount) {
+        return false, "invalid gas price operands (gas must be > 0, price >= 0)"
+    }
+    hi1, lo1 := mul_u64_128(u64(gp.price.amount), u64(gp_b.gas))
+    hi2, lo2 := mul_u64_128(u64(gp_b.price.amount), u64(gp.gas))
+    if hi1 > hi2 {
+        return true, ""
+    }
+    if hi1 < hi2 {
+        return false, ""
+    }
+    return lo1 >= lo2, ""
+}
+
+// =========================================================================
+// 5. Tx, Fee, Account & KVPair Helpers (1:1 tx.go + account.go + kvpair.go)
+// =========================================================================
+
+func tx_get_signers(tx Tx) []Address {
+    var seen Map[str, i64] = make(Map[str, i64])
+    var signers []Address = make([]Address, 0)
+    var i i64 = 0
+    for i < len(tx.msgs) {
+        m := tx.msgs[i]
+        var j i64 = 0
+        for j < len(m.signers) {
+            addr := m.signers[j]
+            key := crypto.address_to_bech32(addr)
+            if !map_has(seen, key) {
+                map_set(mut seen, key, 1)
+                push(mut signers, addr)
+            }
+            j++
+        }
+        i++
+    }
+    return signers
+}
+
+func tx_validate_basic(tx Tx) str {
+    if !gas_wanted_valid(tx.fee.gas_wanted) {
+        return "invalid gas_wanted supplied"
+    }
+    if !coin_is_valid(tx.fee.gas_fee) {
+        return "invalid fee amount provided"
+    }
+    if len(tx.signatures) == 0 {
+        return "no signers"
+    }
+    signers := tx_get_signers(tx)
+    if len(tx.signatures) != len(signers) {
+        return "wrong number of signers"
+    }
+    return ""
+}
+
+func account_increment_sequence(mut acc BaseAccount) str {
+    cur := acc.sequence
+    if cur < 0 {
+        return "negative account sequence"
+    }
+    ns, ok := account_seq_next(cur)
+    if !ok {
+        return "account sequence overflow"
+    }
+    acc.sequence = ns
+    return ""
+}
+
+func kvpairs_sort(kvs []KVPair) []KVPair {
+    var out []KVPair = make([]KVPair, 0)
+    var i i64 = 0
+    for i < len(kvs) {
+        push(mut out, kvs[i])
+        i++
+    }
+    i = 1
+    for i < len(out) {
+        cur := out[i]
+        var j i64 = i - 1
+        for j >= 0 {
+            kcmp := crypto.bytes_cmp(out[j].key, cur.key)
+            if kcmp > 0 || (kcmp == 0 && crypto.bytes_cmp(out[j].value, cur.value) > 0) {
+                out[j + 1] = out[j]
+                j--
+            } else {
+                break
+            }
+        }
+        out[j + 1] = cur
+        i++
+    }
+    return out
+}

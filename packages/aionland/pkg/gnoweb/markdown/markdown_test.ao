@@ -1,0 +1,22 @@
+package markdown
+
+func test_markdown_rendering_toc_alerts_and_xss_guard() {
+    md := "# Welcome to Aion.land\n\nHello **world** with `code` and [link](/r/demo/boards) and [bad](javascript:alert(1)).\n\n## Features\n- Fast\n- Verified\n\n> [!NOTE]\n> Pure zero-GC Aion\n\n```gno\nfunc Render(p string) string { return \"ok\" }\n```\n"
+    res := render_markdown(md)
+    assert(len(res.toc) == 2)
+    assert(res.toc[0].id == "welcome-to-aionland" && res.toc[0].level == 1)
+    assert(res.toc[1].id == "features" && res.toc[1].level == 2)
+    assert(str_find(res.html, "<h1 id=\"welcome-to-aionland\">") >= 0)
+    assert(str_find(res.html, "<strong>world</strong>") > 0)
+    assert(str_find(res.html, "<a href=\"/r/demo/boards\">link</a>") > 0)
+    // XSS link MUST NOT render href="javascript:..."
+    assert(str_find(res.html, "javascript:") < 0)
+    assert(str_find(res.html, "gno-alert-note") > 0)
+    assert(str_find(res.html, "data-lang=\"gno\"") > 0)
+    assert(str_find(res.description, "Hello") == 0)
+
+    assert(md_nest_depth_ok(10))
+    assert(!md_nest_depth_ok(100))
+    assert(md_heading_level_valid(3))
+    assert(!md_heading_level_valid(7))
+}

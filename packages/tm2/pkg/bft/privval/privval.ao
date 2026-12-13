@@ -1,0 +1,217 @@
+package privval
+
+import "../../crypto"
+import "../types"
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/bft/privval & privval/state
+// (FilePV / LastSignState with formally verified strict lexicographical (H, R, S)
+//  anti-double-signing monotonicity).
+
+const STEP_NONE      i64 = 0
+const STEP_PROPOSE   i64 = 1
+const STEP_PREVOTE   i64 = 2
+const STEP_PRECOMMIT i64 = 3
+
+const HRS_REJECT  i64 = 0
+const HRS_ADVANCE i64 = 1
+const HRS_SAME    i64 = 2
+
+type LastSignState struct {
+    height     i64
+    round      i64
+    step       i64
+    sign_bytes []u8
+    signature  []u8
+}
+
+type FilePV struct {
+    priv_key PrivKeyEd25519
+    pub_key  PubKeyEd25519
+    address  Address
+    state    LastSignState
+}
+
+// =========================================================================
+// 1. Formally Verified Anti-Double-Sign (H, R, S) Monotonicity Theorem (nopanic)
+// =========================================================================
+
+// Strictly compares (new_h, new_r, new_s) against (last_h, last_r, last_s):
+// - 0 (HRS_REJECT):  regression — MUST refuse to sign
+// - 1 (HRS_ADVANCE): strictly advanced — safe to sign new payload and update state
+// - 2 (HRS_SAME):    exact same HRS — MUST ONLY return cached signature if sign_bytes match
+func check_hrs_transition(last_h i64, last_r i64, last_s i64, new_h i64, new_r i64, new_s i64) i64
+    nopanic
+    requires last_h >= 0 && last_r >= 0 && last_s >= 0 && last_s <= 3
+    requires new_h >= 1 && new_r >= 0 && new_s >= 1 && new_s <= 3
+    ensures result >= 0 && result <= 2
+    ensures result == 1 ==> (new_h >= last_h)
+    ensures result == 2 ==> (new_h == last_h && new_r == last_r && new_s == last_s)
+    ensures (new_h > last_h) ==> result == 1
+    ensures (new_h == last_h && new_r > last_r) ==> result == 1
+    ensures (new_h == last_h && new_r == last_r && new_s > last_s) ==> result == 1
+{
+    if new_h < last_h {
+        proof_assert(new_h < last_h)
+        return 0
+    }
+    if new_h > last_h {
+        proof_assert(new_h > last_h)
+        return 1
+    }
+    if new_r < last_r {
+        proof_assert(new_h == last_h && new_r < last_r)
+        return 0
+    }
+    if new_r > last_r {
+        proof_assert(new_h == last_h && new_r > last_r)
+        return 1
+    }
+    if new_s < last_s {
+        proof_assert(new_h == last_h && new_r == last_r && new_s < last_s)
+        return 0
+    }
+    if new_s > last_s {
+        proof_assert(new_h == last_h && new_r == last_r && new_s > last_s)
+        return 1
+    }
+    proof_assert(new_h == last_h && new_r == last_r && new_s == last_s)
+    return 2
+}
+
+func vote_type_to_step(vtype i64) i64
+    nopanic
+    ensures (vtype == 1) ==> result == STEP_PREVOTE
+    ensures (vtype == 2) ==> result == STEP_PRECOMMIT
+    ensures (vtype < 1) ==> result == 0
+    ensures (vtype > 2) ==> result == 0
+{
+    if vtype == 1 {
+        return STEP_PREVOTE
+    }
+    if vtype == 2 {
+        return STEP_PRECOMMIT
+    }
+    return 0
+}
+
+// =========================================================================
+// 2. FilePV Operations (SignVote / SignProposal with Anti-Double-Sign Guard)
+// =========================================================================
+
+func new_file_pv(pv PrivKeyEd25519) Ref[FilePV] {
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    addr := crypto.ed25519_pubkey_address(pk)
+    return new(FilePV{
+        priv_key: pv,
+        pub_key: pk,
+        address: addr,
+        state: LastSignState{
+            height: 0,
+            round: 0,
+            step: STEP_NONE,
+            sign_bytes: make([]u8, 0),
+            signature: make([]u8, 0),
+        },
+    })
+}
+
+func new_file_pv_from_secret(secret []u8) Ref[FilePV] {
+    return new_file_pv(crypto.ed25519_gen_privkey_from_secret(secret))
+}
+
+func privval_sign_hrs(mut fpv Ref[FilePV], height i64, round i64, step i64, sign_bytes []u8) ([]u8, str) {
+    if is_nil(fpv) {
+        return make([]u8, 0), "nil FilePV"
+    }
+    if height < 1 {
+        return make([]u8, 0), "invalid HRS height"
+    }
+    if round < 0 {
+        return make([]u8, 0), "invalid HRS round"
+    }
+    if step < 1 {
+        return make([]u8, 0), "invalid HRS step"
+    }
+    if step > 3 {
+        return make([]u8, 0), "invalid HRS step"
+    }
+    lh := fpv.state.height
+    lr := fpv.state.round
+    ls := fpv.state.step
+    if lh < 0 {
+        return make([]u8, 0), "corrupted LastSignState"
+    }
+    if lr < 0 {
+        return make([]u8, 0), "corrupted LastSignState"
+    }
+    if ls < 0 {
+        return make([]u8, 0), "corrupted LastSignState"
+    }
+    if ls > 3 {
+        return make([]u8, 0), "corrupted LastSignState"
+    }
+    tr := check_hrs_transition(lh, lr, ls, height, round, step)
+    if tr == HRS_REJECT {
+        return make([]u8, 0), "refusing to sign: HRS regression (double-sign prevented)"
+    }
+    if tr == HRS_SAME {
+        if len(fpv.state.sign_bytes) == 0 || len(fpv.state.signature) == 0 {
+            return make([]u8, 0), "refusing to sign: missing cached SignBytes at same HRS"
+        }
+        if crypto.bytes_eq_ct(fpv.state.sign_bytes, sign_bytes) {
+            return fpv.state.signature, ""
+        }
+        return make([]u8, 0), "refusing to sign: conflicting data at same HRS (double-sign prevented)"
+    }
+    // Strictly advanced HRS -> sign and atomically advance LastSignState
+    sig, serr := crypto.ed25519_privkey_sign(fpv.priv_key, sign_bytes)
+    if serr != "" {
+        return make([]u8, 0), serr
+    }
+    fpv.state = LastSignState{
+        height: height,
+        round: round,
+        step: step,
+        sign_bytes: sign_bytes,
+        signature: sig,
+    }
+    return sig, ""
+}
+
+func privval_sign_vote(mut fpv Ref[FilePV], chain_id str, v Vote) (Vote, str) {
+    if is_nil(fpv) {
+        return v, "nil FilePV"
+    }
+    step := vote_type_to_step(v.vote_type)
+    if step == 0 {
+        return v, "unknown vote type"
+    }
+    sb, sberr := types.vote_sign_bytes(chain_id, v)
+    if sberr != "" {
+        return v, sberr
+    }
+    sig, err := privval_sign_hrs(mut fpv, v.height, v.round, step, sb)
+    if err != "" {
+        return v, err
+    }
+    var out Vote = v
+    out.signature = sig
+    return out, ""
+}
+
+func privval_sign_proposal(mut fpv Ref[FilePV], chain_id str, p Proposal) (Proposal, str) {
+    if is_nil(fpv) {
+        return p, "nil FilePV"
+    }
+    sb, sberr := types.proposal_sign_bytes(chain_id, p)
+    if sberr != "" {
+        return p, sberr
+    }
+    sig, err := privval_sign_hrs(mut fpv, p.height, p.round, STEP_PROPOSE, sb)
+    if err != "" {
+        return p, err
+    }
+    var out Proposal = p
+    out.signature = sig
+    return out, ""
+}

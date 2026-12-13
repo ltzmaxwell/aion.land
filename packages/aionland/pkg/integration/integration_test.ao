@@ -1,0 +1,109 @@
+package integration
+
+import "../../../tm2/pkg/std"
+import "../gnoclient"
+import "../gnoland"
+import "../gnoland/ugnot"
+import "../gnoweb"
+import "../gnoweb/indexer"
+import "../keyscli"
+import "../sdk/vm"
+
+func test_full_aionland_vertical_slice_e2e() {
+    assert(cluster_upgrade_ledger_smoke("aionland-e2e"))
+
+    c, cerr := new_testing_cluster("aionland-e2e", 50000000)
+    assert(cerr == "")
+
+    alice_rec, ok_a := keyscli.keybase_get(c.kb, "alice")
+    bob_rec, ok_b := keyscli.keybase_get(c.kb, "bob")
+    gov_rec, ok_g := keyscli.keybase_get(c.kb, "gov")
+    assert(ok_a && ok_b && ok_g)
+
+    cli_a0, ea := cluster_client_for(c, "alice")
+    cli_g0, eg := cluster_client_for(c, "gov")
+    assert(ea == "" && eg == "")
+    var cli_a Ref[GnoClient] = cli_a0
+    var cli_g Ref[GnoClient] = cli_g0
+    var web Ref[GnoWebApp] = c.web
+
+    cfg := gnoclient.default_tx_cfg(3000000, 1000, "e2e")
+    start_h := gnoland.gnoland_node_height(c.node)
+
+    // 1. Bank Send Alice -> Bob (500_000 ugnot + 1_000 ugnot fee) -> verify conservation law!
+    bc_send, serr := gnoclient.client_send(mut cli_a, cfg, bob_rec.address, vm.ugnot_coins(500000))
+    assert(serr == "" && bc_send.height == 1)
+
+    a_bals, _ := gnoclient.client_query_balances(mut cli_a, alice_rec.address)
+    b_bals, _ := gnoclient.client_query_balances(mut cli_a, bob_rec.address)
+    a_after := std.coins_amount_of(a_bals, ugnot.DENOM)
+    b_after := std.coins_amount_of(b_bals, ugnot.DENOM)
+    assert(a_after == 49499000 && b_after == 1500000)
+    assert(integration_balance_conserved(50000000, 1000000, a_after, b_after, 1000))
+
+    // 2. Deploy a pure library package (/p/demo/util) & a stateful boards realm (/r/demo/boards)
+    var pfiles []MemFile = make([]MemFile, 0)
+    push(mut pfiles, MemFile{name: "util.gno", body: "package util\nfunc Prefix(s string) string { return \"[AION] \" + s }\n"})
+    _, e_p := gnoclient.client_add_package(mut cli_a, cfg, MemPackage{name: "util", path: "gno.land/p/demo/util", files: pfiles}, make([]Coin, 0), vm.ugnot_coins(5000000))
+    assert(e_p == "")
+
+    b_src := "package boards\nvar posts string = \"\"\nvar count int = 0\nfunc Post(title string) int {\n\tcount = count + 1\n\tposts = posts + \"- \" + title + \"\\n\"\n\treturn count\n}\nfunc BadPost() int {\n\tcount = 999\n\tpanic(\"rollback-check\")\n}\nfunc Render(path string) string {\n\treturn \"# Aion Boards\\n\\n\" + posts\n}\n"
+    var rfiles []MemFile = make([]MemFile, 0)
+    push(mut rfiles, MemFile{name: "boards.gno", body: b_src})
+    _, e_r := gnoclient.client_add_package(mut cli_a, cfg, MemPackage{name: "boards", path: "gno.land/r/demo/boards", files: rfiles}, make([]Coin, 0), vm.ugnot_coins(5000000))
+    assert(e_r == "")
+
+    // 3. Call Post("Genesis Launch") -> count=1
+    var args1 []str = make([]str, 0)
+    push(mut args1, "Genesis Launch")
+    bc_post, ep1 := gnoclient.client_call(mut cli_a, cfg, "gno.land/r/demo/boards", "Post", args1, make([]Coin, 0), make([]Coin, 0))
+    assert(ep1 == "" && bytes_to_str(bc_post.deliver_tx.base.data) == "1")
+
+    // 4. Call BadPost() -> panics & atomically rolls back `count` (still 1, NOT 999!)
+    _, ep_bad := gnoclient.client_call(mut cli_a, cfg, "gno.land/r/demo/boards", "BadPost", make([]str, 0), make([]Coin, 0), make([]Coin, 0))
+    assert(ep_bad != "")
+    ev_cnt, ev_err := gnoclient.client_qeval(mut cli_a, "gno.land/r/demo/boards", "Post(\"probe\")")
+    assert(ev_err == "" && ev_cnt == "2") // proves count remained 1 after BadPost rollback!
+
+    // 5. Switch VM into Inert governance mode -> submit inert realm -> approve via gov -> render!
+    var vmk Ref[VMKeeper] = c.node.app.vmk
+    vm.vm_set_inert_mode(mut vmk, true, gov_rec.address)
+    var ifiles []MemFile = make([]MemFile, 0)
+    push(mut ifiles, MemFile{name: "dao.gno", body: "package dao\nfunc Render(p string) string { return \"# GovDAO Active\" }\n"})
+    _, e_in := gnoclient.client_add_package(mut cli_a, cfg, MemPackage{name: "dao", path: "gno.land/r/gov/dao", files: ifiles}, make([]Coin, 0), vm.ugnot_coins(5000000))
+    assert(e_in == "")
+
+    inert_list, e_il := gnoclient.client_qinertpaths(mut cli_a, "")
+    assert(e_il == "" && inert_list == "gno.land/r/gov/dao")
+
+    _, e_en := gnoclient.client_enable_package(mut cli_g, cfg, "gno.land/r/gov/dao", "")
+    assert(e_en == "")
+
+    // 6. Verify full GnoWeb HTTP portal over live chain state!
+    assert(gnoweb.gnoweb_register_static(mut web, "imgs/gnoland.svg", "<svg></svg>"))
+    resp_board := gnoweb.gnoweb_handle(mut web, "GET", "/r/demo/boards", "text/html")
+    assert(resp_board.status == 200 && str_find(resp_board.body, "<li>Genesis Launch</li>") > 0)
+
+    resp_dao_md := gnoweb.gnoweb_handle(mut web, "GET", "/r/gov/dao", "text/markdown")
+    assert(resp_dao_md.status == 200 && resp_dao_md.body == "# GovDAO Active")
+
+    resp_src := gnoweb.gnoweb_handle(mut web, "GET", "/r/demo/boards$source", "text/html")
+    assert(resp_src.status == 200 && str_find(resp_src.body, "func Post") > 0)
+
+    resp_map := gnoweb.gnoweb_handle(mut web, "GET", "/map", "text/html")
+    assert(resp_map.status == 200 && str_find(resp_map.body, "Realms: 2") > 0 && str_find(resp_map.body, "Pure packages: 1") > 0)
+
+    resp_user := gnoweb.gnoweb_handle(mut web, "GET", "/u/" + bob_rec.bech32_g1, "text/html")
+    assert(resp_user.status == 200 && str_find(resp_user.body, "1500000ugnot") > 0)
+
+    resp_svg := gnoweb.gnoweb_handle(mut web, "GET", "/static/imgs/gnoland.svg", "*/*")
+    assert(resp_svg.status == 200 && resp_svg.content_type == "image/svg+xml")
+
+    // 7. Indexer & CLA verification
+    _, agg := indexer.index_from_node(c.node)
+    assert(agg.realm_count == 2 && agg.pure_count == 1 && agg.total_packages == 3)
+    assert(integration_height_advanced(start_h, agg.latest_height))
+
+    cla, cla_err := keyscli.keyscli_sign_cla(c.kb, "alice", "Aion.land CLA v1")
+    assert(cla_err == "" && keyscli.keyscli_verify_cla(cla, "Aion.land CLA v1"))
+}

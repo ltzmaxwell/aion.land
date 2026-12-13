@@ -1,0 +1,77 @@
+package state
+
+import "../../crypto"
+import "../../crypto/merkle"
+import "../abci"
+import "../privval"
+import "../types"
+
+func test_genesis_validate_and_state_transition() {
+    var pv1 Ref[FilePV] = privval.new_file_pv_from_secret(str_to_bytes("st-v1"))
+    var pv2 Ref[FilePV] = privval.new_file_pv_from_secret(str_to_bytes("st-v2"))
+    var pv3 Ref[FilePV] = privval.new_file_pv_from_secret(str_to_bytes("st-v3"))
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, types.new_validator(pv1.pub_key, 10))
+    push(mut vals, types.new_validator(pv2.pub_key, 10))
+    push(mut vals, types.new_validator(pv3.pub_key, 10))
+
+    gen := GenesisDoc{
+        genesis_time_sec: 1700000000,
+        chain_id: "state-test-1",
+        initial_height: 1,
+        consensus_params: abci.default_consensus_params(),
+        validators: vals,
+        app_hash: make([]u8, 0),
+        app_state_json: "{}",
+    }
+    st0, err0 := make_genesis_state(gen)
+    assert(err0 == "" && st0.last_block_height == 0, "genesis state ok")
+
+    // Build & validate Block 1
+    prop1, _ := types.valset_get_proposer(st0.validators)
+    var txs1 []Bytes = make([]Bytes, 0)
+    push(mut txs1, merkle.bytes_str("tx-1"))
+    blk1 := state_make_block(st0, 1, txs1, types.empty_commit(), prop1.address, 1700000005)
+    assert(validate_block(st0, blk1) == "", "block 1 validates")
+
+    // Produce +2/3 Commit for Block 1
+    bh1 := types.block_hash(blk1)
+    ps1 := types.new_part_set_from_data(bh1, 65536)
+    bid1 := BlockID{hash: bh1, parts_header: types.part_set_header(ps1)}
+    var vset1 Ref[VoteSet] = nil
+    vset1, _ = types.new_vote_set("state-test-1", 1, 0, types.PRECOMMIT_TYPE, st0.validators)
+
+    idx1, _, _ := types.valset_get_by_address(st0.validators, pv1.address)
+    v1_raw := Vote{vote_type: types.PRECOMMIT_TYPE, height: 1, round: 0, block_id: bid1, timestamp_sec: 1700000006, validator_address: pv1.address, validator_index: idx1, signature: make([]u8, 0)}
+    v1_sig, _ := privval.privval_sign_vote(mut pv1, "state-test-1", v1_raw)
+    _, _, _ = types.vote_set_add_vote(mut vset1, v1_sig)
+
+    idx2, _, _ := types.valset_get_by_address(st0.validators, pv2.address)
+    v2_raw := Vote{vote_type: types.PRECOMMIT_TYPE, height: 1, round: 0, block_id: bid1, timestamp_sec: 1700000006, validator_address: pv2.address, validator_index: idx2, signature: make([]u8, 0)}
+    v2_sig, _ := privval.privval_sign_vote(mut pv2, "state-test-1", v2_raw)
+    _, _, _ = types.vote_set_add_vote(mut vset1, v2_sig)
+
+    idx3, _, _ := types.valset_get_by_address(st0.validators, pv3.address)
+    v3_raw := Vote{vote_type: types.PRECOMMIT_TYPE, height: 1, round: 0, block_id: bid1, timestamp_sec: 1700000006, validator_address: pv3.address, validator_index: idx3, signature: make([]u8, 0)}
+    v3_sig, _ := privval.privval_sign_vote(mut pv3, "state-test-1", v3_raw)
+    _, _, _ = types.vote_set_add_vote(mut vset1, v3_sig)
+
+    c1, cerr1 := types.vote_set_make_commit(vset1)
+    assert(cerr1 == "", "commit 1 created")
+
+    var deliv1 []ResponseDeliverTx = make([]ResponseDeliverTx, 0)
+    push(mut deliv1, ResponseDeliverTx{base: abci.response_ok(str_to_bytes("ok")), gas_wanted: 1000, gas_used: 500})
+    app_h1 := str_to_bytes("0123456789abcdef0123456789abcdef")
+
+    st1, uerr1 := update_state(st0, bid1, blk1.header, deliv1, make([]ValidatorUpdate, 0), app_h1)
+    assert(uerr1 == "" && st1.last_block_height == 1 && st1.last_block_total_txs == 1, "state transitioned to H=1")
+
+    // Build & validate Block 2 with LastCommit = c1
+    prop2, _ := types.valset_get_proposer(st1.validators)
+    blk2 := state_make_block(st1, 2, make([]Bytes, 0), c1, prop2.address, 1700000010)
+    assert(validate_block(st1, blk2) == "", "block 2 validates with verified LastCommit")
+
+    // Non-monotonic timestamp on Block 2 MUST be rejected!
+    blk2_bad_time := state_make_block(st1, 2, make([]Bytes, 0), c1, prop2.address, 1700000005)
+    assert(validate_block(st1, blk2_bad_time) != "", "non-monotonic timestamp rejected")
+}

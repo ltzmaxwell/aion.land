@@ -1,0 +1,85 @@
+package tmhash
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/crypto/tmhash.
+// Standard Tendermint2 SHA-256 (32-byte full digest) and SHA-256 truncated (20-byte address digest).
+// Uses Aion's binary-safe built-in `sha256_hex` directly (zero external cert dependencies).
+
+const SIZE           i64 = 32
+const BLOCK_SIZE     i64 = 64
+const TRUNCATED_SIZE i64 = 20
+
+// Formally verified digest length invariants (nopanic).
+func is_valid_hash_len(n i64) bool
+    nopanic
+    ensures result ==> (n == SIZE)
+    ensures (n != SIZE) ==> !result
+{
+    if n == SIZE {
+        return true
+    }
+    return false
+}
+
+func is_valid_truncated_len(n i64) bool
+    nopanic
+    ensures result ==> (n == TRUNCATED_SIZE)
+    ensures (n != TRUNCATED_SIZE) ==> !result
+{
+    if n == TRUNCATED_SIZE {
+        return true
+    }
+    return false
+}
+
+func hex_nibble(ch i64) i64 {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 97 + 10
+    }
+    if ch >= 65 && ch <= 70 {
+        return ch - 65 + 10
+    }
+    return -1
+}
+
+func hex_to_bytes(hx str) []u8 {
+    n := len(hx) / 2
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < n {
+        hi := hex_nibble(str_byte(hx, 2 * i))
+        lo := hex_nibble(str_byte(hx, 2 * i + 1))
+        if hi < 0 || lo < 0 {
+            return make([]u8, 0)
+        }
+        push(mut out, u8((hi << 4) | lo))
+        i++
+    }
+    return out
+}
+
+// SumHex returns the lowercase 64-char hex SHA-256 digest of bz.
+func sum_hex(bz []u8) str {
+    return sha256_hex(bytes_to_str(bz))
+}
+
+// Sum returns the 32-byte SHA-256 digest of bz.
+func sum(bz []u8) []u8 {
+    return hex_to_bytes(sum_hex(bz))
+}
+
+// SumTruncatedHex returns the lowercase 40-char hex truncated SHA-256 digest of bz.
+func sum_truncated_hex(bz []u8) str {
+    h := sum_hex(bz)
+    if len(h) >= 40 {
+        return str_slice(h, 0, 40)
+    }
+    return h
+}
+
+// SumTruncated returns the first 20 bytes of SHA-256(bz) (used for TM2 addresses & short hashes).
+func sum_truncated(bz []u8) []u8 {
+    return hex_to_bytes(sum_truncated_hex(bz))
+}

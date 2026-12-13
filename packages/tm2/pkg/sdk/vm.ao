@@ -1,0 +1,449 @@
+package sdk
+
+import "../../../gnovm"
+import "../amino"
+import "../crypto"
+import "../std"
+import "../store"
+
+// 1:1 GnoLand VM Keeper inside TM2 SDK (gno.land/pkg/sdk/vm):
+// Integrates pure-Aion `packages/gnovm` directly into `BaseApp` with:
+// - `MsgAddPackage` ("/vm.m_addpkg"): parse + gnoprove check + deploy + IAVL+ vm/src & vm/root commit
+// - `MsgCall`       ("/vm.m_call"):   realm coin send + metered GnoVM execution + atomic rollback
+// - `MsgRun`        ("/vm.m_run"):    ephemeral Gno script execution
+// - `vm/qeval`      RPC query:        live read-only realm evaluation (e.g. Render / Get)
+
+const TYPE_URL_MSG_ADD_PKG str = "/vm.m_addpkg"
+const TYPE_URL_MSG_CALL    str = "/vm.m_call"
+const TYPE_URL_MSG_RUN     str = "/vm.m_run"
+
+const VM_MAX_PKG_PATH_LEN  i64 = 256
+const VM_MAX_SOURCE_LEN    i64 = 524288 // 512 KiB
+const VM_MAX_CALL_ARGS     i64 = 64
+
+type MsgAddPackage struct {
+    creator  Address
+    pkg_path str
+    source   str
+    deposit  []Coin
+}
+
+type MsgCall struct {
+    caller    Address
+    send      []Coin
+    pkg_path  str
+    func_name str
+    args      []str
+}
+
+type MsgRun struct {
+    caller Address
+    send   []Coin
+    body   str
+}
+
+// =========================================================================
+// 1. Formally Verified VM Keeper Bounds Kernels (nopanic)
+// =========================================================================
+
+func vm_pkg_path_len_valid(n i64) bool
+    nopanic
+    ensures result ==> (n >= 1 && n <= VM_MAX_PKG_PATH_LEN)
+    ensures (n < 1) ==> !result
+    ensures (n > VM_MAX_PKG_PATH_LEN) ==> !result
+{
+    if n < 1 { return false }
+    if n > VM_MAX_PKG_PATH_LEN { return false }
+    return true
+}
+
+func vm_source_len_valid(n i64) bool
+    nopanic
+    ensures result ==> (n >= 1 && n <= VM_MAX_SOURCE_LEN)
+    ensures (n < 1) ==> !result
+    ensures (n > VM_MAX_SOURCE_LEN) ==> !result
+{
+    if n < 1 { return false }
+    if n > VM_MAX_SOURCE_LEN { return false }
+    return true
+}
+
+func vm_call_args_valid(n i64) bool
+    nopanic
+    ensures result ==> (n >= 0 && n <= VM_MAX_CALL_ARGS)
+    ensures (n < 0) ==> !result
+    ensures (n > VM_MAX_CALL_ARGS) ==> !result
+{
+    if n < 0 { return false }
+    if n > VM_MAX_CALL_ARGS { return false }
+    return true
+}
+
+// =========================================================================
+// 2. Canonical Amino Wire Codecs for MsgAddPackage, MsgCall & MsgRun
+// =========================================================================
+
+func derive_pkg_address(pkg_path str) Address {
+    return crypto.address_from_preimage(str_to_bytes("pkgPath:" + pkg_path))
+}
+
+func encode_msg_add_pkg(m MsgAddPackage) []u8 {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, m.creator.data)
+    _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+    amino.encode_string(mut buf, m.pkg_path)
+    _ = amino.encode_field_key(mut buf, 3, amino.TYP3_BYTE_LENGTH)
+    amino.encode_string(mut buf, m.source)
+    if len(m.deposit) > 0 {
+        _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, std.coins_to_string(m.deposit))
+    }
+    return buf
+}
+
+func decode_msg_add_pkg(buf []u8) (MsgAddPackage, str) {
+    empty := MsgAddPackage{creator: crypto.zero_address(), pkg_path: "", source: "", deposit: make([]Coin, 0)}
+    var m MsgAddPackage = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            a, ae := crypto.address_from_bytes(bs)
+            if ae != "" { return empty, ae }
+            m.creator = a
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            m.pkg_path = s
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            m.source = s
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            if len(s) > 0 {
+                cs, ce := std.parse_coins(s)
+                if ce != "" { return empty, ce }
+                m.deposit = cs
+            }
+            off = off + n
+        } else {
+            return empty, "unexpected field in MsgAddPackage"
+        }
+    }
+    return m, ""
+}
+
+func encode_msg_call(m MsgCall) []u8 {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, m.caller.data)
+    if len(m.send) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, std.coins_to_string(m.send))
+    }
+    _ = amino.encode_field_key(mut buf, 3, amino.TYP3_BYTE_LENGTH)
+    amino.encode_string(mut buf, m.pkg_path)
+    _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
+    amino.encode_string(mut buf, m.func_name)
+    var i i64 = 0
+    for i < len(m.args) {
+        _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, m.args[i])
+        i++
+    }
+    return buf
+}
+
+func decode_msg_call(buf []u8) (MsgCall, str) {
+    empty := MsgCall{caller: crypto.zero_address(), send: make([]Coin, 0), pkg_path: "", func_name: "", args: make([]str, 0)}
+    var m MsgCall = empty
+    var args []str = make([]str, 0)
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            a, ae := crypto.address_from_bytes(bs)
+            if ae != "" { return empty, ae }
+            m.caller = a
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            if len(s) > 0 {
+                cs, ce := std.parse_coins(s)
+                if ce != "" { return empty, ce }
+                m.send = cs
+            }
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            m.pkg_path = s
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            m.func_name = s
+            off = off + n
+        } else if fn == 5 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            push(mut args, s)
+            off = off + n
+        } else {
+            return empty, "unexpected field in MsgCall"
+        }
+    }
+    m.args = args
+    return m, ""
+}
+
+func encode_msg_run(m MsgRun) []u8 {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, m.caller.data)
+    if len(m.send) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, std.coins_to_string(m.send))
+    }
+    _ = amino.encode_field_key(mut buf, 3, amino.TYP3_BYTE_LENGTH)
+    amino.encode_string(mut buf, m.body)
+    return buf
+}
+
+func decode_msg_run(buf []u8) (MsgRun, str) {
+    empty := MsgRun{caller: crypto.zero_address(), send: make([]Coin, 0), body: ""}
+    var m MsgRun = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            a, ae := crypto.address_from_bytes(bs)
+            if ae != "" { return empty, ae }
+            m.caller = a
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            if len(s) > 0 {
+                cs, ce := std.parse_coins(s)
+                if ce != "" { return empty, ce }
+                m.send = cs
+            }
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            m.body = s
+            off = off + n
+        } else {
+            return empty, "unexpected field in MsgRun"
+        }
+    }
+    return m, ""
+}
+
+func make_msg_add_pkg_data(m MsgAddPackage) MsgData {
+    var signers []Address = make([]Address, 0)
+    push(mut signers, m.creator)
+    return MsgData{type_url: TYPE_URL_MSG_ADD_PKG, signers: signers, payload: encode_msg_add_pkg(m)}
+}
+
+func make_msg_call_data(m MsgCall) MsgData {
+    var signers []Address = make([]Address, 0)
+    push(mut signers, m.caller)
+    return MsgData{type_url: TYPE_URL_MSG_CALL, signers: signers, payload: encode_msg_call(m)}
+}
+
+func make_msg_run_data(m MsgRun) MsgData {
+    var signers []Address = make([]Address, 0)
+    push(mut signers, m.caller)
+    return MsgData{type_url: TYPE_URL_MSG_RUN, signers: signers, payload: encode_msg_run(m)}
+}
+
+// =========================================================================
+// 3. VM Keeper Execution (Real pure-Aion packages/gnovm + IAVL+ State Root)
+// =========================================================================
+
+func vm_store_key_src(pkg_path str) []u8 {
+    return str_to_bytes("vm/src/" + pkg_path)
+}
+
+func vm_store_key_root(pkg_path str) []u8 {
+    return str_to_bytes("vm/root/" + pkg_path)
+}
+
+func vm_store_key_last_out(pkg_path str) []u8 {
+    return str_to_bytes("vm/out/" + pkg_path)
+}
+
+func vm_handle_add_pkg(mut ctx Ref[Context], mut vm Ref[GnoMachine], m MsgAddPackage, gas_limit i64) (str, str) {
+    if !vm_pkg_path_len_valid(len(m.pkg_path)) {
+        return "", "invalid pkg_path length"
+    }
+    if !vm_source_len_valid(len(m.source)) {
+        return "", "invalid Gno source length"
+    }
+    var vk Ref[CacheKVStore] = store.cms_get_kv_store(ctx.cms, "vm")
+    _, exists := store.cache_kv_get(vk, vm_store_key_src(m.pkg_path))
+    if exists {
+        return "", "package already exists: " + m.pkg_path
+    }
+    if len(m.deposit) > 0 {
+        derr := bank_send_coins(mut ctx, m.creator, derive_pkg_address(m.pkg_path), m.deposit)
+        if derr != "" { return "", derr }
+    }
+    f, perrs := gnovm.parse_gno_file(m.source)
+    if len(perrs) > 0 {
+        return "", "gnovm parse error: " + perrs[0]
+    }
+    pcert := gnovm.prove_gno_contract(f, m.source)
+    if pcert.status == "failed" {
+        var pe str = "gnoprove failed"
+        if len(pcert.diagnostics) > 0 { pe = pcert.diagnostics[0] }
+        return "", pe
+    }
+    derr := gnovm.deploy_package_at(mut vm, m.pkg_path, m.source)
+    if len(derr) > 0 {
+        return "", "gnovm deploy failed: " + derr
+    }
+    root_hex := gnovm.store_root_hash(vm.store)
+    store.cache_kv_set(mut vk, vm_store_key_src(m.pkg_path), str_to_bytes(m.source))
+    store.cache_kv_set(mut vk, vm_store_key_root(m.pkg_path), str_to_bytes(root_hex))
+    return "deployed:" + m.pkg_path, ""
+}
+
+func vm_handle_call(mut ctx Ref[Context], mut vm Ref[GnoMachine], m MsgCall, gas_limit i64) (str, str) {
+    if !vm_pkg_path_len_valid(len(m.pkg_path)) {
+        return "", "invalid pkg_path length"
+    }
+    if len(m.func_name) == 0 {
+        return "", "empty func_name"
+    }
+    if !vm_call_args_valid(len(m.args)) {
+        return "", "too many call arguments"
+    }
+    if len(m.send) > 0 {
+        serr := bank_send_coins(mut ctx, m.caller, derive_pkg_address(m.pkg_path), m.send)
+        if serr != "" { return "", serr }
+    }
+    out, cerr := gnovm.call_pkg_tx(mut vm, m.pkg_path, m.func_name, m.args, gas_limit)
+    if len(cerr) > 0 {
+        return "", cerr
+    }
+    root_hex := gnovm.store_root_hash(vm.store)
+    var vk Ref[CacheKVStore] = store.cms_get_kv_store(ctx.cms, "vm")
+    store.cache_kv_set(mut vk, vm_store_key_root(m.pkg_path), str_to_bytes(root_hex))
+    store.cache_kv_set(mut vk, vm_store_key_last_out(m.pkg_path), str_to_bytes(out))
+    return out, ""
+}
+
+func vm_handle_run(mut ctx Ref[Context], mut vm Ref[GnoMachine], m MsgRun) (str, str) {
+    if !vm_source_len_valid(len(m.body)) {
+        return "", "invalid MsgRun body length"
+    }
+    vm.stdout = ""
+    rerr := gnovm.run_file(mut vm, m.body)
+    if len(rerr) > 0 {
+        return "", rerr
+    }
+    return vm.stdout, ""
+}
+
+func split_pipe(s str) []str {
+    var out []str = make([]str, 0)
+    var start i64 = 0
+    var i i64 = 0
+    for i < len(s) {
+        if str_byte(s, i) == 124 { // '|'
+            push(mut out, str_slice(s, start, i))
+            start = i + 1
+        }
+        i++
+    }
+    if start <= len(s) {
+        push(mut out, str_slice(s, start, len(s)))
+    }
+    return out
+}
+
+// Read-only / query evaluation helper (`vm/qeval`: data = "pkg_path|func_name|arg0|arg1...").
+func vm_qeval(mut vm Ref[GnoMachine], query_str str) (str, str) {
+    parts := split_pipe(query_str)
+    if len(parts) < 2 {
+        return "", "qeval expects pkg_path|func_name[|args...]"
+    }
+    pkg_path := parts[0]
+    fn_name := parts[1]
+    var args []str = make([]str, 0)
+    var i i64 = 2
+    for i < len(parts) {
+        push(mut args, parts[i])
+        i++
+    }
+    out, err := gnovm.call_pkg_tx(mut vm, pkg_path, fn_name, args, 1000000)
+    return out, err
+}
+
+// Convenience builders for Ed25519-signed MsgAddPackage & MsgCall transactions.
+func build_signed_addpkg_tx(
+    pv PrivKeyEd25519,
+    chain_id str,
+    acc_num i64,
+    seq i64,
+    pkg_path str,
+    source str,
+    fee Fee,
+    memo str
+) []u8 {
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    creator := crypto.ed25519_pubkey_address(pk)
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, make_msg_add_pkg_data(MsgAddPackage{creator: creator, pkg_path: pkg_path, source: source, deposit: make([]Coin, 0)}))
+    sdoc := tx_sign_doc_bytes(chain_id, acc_num, seq, fee, msgs, memo)
+    sig, _ := crypto.ed25519_privkey_sign(pv, sdoc)
+    var sigs []Signature = make([]Signature, 0)
+    push(mut sigs, Signature{pub_key: pk, signature: sig})
+    return encode_tx(Tx{msgs: msgs, fee: fee, signatures: sigs, memo: memo})
+}
+
+func build_signed_call_tx(
+    pv PrivKeyEd25519,
+    chain_id str,
+    acc_num i64,
+    seq i64,
+    pkg_path str,
+    func_name str,
+    args []str,
+    send []Coin,
+    fee Fee,
+    memo str
+) []u8 {
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    caller := crypto.ed25519_pubkey_address(pk)
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, make_msg_call_data(MsgCall{caller: caller, send: send, pkg_path: pkg_path, func_name: func_name, args: args}))
+    sdoc := tx_sign_doc_bytes(chain_id, acc_num, seq, fee, msgs, memo)
+    sig, _ := crypto.ed25519_privkey_sign(pv, sdoc)
+    var sigs []Signature = make([]Signature, 0)
+    push(mut sigs, Signature{pub_key: pk, signature: sig})
+    return encode_tx(Tx{msgs: msgs, fee: fee, signatures: sigs, memo: memo})
+}

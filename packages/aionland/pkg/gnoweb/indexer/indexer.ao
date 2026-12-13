@@ -1,0 +1,132 @@
+package indexer
+
+import "../../gnoland"
+import "../../sdk/vm"
+
+// 1:1 pure-Aion implementation of gnolang/gno/gno.land/pkg/gnoweb/indexer
+// + ChainMap aggregates & OmniSearch query engine.
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `indexer_limit_valid`: enforces search pagination limit [1, 200]
+// - `indexer_aggregate_consistent`: proves realm_count + pure_count == total_packages
+
+const MAX_SEARCH_LIMIT i64 = 200
+
+type IndexedPackage struct {
+    pkg_path      str
+    pkg_name      str
+    is_realm      bool
+    storage_bytes i64
+    cert_hash     str
+}
+
+type ChainAggregate struct {
+    chain_id       str
+    latest_height  i64
+    total_packages i64
+    realm_count    i64
+    pure_count     i64
+    total_storage  i64
+    total_txs      i64
+}
+
+type SearchHit struct {
+    kind  str // "realm" or "package"
+    path  str
+    title str
+}
+
+// =========================================================================
+// 1. Formally Verified Indexer Bounds & Aggregate Invariants (nopanic)
+// =========================================================================
+
+func indexer_limit_valid(limit i64) bool
+    nopanic
+    ensures result ==> (limit >= 1 && limit <= MAX_SEARCH_LIMIT)
+    ensures (limit < 1) ==> !result
+    ensures (limit > MAX_SEARCH_LIMIT) ==> !result
+{
+    if limit < 1 { return false }
+    if limit > MAX_SEARCH_LIMIT { return false }
+    return true
+}
+
+func indexer_aggregate_consistent(realms i64, pures i64, total i64) bool
+    nopanic
+    ensures result ==> (realms >= 0 && pures >= 0 && total >= 0 && realms + pures == total)
+    ensures (realms < 0) ==> !result
+    ensures (pures < 0) ==> !result
+    ensures (total < 0) ==> !result
+{
+    if realms < 0 { return false }
+    if pures < 0 { return false }
+    if total < 0 { return false }
+    if realms > total { return false }
+    if pures > total { return false }
+    if realms + pures < total { return false }
+    if realms + pures > total { return false }
+    proof_assert(realms + pures == total)
+    return true
+}
+
+// =========================================================================
+// 2. Live Chain Snapshot, ChainMap Aggregates & OmniSearch
+// =========================================================================
+
+func index_from_node(nd Ref[GnoLandNode]) ([]IndexedPackage, ChainAggregate) {
+    var pkgs []IndexedPackage = make([]IndexedPackage, 0)
+    var agg ChainAggregate = ChainAggregate{
+        chain_id: "", latest_height: 0, total_packages: 0,
+        realm_count: 0, pure_count: 0, total_storage: 0, total_txs: 0,
+    }
+    if is_nil(nd) || is_nil(nd.app) || is_nil(nd.app.vmk) {
+        return pkgs, agg
+    }
+    agg.chain_id = nd.chain_id
+    agg.latest_height = gnoland.gnoland_node_height(nd)
+    agg.total_txs = len(nd.tx_res_list)
+
+    metas := nd.app.vmk.pkg_metas
+    var i i64 = 0
+    for i < len(metas) {
+        m := metas[i]
+        if m.status == vm.PKG_STATUS_ACTIVE {
+            isr := vm.is_realm_path(m.pkg_path)
+            push(mut pkgs, IndexedPackage{
+                pkg_path: m.pkg_path,
+                pkg_name: m.pkg_name,
+                is_realm: isr,
+                storage_bytes: m.storage_bytes,
+                cert_hash: m.cert_hash,
+            })
+            if isr {
+                agg.realm_count = agg.realm_count + 1
+            } else {
+                agg.pure_count = agg.pure_count + 1
+            }
+            agg.total_packages = agg.total_packages + 1
+            agg.total_storage = agg.total_storage + m.storage_bytes
+        }
+        i++
+    }
+    return pkgs, agg
+}
+
+func omnisearch_query(pkgs []IndexedPackage, q str, limit i64) []SearchHit {
+    var lim i64 = limit
+    if !indexer_limit_valid(lim) {
+        lim = 50
+    }
+    var hits []SearchHit = make([]SearchHit, 0)
+    var i i64 = 0
+    for i < len(pkgs) && len(hits) < lim {
+        p := pkgs[i]
+        if q == "" || str_find(p.pkg_path, q) >= 0 || str_find(p.pkg_name, q) >= 0 {
+            var k str = "package"
+            if p.is_realm { k = "realm" }
+            push(mut hits, SearchHit{kind: k, path: p.pkg_path, title: p.pkg_name})
+        }
+        i++
+    }
+    return hits
+}

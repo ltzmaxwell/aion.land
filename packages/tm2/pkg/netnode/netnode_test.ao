@@ -1,0 +1,147 @@
+package netnode
+
+import "../bft/rpc"
+import "../crypto"
+import "../p2p"
+
+func test_live_tcp_secret_connection_and_http_rpc() {
+    // 1. Live Loopback TCP X25519 + HKDF-SHA256 + ChaCha20-Poly1305 SecretConnection + MConnection!
+    nk_srv := p2p.node_key_from_seed(str_to_bytes("srv-tcp-sts-seed-123456789012345"))
+    nk_cli := p2p.node_key_from_seed(str_to_bytes("cli-tcp-sts-seed-123456789012345"))
+    id_srv := p2p.node_key_id(nk_srv)
+    id_cli := p2p.node_key_id(nk_cli)
+
+    lfd := tcp_listen(0)
+    assert(lfd >= 0)
+    port := tcp_port(lfd)
+    assert(port > 0)
+
+    srv_res := make(Chan[str], 1)
+    t_srv := thread_spawn(func() i64 {
+        cfd := tcp_accept_timeout(lfd, 2000)
+        if cfd < 0 {
+            _ = chan_send(srv_res, "accept failed")
+            return 0
+        }
+        _ = tcp_set_timeout(cfd, 3000)
+        sc0, herr := tcp_make_secret_connection(cfd, nk_srv)
+        if herr != "" {
+            _ = tcp_close(cfd)
+            _ = chan_send(srv_res, "srv handshake: " + herr)
+            return 0
+        }
+        var sc Ref[SecretConnection] = sc0
+        rem_id := crypto.address_to_bech32(crypto.ed25519_pubkey_address(sc.rem_pubkey))
+        if rem_id != id_cli {
+            _ = tcp_close(cfd)
+            _ = chan_send(srv_res, "rem_id mismatch")
+            return 0
+        }
+        ch_id, msg, rerr := tcp_mconn_recv_msg(cfd, mut sc)
+        if rerr != "" || ch_id != p2p.CH_BLOCKCHAIN || len(msg) != 2500 {
+            _ = tcp_close(cfd)
+            _ = chan_send(srv_res, "srv recv failed: " + rerr)
+            return 0
+        }
+        werr := tcp_mconn_send_msg(cfd, mut sc, p2p.CH_CONS_VOTE, str_to_bytes("ack-2500-ok"))
+        _ = tcp_close(cfd)
+        if werr != "" {
+            _ = chan_send(srv_res, "srv send failed: " + werr)
+            return 0
+        }
+        _ = chan_send(srv_res, "OK")
+        return 0
+    })
+
+    cfd := tcp_connect("127.0.0.1", port)
+    assert(cfd >= 0)
+    _ = tcp_set_timeout(cfd, 3000)
+    sc_cli0, cherr := tcp_make_secret_connection(cfd, nk_cli)
+    assert(cherr == "")
+    var sc_cli Ref[SecretConnection] = sc_cli0
+    assert(crypto.address_to_bech32(crypto.ed25519_pubkey_address(sc_cli.rem_pubkey)) == id_srv)
+
+    var payload []u8 = make([]u8, 2500)
+    var i i64 = 0
+    for i < 2500 {
+        payload[i] = u8((i * 13 + 7) % 251)
+        i++
+    }
+    assert(tcp_mconn_send_msg(cfd, mut sc_cli, p2p.CH_BLOCKCHAIN, payload) == "")
+    ack_ch, ack_msg, aerr := tcp_mconn_recv_msg(cfd, mut sc_cli)
+    assert(aerr == "" && ack_ch == p2p.CH_CONS_VOTE && bytes_to_str(ack_msg) == "ack-2500-ok")
+    _ = tcp_close(cfd)
+    _ = thread_join(t_srv)
+    _ = tcp_close(lfd)
+    s_status, sok := chan_recv(srv_res)
+    assert(sok && s_status == "OK")
+
+    // 2. Live HTTP/1.1 JSON-RPC 2.0 server test (GET + POST)
+    req_g, ge := parse_http_rpc_request("GET /block?height=7 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert(ge == "" && req_g.method == "block" && req_g.height == 7)
+    req_p, pe := parse_http_rpc_request("POST / HTTP/1.1\r\nContent-Length: 74\r\n\r\n{\"jsonrpc\": \"2.0\", \"id\": \"42\", \"method\": \"abci_query\", \"params\": {\"path\": \"auth\", \"data\": \"6162\"}}")
+    assert(pe == "" && req_p.method == "abci_query" && req_p.id == "42" && req_p.path == "auth" && bytes_to_str(req_p.data) == "ab")
+
+    rpc_lfd := tcp_listen(0)
+    assert(rpc_lfd >= 0)
+    rpc_port := tcp_port(rpc_lfd)
+    rpc_ch := make(Chan[HTTPRPCJob], 8)
+    rpc_stop := make(Chan[i64], 1)
+    t_rpc := thread_spawn(func() i64 {
+        for true {
+            _, stopped := chan_try_recv(rpc_stop)
+            if stopped { break }
+            cfd2 := tcp_accept_timeout(rpc_lfd, 50)
+            if cfd2 < 0 { continue }
+            _ = tcp_set_timeout(cfd2, 2000)
+            raw := tcp_read(cfd2, 65536)
+            if len(raw) > 0 {
+                req, _ := parse_http_rpc_request(raw)
+                reply_ch := make(Chan[str], 1)
+                _ = chan_send(rpc_ch, HTTPRPCJob{req: req, reply_ch: reply_ch})
+                body, _ := chan_recv_timeout(reply_ch, 2000)
+                _ = tcp_write(cfd2, format_http_json_response(body))
+            }
+            _ = tcp_close(cfd2)
+        }
+        return 0
+    })
+
+    t_client := thread_spawn(func() i64 {
+        fd := tcp_connect("127.0.0.1", rpc_port)
+        if fd < 0 { return 1 }
+        _ = tcp_set_timeout(fd, 2000)
+        _ = tcp_write(fd, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        resp := tcp_read(fd, 4096)
+        _ = tcp_close(fd)
+        if http_find_substr(resp, "\"result\":{}") < 0 { return 2 }
+        return 0
+    })
+
+    job, jok := chan_recv_timeout(rpc_ch, 2000)
+    assert(jok && job.req.method == "health")
+    _ = chan_send(job.reply_ch, rpc.rpc_response_to_json(rpc.rpc_health(job.req.id)))
+
+    assert(thread_join(t_client) == 0)
+    _ = chan_send(rpc_stop, 1)
+    _ = thread_join(t_rpc)
+    _ = tcp_close(rpc_lfd)
+
+    // 3. RFC 6455 WebSocket SHA-1 + Base64 handshake golden vector & masked frame roundtrip
+    assert(ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    ws_hdr := "GET /websocket HTTP/1.1\r\nHost: 127.0.0.1:26657\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ws_key, is_ws := ws_is_upgrade_request(ws_hdr)
+    assert(is_ws && ws_key == "dGhlIHNhbXBsZSBub25jZQ==")
+    ws_resp := ws_format_handshake_response(ws_key)
+    assert(http_find_substr(ws_resp, "101 Switching Protocols") >= 0)
+    assert(http_find_substr(ws_resp, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") >= 0)
+
+    tf := ws_encode_text_frame("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{}}")
+    op, dec_pay, cons, ferr := ws_decode_frame(tf)
+    assert(ferr == "" && op == WS_OP_TEXT && cons == len(tf))
+    assert(bytes_to_str(dec_pay) == "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{}}")
+
+    // Test tx_search query parsing (GET & JSON-RPC)
+    q_ts, q_tse := parse_http_rpc_request("GET /tx_search?query=tx.height%3D5&page=1&per_page=10 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    assert(q_tse == "" && q_ts.method == "tx_search" && q_ts.path == "tx.height=5" && q_ts.page == 1 && q_ts.per_page == 10)
+}

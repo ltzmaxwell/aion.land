@@ -1,0 +1,44 @@
+package bank
+
+// aion.land realm: r/bank — deterministic token ledger with explicit `mut` boundaries.
+
+func mint(mut balances Map[str, i64], addr str, amt i64) i64
+    requires amt >= 0
+{
+    cur := map_get(balances, addr)
+    next := cur + amt
+    map_set(mut balances, addr, next)
+    return next
+}
+
+func balance_of(balances Map[str, i64], addr str) i64 {
+    return map_get(balances, addr)
+}
+
+func transfer(mut balances Map[str, i64], from str, to str, amt i64) i64
+    requires amt >= 0
+{
+    fb := map_get(balances, from)
+    if fb < amt {
+        return 0
+    }
+    tb := map_get(balances, to)
+    map_set(mut balances, from, fb - amt)
+    map_set(mut balances, to, tb + amt)
+    return 1
+}
+
+// Gno-style deterministic Render() in Markdown (canonical sorted key order).
+func render(balances Map[str, i64]) str {
+    var out str = "# r/bank\n"
+    ks := map_keys(balances)
+    var i i64 = 0
+    for i < len(ks)
+        invariant i >= 0 && i <= len(ks)
+    {
+        k := ks[i]
+        out = out + "- " + k + ": " + i64_to_str(map_get(balances, k)) + "\n"
+        i++
+    }
+    return out
+}

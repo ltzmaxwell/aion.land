@@ -1,0 +1,790 @@
+package gnovm
+
+// GnoBC Live `std/avl` Orthogonal Persistence, Storage Byte-Delta Accounting & Atomic Rollback (M61).
+//
+// Every transaction executed by `GnoBC` runs inside an atomic `bc_tx_begin` / `bc_tx_commit` /
+// `bc_tx_rollback` envelope over the certified persistent Merkle `std/avl` store (`m.store`):
+// - Pre-tx O(1) persistent AVL root snapshot + realm global cell snapshots + banker balance snapshot
+// - Canonical deterministic value serialization (`bc_encode_val`) with sorted keys & depth guard
+// - Exact storage byte-delta & non-negative storage gas accounting (SMT-proven)
+// - Atomic rollback on unhandled panic, `MAXALLOC` trap, OOG, or realm finalization refusal
+
+// =========================================================================
+// 1. Formally Proven Transaction Persistence & Storage Gas Theorems
+// =========================================================================
+
+// Non-negative overflow-safe linear storage gas charge (10 gas/byte): shrinking or unchanged objects pay 0 gas.
+func bc_tx_storage_charge(delta i64) i64
+    nopanic
+    ensures result >= 0
+    ensures result <= BC_MAX_I64
+    ensures delta <= 0 ==> result == 0
+    ensures (delta >= 1 && delta <= BC_MAX_STORAGE_DELTA) ==> result == delta * 10
+    ensures delta > BC_MAX_STORAGE_DELTA ==> result == BC_MAX_I64
+{
+    if delta >= 1 {
+        proof_assert(delta >= 1)
+        if delta > BC_MAX_STORAGE_DELTA {
+            return BC_MAX_I64
+        }
+        charge := delta * 10
+        proof_assert(charge >= 10)
+        return charge
+    }
+    return 0
+}
+
+// Formal shrink-free theorem: shrinking or unchanged encoded storage NEVER pays storage gas.
+func bc_tx_shrink_zero_charge(delta i64) i64
+    requires delta <= 0
+    ensures result == 0
+{
+    if delta >= 1 {
+        if delta > BC_MAX_STORAGE_DELTA {
+            return BC_MAX_I64
+        }
+        return delta * 10
+    }
+    proof_assert(delta <= 0)
+    return 0
+}
+
+// Atomic rollback invariant: a rolled-back transaction commits 0 net storage bytes and 0 storage gas.
+func bc_tx_rollback_zero_delta(is_rolled_back i64, committed_delta i64) i64
+    requires is_rolled_back >= 0
+    requires is_rolled_back <= 1
+    requires committed_delta >= 0
+    ensures result >= 0
+    ensures is_rolled_back != 1 || result == 0
+{
+    if is_rolled_back == 1 {
+        proof_assert(is_rolled_back == 1)
+        return 0
+    }
+    return committed_delta
+}
+
+// Total transaction gas conservation (overflow-safe): total is monotonic and never wraps signed i64.
+func bc_tx_total_gas(cpu_gas i64, storage_gas i64) i64
+    requires cpu_gas >= 0
+    requires storage_gas >= 0
+    ensures result >= cpu_gas
+    ensures result >= storage_gas
+{
+    if cpu_gas >= BC_MAX_I64 || storage_gas >= BC_MAX_I64 {
+        if storage_gas >= cpu_gas {
+            return storage_gas
+        }
+        return cpu_gas
+    }
+    if storage_gas > BC_MAX_I64 - cpu_gas {
+        return BC_MAX_I64
+    }
+    tot := cpu_gas + storage_gas
+    proof_assert(tot == cpu_gas + storage_gas)
+    return tot
+}
+
+// Stateful transaction storage/rollback record verified by Viper/Silicon (`owns` + `old`).
+type BcTxBudgetState struct {
+    snap_bytes      i64
+    cur_bytes       i64
+    committed_delta i64
+    storage_gas     i64
+    committed       i64
+    rolled_back     i64
+}
+
+// Atomic rollback: restores `cur_bytes` to exact pre-tx `snap_bytes` with 0 committed delta and 0 storage gas.
+func bc_tx_apply_rollback(mut tx BcTxBudgetState) i64
+    requires tx.snap_bytes >= 0
+    requires tx.cur_bytes >= 0
+    ensures tx.cur_bytes == tx.snap_bytes
+    ensures tx.committed_delta == 0
+    ensures tx.storage_gas == 0
+    ensures tx.committed == 0
+    ensures tx.rolled_back == 1
+    ensures result == 0
+{
+    tx.cur_bytes = tx.snap_bytes
+    tx.committed_delta = 0
+    tx.storage_gas = 0
+    tx.committed = 0
+    tx.rolled_back = 1
+    return 0
+}
+
+// Atomic commit: charges overflow-safe storage gas iff `cur_bytes > snap_bytes`, 0 otherwise.
+func bc_tx_apply_commit(mut tx BcTxBudgetState) i64
+    requires tx.snap_bytes >= 0
+    requires tx.cur_bytes >= 0
+    ensures tx.committed == 1
+    ensures tx.rolled_back == 0
+    ensures tx.committed_delta >= 0
+    ensures tx.storage_gas >= 0
+    ensures tx.cur_bytes > tx.snap_bytes || tx.committed_delta == 0
+    ensures tx.cur_bytes > tx.snap_bytes || tx.storage_gas == 0
+    ensures result == tx.storage_gas
+{
+    if tx.cur_bytes <= tx.snap_bytes {
+        tx.committed_delta = 0
+        tx.storage_gas = 0
+        tx.committed = 1
+        tx.rolled_back = 0
+        return 0
+    }
+    delta := tx.cur_bytes - tx.snap_bytes
+    var sg i64 = bc_tx_storage_charge(delta)
+    if sg < 0 {
+        sg = 0
+    }
+    tx.committed_delta = delta
+    tx.storage_gas = sg
+    tx.committed = 1
+    tx.rolled_back = 0
+    return sg
+}
+
+// Stateful banker balance pair for overflow-free, self-transfer-safe coin conservation proof.
+type BcBankerPair struct {
+    from_bal i64
+    to_bal   i64
+}
+
+// Proves exact coin conservation (`from_bal + to_bal == old(from_bal) + old(to_bal)`),
+// non-negativity, self-transfer safety, and zero i64 overflow/underflow for ALL inputs.
+func bc_banker_transfer_checked(mut bp BcBankerPair, amt i64, same_acct i64) i64
+    nopanic
+    requires bp.from_bal >= 0
+    requires bp.to_bal >= 0
+    requires amt >= 0
+    requires same_acct >= 0
+    requires same_acct <= 1
+    requires bp.from_bal <= BC_MAX_I64 - bp.to_bal
+    ensures bp.from_bal >= 0
+    ensures bp.to_bal >= 0
+    ensures bp.from_bal + bp.to_bal == old(bp.from_bal) + old(bp.to_bal)
+    ensures result >= 0
+    ensures result <= 1
+    ensures result == 0 ==> (bp.from_bal == old(bp.from_bal) && bp.to_bal == old(bp.to_bal))
+    ensures amt > old(bp.from_bal) ==> result == 0
+    ensures (same_acct == 1 && amt <= old(bp.from_bal)) ==> (result == 1 && bp.from_bal == old(bp.from_bal) && bp.to_bal == old(bp.to_bal))
+    ensures (same_acct == 0 && result == 1) ==> (bp.from_bal == old(bp.from_bal) - amt && bp.to_bal == old(bp.to_bal) + amt)
+{
+    if amt > bp.from_bal {
+        return 0
+    }
+    if same_acct == 1 {
+        return 1
+    }
+    if amt > BC_MAX_I64 - bp.to_bal {
+        return 0
+    }
+    bp.from_bal = bp.from_bal - amt
+    bp.to_bal = bp.to_bal + amt
+    return 1
+}
+
+// =========================================================================
+// 2. Canonical Deterministic Value Serialization (`bc_encode_val`)
+// =========================================================================
+
+func bc_str_gt(a str, b str) i64 {
+    na := len(a)
+    nb := len(b)
+    var lim i64 = na
+    if nb < lim { lim = nb }
+    var i i64 = 0
+    for i < lim {
+        ca := str_byte(a, i)
+        cb := str_byte(b, i)
+        if ca > cb { return 1 }
+        if ca < cb { return 0 }
+        i++
+    }
+    if na > nb { return 1 }
+    return 0
+}
+
+func bc_sort_strs(xs []str) []str {
+    var out []str = make([]str, 0)
+    var i i64 = 0
+    for i < len(xs) {
+        push(mut out, xs[i])
+        i++
+    }
+    // Simple deterministic insertion sort (short lists: package names, field names, map keys)
+    var k i64 = 1
+    for k < len(out) {
+        cur := out[k]
+        var j i64 = k - 1
+        for j >= 0 && bc_str_gt(out[j], cur) == 1 {
+            out[j + 1] = out[j]
+            j--
+        }
+        out[j + 1] = cur
+        k++
+    }
+    return out
+}
+
+func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
+    if is_nil(v) || v.kind == 0 {
+        return "nil"
+    }
+    if depth > 16 {
+        return "<depth>"
+    }
+    switch v.kind {
+    case 1:
+        return v.type_name + "(" + i64_to_str(v.ival) + ")"
+    case 2:
+        if v.ival != 0 { return "bool(true)" }
+        return "bool(false)"
+    case 3:
+        return "str(" + i64_to_str(len(v.sval)) + ":" + v.sval + ")"
+    case 11:
+        return v.type_name + "(" + f64_to_str(v.fval) + ")"
+    case 4:
+        var s str = "arr[" + v.type_name + "]{ "
+        var i i64 = 0
+        for i < len(v.elems) {
+            if i > 0 { s = s + "," }
+            s = s + bc_encode_val(m, heap_get(m, v.elems[i]), depth + 1)
+            i++
+        }
+        return s + " }"
+    case 5:
+        if v.arr_cell < 0 {
+            return "slice[" + v.type_name + "](nil)"
+        }
+        arr := heap_get(m, v.arr_cell)
+        var s str = "slice[" + v.type_name + "](len=" + i64_to_str(v.length) + ",cap=" + i64_to_str(v.capacity) + "){"
+        var i i64 = 0
+        for i < v.length {
+            if i > 0 { s = s + "," }
+            idx := v.offset + i
+            if idx >= 0 && idx < len(arr.elems) {
+                s = s + bc_encode_val(m, heap_get(m, arr.elems[idx]), depth + 1)
+            } else {
+                s = s + "nil"
+            }
+            i++
+        }
+        return s + "}"
+    case 6:
+        var s str = "struct[" + v.type_name + "]{"
+        var i i64 = 0
+        for i < len(v.field_names) {
+            if i > 0 { s = s + "," }
+            fnm := v.field_names[i]
+            fc := map_get(v.field_cells, fnm)
+            s = s + fnm + ":" + bc_encode_val(m, heap_get(m, fc), depth + 1)
+            i++
+        }
+        return s + "}"
+    case 7:
+        if v.target_cell < 0 {
+            return "ptr[" + v.type_name + "](nil)"
+        }
+        return "ptr[" + v.type_name + "](" + bc_encode_val(m, heap_get(m, v.target_cell), depth + 1) + ")"
+    case 8:
+        if v.arr_cell < 0 {
+            return "map[" + v.type_name + "](nil)"
+        }
+        ks := bc_sort_strs(v.map_keys)
+        var s str = "map[" + v.type_name + "]{"
+        var first i64 = 1
+        var i i64 = 0
+        for i < len(ks) {
+            k := ks[i]
+            if map_has(v.map_entries, k) == 1 {
+                if first == 0 { s = s + "," }
+                first = 0
+                s = s + k + ":" + bc_encode_val(m, heap_get(m, map_get(v.map_entries, k)), depth + 1)
+            }
+            i++
+        }
+        return s + "}"
+    case 9:
+        var fnm str = v.type_name
+        if !is_nil(v.fn_decl) && len(v.fn_decl.name) > 0 {
+            fnm = v.pkg_name + "." + v.fn_decl.name
+        }
+        return "func(" + fnm + ")"
+    case 12:
+        return "realm(" + v.sval + ")"
+    default:
+        return val_format(m, v)
+    }
+}
+
+// =========================================================================
+// 3. Transaction Snapshot, Atomic Rollback & Storage-Metered Commit
+// =========================================================================
+
+type BcVarSnap struct {
+    pkg_path  str
+    var_name  str
+    cell_id   i64
+    saved_val Ref[GnoVal]
+    old_enc   str
+}
+
+type BcBankSnap struct {
+    key str
+    val i64
+}
+
+type BcTxSnapshot struct {
+    avl_root   Ref[AvlNode]
+    var_snaps  []BcVarSnap
+    bank_snaps []BcBankSnap
+}
+
+// Deep snapshot copy that bypasses R3 foreign-copy guards (internal VM state checkpoint only!).
+func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
+    if is_nil(v) || depth > 16 {
+        return v
+    }
+    switch v.kind {
+    case 1:
+        var c Ref[GnoVal] = val_int(v.ival, v.type_name)
+        c.def_pkg = v.def_pkg
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        return c
+    case 2:
+        var c Ref[GnoVal] = val_bool(v.ival)
+        c.type_name = v.type_name
+        c.def_pkg = v.def_pkg
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        return c
+    case 3:
+        var c Ref[GnoVal] = val_str(v.sval)
+        c.type_name = v.type_name
+        c.def_pkg = v.def_pkg
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        return c
+    case 11:
+        var c Ref[GnoVal] = val_float(v.fval, v.type_name)
+        c.def_pkg = v.def_pkg
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        return c
+    case 4:
+        var c Ref[GnoVal] = make_val(4, v.type_name)
+        c.def_pkg = v.def_pkg
+        c.elem_type = v.elem_type
+        c.length = v.length
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        var i i64 = 0
+        for i < len(v.elems) {
+            ec := bc_snap_copy(mut m, heap_get(m, v.elems[i]), depth + 1)
+            push(mut c.elems, heap_alloc(mut m, ec))
+            i++
+        }
+        return c
+    case 5:
+        var c Ref[GnoVal] = make_val(5, v.type_name)
+        c.def_pkg = v.def_pkg
+        c.elem_type = v.elem_type
+        c.offset = v.offset
+        c.length = v.length
+        c.capacity = v.capacity
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        if v.arr_cell >= 0 {
+            ba := bc_snap_copy(mut m, heap_get(m, v.arr_cell), depth + 1)
+            c.arr_cell = heap_alloc(mut m, ba)
+        } else {
+            c.arr_cell = -1
+        }
+        return c
+    case 6:
+        var c Ref[GnoVal] = make_val(6, v.type_name)
+        c.def_pkg = v.def_pkg
+        c.ival = v.ival
+        c.sval = v.sval
+        c.is_pinned = v.is_pinned
+        c.has_unexported = v.has_unexported
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        var i i64 = 0
+        for i < len(v.field_names) {
+            fnm := v.field_names[i]
+            push(mut c.field_names, fnm)
+            fc := map_get(v.field_cells, fnm)
+            fv := bc_snap_copy(mut m, heap_get(m, fc), depth + 1)
+            map_set(mut c.field_cells, fnm, heap_alloc(mut m, fv))
+            i++
+        }
+        return c
+    case 7:
+        if v.target_cell < 0 {
+            var c Ref[GnoVal] = val_ptr(-1, v.type_name)
+            c.def_pkg = v.def_pkg
+            c.is_global = v.is_global
+            c.owner_pkg = v.owner_pkg
+            c.alloc_gen = v.alloc_gen
+            c.iface_slot = v.iface_slot
+            return c
+        }
+        tv := bc_snap_copy(mut m, heap_get(m, v.target_cell), depth + 1)
+        var c Ref[GnoVal] = val_ptr(heap_alloc(mut m, tv), v.type_name)
+        c.def_pkg = v.def_pkg
+        c.elem_type = v.elem_type
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        return c
+    case 8:
+        var c Ref[GnoVal] = make_val(8, v.type_name)
+        c.def_pkg = v.def_pkg
+        c.key_type = v.key_type
+        c.elem_type = v.elem_type
+        c.arr_cell = v.arr_cell
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.iface_slot = v.iface_slot
+        if v.arr_cell >= 0 {
+            var i i64 = 0
+            for i < len(v.map_keys) {
+                k := v.map_keys[i]
+                if map_has(v.map_entries, k) == 1 {
+                    push(mut c.map_keys, k)
+                    mv := bc_snap_copy(mut m, heap_get(m, map_get(v.map_entries, k)), depth + 1)
+                    map_set(mut c.map_entries, k, heap_alloc(mut m, mv))
+                }
+                i++
+            }
+        }
+        return c
+    default:
+        return v
+    }
+}
+
+// Begin an atomic persistence envelope: seed initial realm globals into `m.store` if absent,
+// then snapshot the persistent `std/avl` Merkle root, all realm global cells, and bank coins.
+func bc_tx_begin(mut m Ref[GnoMachine]) Ref[BcTxSnapshot] {
+    var vsnaps []BcVarSnap = make([]BcVarSnap, 0)
+    pks := bc_sort_strs(map_keys(m.pkgs))
+    var pi i64 = 0
+    for pi < len(pks) {
+        ppath := pks[pi]
+        if is_realm_path(ppath) == 1 {
+            pkg := map_get(m.pkgs, ppath)
+            var vi i64 = 0
+            for vi < len(pkg.var_names) {
+                vnm := pkg.var_names[vi]
+                cid := env_lookup_local(m, pkg.env_id, vnm)
+                if cid >= 0 {
+                    gv := heap_get(m, cid)
+                    skey := "r/" + ppath + "/" + vnm
+                    old_enc0, found := store_get(m.store, skey)
+                    var old_enc str = old_enc0
+                    if found == 0 {
+                        old_enc = bc_encode_val(m, gv, 0)
+                        _ = store_put(mut m.store, skey, old_enc)
+                    }
+                    saved := bc_snap_copy(mut m, gv, 0)
+                    push(mut vsnaps, BcVarSnap{
+                        pkg_path: ppath,
+                        var_name: vnm,
+                        cell_id: cid,
+                        saved_val: saved,
+                        old_enc: old_enc,
+                    })
+                }
+                vi++
+            }
+        }
+        pi++
+    }
+    var bsnaps []BcBankSnap = make([]BcBankSnap, 0)
+    bks := bc_sort_strs(map_keys(m.bank_coins))
+    var bi i64 = 0
+    for bi < len(bks) {
+        bk := bks[bi]
+        push(mut bsnaps, BcBankSnap{key: bk, val: map_get(m.bank_coins, bk)})
+        bi++
+    }
+    return new(BcTxSnapshot{
+        avl_root: store_snapshot(m.store),
+        var_snaps: vsnaps,
+        bank_snaps: bsnaps,
+    })
+}
+
+// Atomically roll back `m.store` (`std/avl`), all realm global cells, and `m.bank_coins`.
+func bc_tx_rollback(mut m Ref[GnoMachine], snap Ref[BcTxSnapshot], mut stats Ref[BcRunStats]) i64 {
+    if is_nil(snap) {
+        return 0
+    }
+    _ = store_rollback(mut m.store, snap.avl_root)
+    var i i64 = 0
+    for i < len(snap.var_snaps) {
+        vs := snap.var_snaps[i]
+        if vs.cell_id >= 0 {
+            heap_set(mut m, vs.cell_id, vs.saved_val)
+        }
+        i++
+    }
+    var nb Map[str, i64] = make(Map[str, i64])
+    var bi i64 = 0
+    for bi < len(snap.bank_snaps) {
+        bs := snap.bank_snaps[bi]
+        map_set(mut nb, bs.key, bs.val)
+        bi++
+    }
+    m.bank_coins = nb
+    var tx_b BcTxBudgetState = BcTxBudgetState{
+        snap_bytes: 0,
+        cur_bytes: 0,
+        committed_delta: 0,
+        storage_gas: 0,
+        committed: 0,
+        rolled_back: 0,
+    }
+    _ = bc_tx_apply_rollback(mut tx_b)
+    stats.storage_bytes_delta = tx_b.committed_delta
+    stats.storage_gas = tx_b.storage_gas
+    stats.state_root = store_root_hash(m.store)
+    stats.realm_diff = ""
+    stats.committed = tx_b.committed
+    stats.rolled_back = tx_b.rolled_back
+    return 0
+}
+
+// Commit modified realm globals into certified `std/avl`, charging exact SMT-proven storage gas.
+// Returns "" on clean commit, or "out of gas" (after automatic rollback) if storage gas exceeds `m.gas_limit`.
+func bc_tx_commit(mut m Ref[GnoMachine], snap Ref[BcTxSnapshot], mut stats Ref[BcRunStats]) str {
+    if is_nil(snap) {
+        stats.state_root = store_root_hash(m.store)
+        stats.committed = 1
+        return ""
+    }
+    var total_delta i64 = 0
+    var total_sgas i64 = 0
+    var diff_out str = ""
+    var i i64 = 0
+    for i < len(snap.var_snaps) {
+        vs := snap.var_snaps[i]
+        gv := heap_get(m, vs.cell_id)
+        new_enc := bc_encode_val(m, gv, 0)
+        if new_enc != vs.old_enc {
+            var ob i64 = len(vs.old_enc)
+            if ob < 0 { ob = 0 }
+            var nb i64 = len(new_enc)
+            if nb < 0 { nb = 0 }
+            var vtx BcTxBudgetState = BcTxBudgetState{
+                snap_bytes: ob,
+                cur_bytes: nb,
+                committed_delta: 0,
+                storage_gas: 0,
+                committed: 0,
+                rolled_back: 0,
+            }
+            sgas := bc_tx_apply_commit(mut vtx)
+            delta := nb - ob
+            total_delta = total_delta + delta
+            total_sgas = total_sgas + sgas
+            skey := "r/" + vs.pkg_path + "/" + vs.var_name
+            _ = store_put(mut m.store, skey, new_enc)
+            var sign str = ""
+            if delta >= 0 { sign = "+" }
+            diff_out = diff_out + "u[" + vs.pkg_path + "." + vs.var_name + "](" + sign + i64_to_str(delta) + ")=" + new_enc + "\n"
+        }
+        i++
+    }
+    // Check storage gas against transaction gas limit; atomically roll back on OOG!
+    var cur_cpu i64 = stats.cpu_gas
+    if cur_cpu < 0 { cur_cpu = 0 }
+    if total_sgas < 0 { total_sgas = 0 }
+    tot_gas := bc_tx_total_gas(cur_cpu, total_sgas)
+    if m.gas_limit > 0 && tot_gas > m.gas_limit {
+        _ = bc_tx_rollback(mut m, snap, mut stats)
+        m.oog = 1
+        m.panicking = 1
+        m.panic_msg = "out of gas"
+        return "out of gas"
+    }
+    m.gas_used = tot_gas
+    stats.storage_bytes_delta = total_delta
+    stats.storage_gas = total_sgas
+    stats.state_root = store_root_hash(m.store)
+    stats.realm_diff = diff_out
+    stats.committed = 1
+    stats.rolled_back = 0
+    return ""
+}
+
+// =========================================================================
+// 4. Multi-Transaction Bytecode Execution API (`bc_exec_tx`)
+// =========================================================================
+
+// Execute a single named transaction `fn_name(args...)` on an already-deployed `GnoMachine`
+// inside a full `bc_tx_begin` / finalize-guards / `bc_tx_commit` / `bc_tx_rollback` envelope.
+func bc_exec_tx(
+    mut m Ref[GnoMachine],
+    prog Ref[BcProgram],
+    ppath str,
+    fn_name str,
+    args []Ref[GnoVal],
+    max_alloc i64
+) (str, Ref[BcRunStats]) {
+    var stats Ref[BcRunStats] = new(BcRunStats{
+        max_alloc: max_alloc,
+        compiled_ops: len(prog.code),
+        compiled_fns: len(prog.funcs),
+    })
+    pkg := m_get_pkg(m, ppath)
+    if is_nil(pkg) { return "missing package", stats }
+    if map_has(pkg.funcs, fn_name) == 0 { return "missing function: " + fn_name, stats }
+    fn_decl := map_get(pkg.funcs, fn_name)
+    key := ppath + "::" + fn_name
+    if map_has(prog.func_by_key, key) == 0 { return "missing compiled function: " + key, stats }
+    fn_id := map_get(prog.func_by_key, key)
+
+    // Reset per-tx transient machine flags & take atomic pre-tx snapshot
+    m.max_alloc = max_alloc
+    stats.alloc_bytes = m.alloc_bytes
+    m.panicking = 0
+    m.oog = 0
+    m.panic_msg = ""
+    m.panic_val = nil
+    m.panic_stack = make([]GnoStackFrame, 0)
+    m.gas_used = 0
+    m.lends = make(Map[i64, Ref[GnoLend]])
+    m.frame_toks = make([]i64, 0)
+    snap := bc_tx_begin(mut m)
+
+    m.origin_addr = "g1wymu47drhr0kuq2098m792lytgtj2nyx77yrsm"
+    origin_prev := heap_alloc(mut m, val_realm_user(m.origin_addr))
+    m.next_cross_id = m.next_cross_id + 1
+    m.cur_cross_id = m.next_cross_id
+    m.cur_realm_val = val_realm_ex(ppath, "", origin_prev, m.cur_cross_id)
+
+    var call_args []Ref[GnoVal] = make([]Ref[GnoVal], 0)
+    if fn_decl.is_crossing == 1 {
+        push(mut call_args, m.cur_realm_val)
+    }
+    var ai i64 = 0
+    for ai < len(args) {
+        push(mut call_args, args[ai])
+        ai++
+    }
+
+    var fv Ref[GnoVal] = make_val(9, "func")
+    fv.pkg_name = ppath
+    fv.fn_decl = fn_decl
+    fv.bc_fn_id = fn_id
+    fv.env_id = pkg.env_id
+
+    m.cur_pkg = ppath
+    m.cur_realm = ppath
+    m.frame_realm = ppath
+    m.frame_ro_mode = 0
+    m.frame_ro_pkg = ""
+    m.frame_cross_depth = 1
+    m.next_alloc_gen = m.next_alloc_gen + 1
+    m.frame_alloc_gen = m.next_alloc_gen
+
+    m.bc_prog = prog
+    _ = bc_exec_call_reentrant(mut m, prog, fv, call_args, 0, 1, 0, 0, mut stats)
+    m.bc_prog = nil
+
+    if m.oog == 1 || m.panicking == 1 {
+        _ = bc_tx_rollback(mut m, snap, mut stats)
+        if m.oog == 0 && len(m.panic_stack) > 0 {
+            var st_out str = m.panic_msg + "\npanic: " + m.panic_msg + "\n"
+            var si i64 = len(m.panic_stack) - 1
+            for si >= 0 {
+                sf := m.panic_stack[si]
+                st_out = st_out + sf.fn_name + "()\n    " + sf.pkg_path + "/" + sf.file_name + ":" + i64_to_str(sf.line) + "\n"
+                si--
+            }
+            return st_out, stats
+        }
+        return m.panic_msg, stats
+    }
+
+    // Realm finalization non-persistability guards
+    if is_realm_path(ppath) == 1 {
+        var gi i64 = 0
+        for gi < len(pkg.var_names) {
+            vcid := env_lookup_local(m, pkg.env_id, pkg.var_names[gi])
+            if vcid >= 0 {
+                gv := heap_get(m, vcid)
+                up_err := find_unpersistable_realm_or_pin(m, gv, 0)
+                if len(up_err) > 0 {
+                    _ = bc_tx_rollback(mut m, snap, mut stats)
+                    return up_err, stats
+                }
+                uown := find_unreal_p_owner(m, gv, 0)
+                if len(uown) > 0 {
+                    _ = bc_tx_rollback(mut m, snap, mut stats)
+                    return "unexpected unreal object: type=*gnolang.HeapItemValue oid=" + pkgid_hex_for_p_pkg(uown) + ":0 isNewReal=false isDirty=false isNewDeleted=false refCount=0", stats
+                }
+            }
+            gi++
+        }
+    }
+    pks := map_keys(m.pkgs)
+    var pi i64 = 0
+    for pi < len(pks) {
+        pkp := pks[pi]
+        if pkp != ppath && is_realm_path(pkp) == 1 {
+            rpkg := map_get(m.pkgs, pkp)
+            var rgi i64 = 0
+            for rgi < len(rpkg.var_names) {
+                rvcid := env_lookup_local(m, rpkg.env_id, rpkg.var_names[rgi])
+                if rvcid >= 0 {
+                    up_err := find_unpersistable_realm_or_pin(m, heap_get(m, rvcid), 0)
+                    if len(up_err) > 0 {
+                        _ = bc_tx_rollback(mut m, snap, mut stats)
+                        return up_err, stats
+                    }
+                }
+                rgi++
+            }
+        }
+        pi++
+    }
+
+    // Commit modified realm globals into certified `std/avl` & charge storage gas
+    cerr := bc_tx_commit(mut m, snap, mut stats)
+    if len(cerr) > 0 {
+        return cerr, stats
+    }
+    return "", stats
+}

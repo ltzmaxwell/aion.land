@@ -1,0 +1,191 @@
+package tm2
+
+// Crash-safe binary Write-Ahead Log (WalDB) built on POSIX pread/pwrite/fsync.
+// Binary frame format:
+//   [4B magic "AWAL"][1B op (1=SET, 2=DEL, 3=COMMIT)][4B klen BE][4B vlen BE][key][val][8B checksum]
+// On open, replays all checksum-valid frames and safely discards any truncated/corrupted crash tail.
+
+type WalOp struct {
+    op  i64
+    key str
+    val str
+}
+
+type WalDB struct {
+    path      str
+    fd        i64
+    write_off i64
+    ops       []WalOp
+}
+
+func put_u32_be(mut buf []u8, v i64) i64 {
+    push(mut buf, (v >> 24) & 255)
+    push(mut buf, (v >> 16) & 255)
+    push(mut buf, (v >> 8) & 255)
+    push(mut buf, v & 255)
+    return 0
+}
+
+func get_u32_be(buf []u8, off i64) i64 {
+    n := len(buf)
+    if off < 0 || off + 3 >= n {
+        return 0
+    }
+    b0 := buf[off] & 255
+    b1 := buf[off + 1] & 255
+    b2 := buf[off + 2] & 255
+    b3 := buf[off + 3] & 255
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+// Formally verified binary WAL frame size invariant (overflow-safe, nopanic):
+// header (13B) + key + val + checksum (8B) >= 21B.
+func wal_frame_total_len(klen i64, vlen i64) i64
+    nopanic
+    requires klen >= 0 && klen <= 1073741824
+    requires vlen >= 0 && vlen <= 1073741824
+    ensures result == 13 + klen + vlen + 8
+    ensures result >= 21
+{
+    total := 13 + klen + vlen + 8
+    proof_assert(total >= 21)
+    return total
+}
+
+func wal_frame_checksum(op i64, k str, v str) str {
+    h := sha256_hex(i64_to_str(op) + ":" + i64_to_str(len(k)) + ":" + k + ":" + i64_to_str(len(v)) + ":" + v)
+    if len(h) >= 8 {
+        return str_slice(h, 0, 8)
+    }
+    return h
+}
+
+func wal_encode_frame(op i64, k str, v str) []u8 {
+    var buf []u8 = make([]u8, 0)
+    // Magic "AWAL"
+    push(mut buf, 65)
+    push(mut buf, 87)
+    push(mut buf, 65)
+    push(mut buf, 76)
+    push(mut buf, op & 255)
+    put_u32_be(mut buf, len(k))
+    put_u32_be(mut buf, len(v))
+    kb := str_to_bytes(k)
+    var i i64 = 0
+    for i < len(kb) {
+        push(mut buf, kb[i])
+        i++
+    }
+    vb := str_to_bytes(v)
+    var j i64 = 0
+    for j < len(vb) {
+        push(mut buf, vb[j])
+        j++
+    }
+    chk := str_to_bytes(wal_frame_checksum(op, k, v))
+    var c i64 = 0
+    for c < len(chk) {
+        push(mut buf, chk[c])
+        c++
+    }
+    return buf
+}
+
+func slice_bytes_range(buf []u8, lo i64, hi i64) []u8 {
+    var out []u8 = make([]u8, 0)
+    n := len(buf)
+    var i i64 = lo
+    for i < hi && i < n {
+        if i >= 0 {
+            push(mut out, buf[i])
+        }
+        i++
+    }
+    return out
+}
+
+func wal_open(path str, truncate i64) Ref[WalDB] {
+    var mode i64 = 1
+    if truncate == 1 {
+        mode = 2
+    }
+    fd := file_open(path, mode)
+    var db Ref[WalDB] = new(WalDB{
+        path: path,
+        fd: fd,
+        write_off: 0,
+        ops: make([]WalOp, 0),
+    })
+    if fd < 0 || truncate == 1 {
+        return db
+    }
+    sz := file_size(fd)
+    if sz <= 0 {
+        return db
+    }
+    raw := file_pread(fd, 0, sz)
+    n := len(raw)
+    var pos i64 = 0
+    for pos + 13 <= n {
+        // Verify magic "AWAL"
+        if raw[pos] != 65 || raw[pos + 1] != 87 || raw[pos + 2] != 65 || raw[pos + 3] != 76 {
+            break
+        }
+        op := raw[pos + 4] & 255
+        klen := get_u32_be(raw, pos + 5)
+        vlen := get_u32_be(raw, pos + 9)
+        if klen < 0 || klen > 1073741824 {
+            break
+        }
+        if vlen < 0 || vlen > 1073741824 {
+            break
+        }
+        flen := wal_frame_total_len(klen, vlen)
+        if pos + flen > n {
+            // Crash-truncated tail: stop cleanly at last valid committed frame!
+            break
+        }
+        proof_assert(pos + flen <= n)
+        k := bytes_to_str(slice_bytes_range(raw, pos + 13, pos + 13 + klen))
+        v := bytes_to_str(slice_bytes_range(raw, pos + 13 + klen, pos + 13 + klen + vlen))
+        got_chk := bytes_to_str(slice_bytes_range(raw, pos + 13 + klen + vlen, pos + 13 + klen + vlen + 8))
+        want_chk := wal_frame_checksum(op, k, v)
+        if got_chk != want_chk {
+            // Corrupted tail checksum: stop cleanly!
+            break
+        }
+        push(mut db.ops, WalOp{op: op, key: k, val: v})
+        pos = pos + 13 + klen + vlen + 8
+    }
+    db.write_off = pos
+    return db
+}
+
+func wal_append(mut db Ref[WalDB], op i64, k str, v str) i64 {
+    if is_nil(db) || db.fd < 0 {
+        return -1
+    }
+    frame := wal_encode_frame(op, k, v)
+    w := file_pwrite(db.fd, db.write_off, frame)
+    if w > 0 {
+        db.write_off = db.write_off + w
+        push(mut db.ops, WalOp{op: op, key: k, val: v})
+    }
+    return w
+}
+
+func wal_sync(mut db Ref[WalDB]) i64 {
+    if is_nil(db) || db.fd < 0 {
+        return -1
+    }
+    return file_fsync(db.fd)
+}
+
+func wal_close(mut db Ref[WalDB]) i64 {
+    if is_nil(db) || db.fd < 0 {
+        return 0
+    }
+    _ = file_close(db.fd)
+    db.fd = -1
+    return 0
+}

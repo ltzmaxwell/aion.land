@@ -1,0 +1,117 @@
+package iavl
+
+import "../amino"
+import "../crypto"
+import "../crypto/tmhash"
+
+func test_iavl_exact_node_hash_wire_format() {
+    // Verify single-leaf IAVL+ hash matches exact upstream writeHashBytes formula:
+    // SHA256(ZigZag(0) || ZigZag(1) || ZigZag(1) || EncodeBytes("alice") || EncodeBytes(SHA256("100")))
+    var t Ref[Tree] = new_tree()
+    assert(!tree_set(mut t, str_to_bytes("alice"), str_to_bytes("100")), "new key alice")
+    h1, v1, err := tree_save_version(mut t)
+    assert(err == "" && v1 == 1 && len(h1) == 32, "save v1")
+
+    var expected_pre []u8 = make([]u8, 0)
+    amino.encode_varint(mut expected_pre, 0)
+    amino.encode_varint(mut expected_pre, 1)
+    amino.encode_varint(mut expected_pre, 1)
+    amino.encode_byte_slice(mut expected_pre, str_to_bytes("alice"))
+    amino.encode_byte_slice(mut expected_pre, tmhash.sum(str_to_bytes("100")))
+    want_h1 := tmhash.sum(expected_pre)
+    assert(crypto.bytes_eq_ct(h1, want_h1), "exact byte-for-byte IAVL+ leaf hash parity!")
+}
+
+func test_iavl_avl_rotations_versions_and_removals() {
+    var t Ref[Tree] = new_tree()
+    // Insert 40 keys in descending + interleaved order to trigger LL, RR, LR, RL rotations!
+    var i i64 = 0
+    for i < 40 {
+        idx := (i * 17 + 13) % 40
+        k := "key_" + i64_to_str(100 + idx)
+        v := "val_v1_" + i64_to_str(idx)
+        _ = tree_set(mut t, str_to_bytes(k), str_to_bytes(v))
+        assert(node_check_invariants(t.root), "AVL+ invariants hold after every insert")
+        i++
+    }
+    assert(tree_size(t) == 40, "40 keys inserted")
+    h1, v1, e1 := tree_save_version(mut t)
+    assert(e1 == "" && v1 == 1 && len(h1) == 32, "saved v1")
+
+    // Update 10 keys and remove 15 keys in v2
+    i = 0
+    for i < 10 {
+        k := "key_" + i64_to_str(100 + i)
+        assert(tree_set(mut t, str_to_bytes(k), str_to_bytes("val_v2_" + i64_to_str(i))), "updated existing key")
+        i++
+    }
+    i = 20
+    for i < 35 {
+        k := "key_" + i64_to_str(100 + i)
+        rv, ok := tree_remove(mut t, str_to_bytes(k))
+        assert(ok && bytes_to_str(rv) == "val_v1_" + i64_to_str(i), "removed key returns old value")
+        assert(node_check_invariants(t.root), "AVL+ invariants hold after every remove")
+        i++
+    }
+    h2, v2, e2 := tree_save_version(mut t)
+    assert(e2 == "" && v2 == 2 && !crypto.bytes_eq_ct(h1, h2), "saved v2 with new root hash")
+    assert(tree_size(t) == 25, "25 keys remain in v2")
+
+    // Historical v1 queries remain completely intact (persistent CoW immutability!)
+    v1_val, v1_ok := tree_get_versioned(t, str_to_bytes("key_125"), 1)
+    assert(v1_ok && bytes_to_str(v1_val) == "val_v1_25", "v1 still has removed key_125")
+    _, v2_ok := tree_get_versioned(t, str_to_bytes("key_125"), 2)
+    assert(!v2_ok, "v2 does not have removed key_125")
+
+    v1_upd, _ := tree_get_versioned(t, str_to_bytes("key_105"), 1)
+    v2_upd, _ := tree_get_versioned(t, str_to_bytes("key_105"), 2)
+    assert(bytes_to_str(v1_upd) == "val_v1_5" && bytes_to_str(v2_upd) == "val_v2_5", "version isolation on updated key")
+
+    // Range scan sorted ascending
+    rks, rvs := tree_range(t, str_to_bytes("key_102"), str_to_bytes("key_106"), true)
+    assert(len(rks) == 4 && bytes_to_str(rks[0].data) == "key_102" && bytes_to_str(rvs[3].data) == "val_v2_5", "sorted range scan")
+}
+
+func test_iavl_existence_and_absence_proofs() {
+    var t Ref[Tree] = new_tree()
+    _ = tree_set(mut t, str_to_bytes("b"), str_to_bytes("vb"))
+    _ = tree_set(mut t, str_to_bytes("d"), str_to_bytes("vd"))
+    _ = tree_set(mut t, str_to_bytes("f"), str_to_bytes("vf"))
+    _ = tree_set(mut t, str_to_bytes("h"), str_to_bytes("vh"))
+    _ = tree_set(mut t, str_to_bytes("j"), str_to_bytes("vj"))
+    root, ver, err := tree_save_version(mut t)
+    assert(err == "" && ver == 1, "save v1")
+
+    // Existence proof for every present key
+    var present []str = make([]str, 0)
+    push(mut present, "b")
+    push(mut present, "d")
+    push(mut present, "f")
+    push(mut present, "h")
+    push(mut present, "j")
+    var i i64 = 0
+    for i < len(present) {
+        k := present[i]
+        val, ep, ok := tree_get_with_proof(t, str_to_bytes(k), 1)
+        assert(ok && bytes_to_str(val) == "v" + k, "get_with_proof ok")
+        assert(verify_existence_proof(ep, root, str_to_bytes(k), val) == "", "existence proof verifies")
+        assert(verify_existence_proof(ep, root, str_to_bytes(k), str_to_bytes("forged")) != "", "tampered value rejected")
+        i++
+    }
+
+    // Absence proofs: below min ("a"), between keys ("e"), above max ("z")
+    var absent []str = make([]str, 0)
+    push(mut absent, "a")
+    push(mut absent, "e")
+    push(mut absent, "z")
+    i = 0
+    for i < len(absent) {
+        ak := str_to_bytes(absent[i])
+        ap, aerr := tree_prove_absence(t, ak, 1)
+        assert(aerr == "", "build absence proof")
+        assert(verify_absence_proof(ap, root, ak) == "", "absence proof verifies")
+        // Proof for "e" must NOT verify for present key "d" or "f"
+        assert(verify_absence_proof(ap, root, str_to_bytes("d")) != "", "absence proof rejects existing key")
+        i++
+    }
+}

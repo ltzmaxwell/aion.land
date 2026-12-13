@@ -1,0 +1,1091 @@
+package netnode
+
+import "../amino"
+import "../bft/abci"
+import "../bft/blockchain"
+import "../bft/blockstore"
+import "../bft/consensus"
+import "../bft/mempool"
+import "../bft/node"
+import "../bft/privval"
+import "../bft/rpc"
+import "../bft/state"
+import "../bft/types"
+import "../bft/wal"
+import "../crypto"
+import "../crypto/merkle"
+import "../crypto/tmhash"
+import "../p2p"
+import "../sdk"
+import "../storage"
+
+// Production multi-threaded Tendermint2 Daemon Engine:
+// - Real POSIX TCP P2P transport with X25519 + HKDF-SHA256 + ChaCha20-Poly1305 SecretConnection
+// - Real crash-safe DiskBlockStore, DiskWAL, and atomic FilePV (priv_validator_state.json)
+// - Live event-driven ConsensusReactor + TimeoutTicker + MempoolReactor + BlockchainReactor
+//   powered by Chan[T], Mutex[T], thread_spawn, and chan_select
+// - Live HTTP/1.1 JSON-RPC 2.0 server with broadcast_tx_commit EventBus waiters
+
+const CH_SYNC_COMMIT u8 = 65  // Block + SeenCommit response for Aion tip fast-sync
+const CH_MCONN_PONG  u8 = 255 // Internal sentinel instructing peer TX thread to emit MConnection PacketPong
+
+type OutboundP2PMsg struct {
+    ch_id   u8
+    payload []u8
+}
+
+type InboundP2PMsg struct {
+    peer_id str
+    ch_id   u8
+    payload []u8
+}
+
+type PeerConnectedEvent struct {
+    peer_id              str
+    addr_key             str
+    fd                   i64
+    sc                   Ref[SecretConnection]
+    supports_sync_commit bool
+}
+
+type ActivePeer struct {
+    peer_id              str
+    addr_key             str
+    fd                   i64
+    send_ch              Chan[OutboundP2PMsg]
+    height               i64
+    supports_sync_commit bool
+}
+
+type CommitWaiter struct {
+    tx_hash  str
+    req_id   str
+    reply_ch Chan[str]
+    added_ms i64
+}
+
+type WSSubscriber struct {
+    sub_id str
+    query  str
+    out_ch Chan[str]
+}
+
+type WSControlEvent struct {
+    is_subscribe bool
+    sub_id       str
+    query        str
+    out_ch       Chan[str]
+}
+
+type DaemonConfig struct {
+    home_dir             str
+    moniker              str
+    p2p_port             i64
+    rpc_port             i64
+    peer_addrs           []str // "127.0.0.1:27656"
+    timeout_propose_ms   i64
+    timeout_prevote_ms   i64
+    timeout_precommit_ms i64
+    timeout_commit_ms    i64
+    max_heights          i64 // 0 = run forever until SIGINT/SIGTERM
+}
+
+type LiveDaemon struct {
+    cfg              DaemonConfig
+    chain_id         str
+    node_key         NodeKey
+    pv_state_path    str
+    fpv              Ref[FilePV]
+    is_validator     bool
+    val_index        i64
+    dwal             Ref[DiskWAL]
+    dbs              Ref[DiskBlockStore]
+    mp               Ref[CListMempool]
+    app              Ref[BaseApp]
+    cs               Ref[ConsensusState]
+    bp               Ref[BlockPool]
+    rpc_env          Ref[Environment]
+    peers            []ActivePeer
+    waiters          []CommitWaiter
+    ws_subs          []WSSubscriber
+    // Consensus wall-clock timers & round progress
+    step_start_ms    i64
+    sent_propose     bool
+    sent_prevote     bool
+    sent_precommit   bool
+    last_rebcast     i64
+    last_sync_req    i64
+    commit_wait_ms   i64
+    in_commit_wait   bool
+    // Upstream Amino Any gossip caches for current height/round
+    prop_wire        []u8
+    part_wires       []Bytes
+    vote_wires       []Bytes
+    // Incoming 64 KiB BlockPartSet reassembly state (handles out-of-order Proposal + Parts)
+    pending_prop     Proposal
+    has_pending_prop bool
+    pending_parts    Ref[PartSet]
+    orphan_parts     []Part
+    orphan_h         i64
+    orphan_r         i64
+}
+
+func node_has_sync_commit_channel(ni NodeInfo) bool {
+    var i i64 = 0
+    for i < len(ni.channels) {
+        if ni.channels[i] == CH_SYNC_COMMIT {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+func daemon_local_node_info(d Ref[LiveDaemon]) NodeInfo {
+    var chs []u8 = make([]u8, 0)
+    push(mut chs, p2p.CH_CONS_STATE)
+    push(mut chs, p2p.CH_CONS_DATA)
+    push(mut chs, p2p.CH_CONS_VOTE)
+    push(mut chs, p2p.CH_CONS_VBITS)
+    push(mut chs, p2p.CH_MEMPOOL)
+    push(mut chs, p2p.CH_BLOCKCHAIN)
+    push(mut chs, CH_SYNC_COMMIT)
+    return NodeInfo{
+        net_address: NetAddress{
+            id: p2p.node_key_id(d.node_key),
+            ip: "127.0.0.1",
+            port: d.cfg.p2p_port,
+        },
+        network: d.chain_id,
+        software: "tm2-aion",
+        version: "v1.0.0-rc.0",
+        channels: chs,
+        moniker: d.cfg.moniker,
+        rpc_address: "tcp://127.0.0.1:" + i64_to_str(d.cfg.rpc_port),
+    }
+}
+
+func empty_proposal() Proposal {
+    return Proposal{
+        height: 0, round: 0, pol_round: -1,
+        block_id: types.zero_block_id(), timestamp_sec: 0, signature: make([]u8, 0),
+    }
+}
+
+func default_daemon_config(home str, moniker str, p2p_port i64, rpc_port i64, peers []str) DaemonConfig {
+    return DaemonConfig{
+        home_dir: home,
+        moniker: moniker,
+        p2p_port: p2p_port,
+        rpc_port: rpc_port,
+        peer_addrs: peers,
+        timeout_propose_ms: 800,
+        timeout_prevote_ms: 400,
+        timeout_precommit_ms: 400,
+        timeout_commit_ms: 400,
+        max_heights: 0,
+    }
+}
+
+func encode_block_and_commit(blk Block, cm Commit) []u8 {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, blockchain.encode_block(blk))
+    _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, blockchain.encode_commit(cm))
+    return buf
+}
+
+func decode_block_and_commit(buf []u8) (Block, Commit, str) {
+    eb := blockchain.empty_block()
+    ec := types.empty_commit()
+    var blk Block = eb
+    var cm Commit = ec
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return eb, ec, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return eb, ec, e }
+            b, be := blockchain.decode_block(bs)
+            if be != "" { return eb, ec, be }
+            blk = b
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return eb, ec, e }
+            c, ce := blockchain.decode_commit(bs)
+            if ce != "" { return eb, ec, ce }
+            cm = c
+            off = off + n
+        } else {
+            return eb, ec, "unexpected field in BlockAndCommit"
+        }
+    }
+    return blk, cm, ""
+}
+
+// Boots a LiveDaemon from its persistent `--home` directory, replaying ALL committed blocks
+// from `data/blockstore.wal` through BaseApp + State so crash/restart restores exact AppHash!
+func boot_live_daemon(cfg DaemonConfig) (Ref[LiveDaemon], str) {
+    herr := storage.init_home_dirs(cfg.home_dir)
+    if herr != "" {
+        return nil, herr
+    }
+    gb, ge := storage.load_genesis_bundle(cfg.home_dir + "/config/genesis.cfg")
+    if ge != "" {
+        return nil, "load genesis failed: " + ge
+    }
+    nk, nke := storage.load_node_key(cfg.home_dir + "/config/node_key.json")
+    if nke != "" {
+        return nil, "load node_key failed: " + nke
+    }
+    val_pv, pve := storage.load_priv_validator_key(cfg.home_dir + "/config/priv_validator_key.json")
+    if pve != "" {
+        return nil, "load priv_validator_key failed: " + pve
+    }
+    pv_state_path := cfg.home_dir + "/data/priv_validator_state.json"
+    fpv, fpve := storage.load_priv_validator_state(pv_state_path, val_pv)
+    if fpve != "" {
+        return nil, "load priv_validator_state failed: " + fpve
+    }
+    dwal, dwe := storage.disk_wal_open(cfg.home_dir + "/data/cs.wal")
+    if dwe != "" {
+        return nil, "open DiskWAL failed: " + dwe
+    }
+    dbs, dbse := storage.disk_bs_open(cfg.home_dir + "/data/blockstore.wal")
+    if dbse != "" {
+        return nil, "open DiskBlockStore failed: " + dbse
+    }
+
+    // Init BaseApp from genesis accounts
+    var app Ref[BaseApp] = sdk.new_base_app(cfg.moniker)
+    var addrs []Address = make([]Address, 0)
+    var coins []str = make([]str, 0)
+    var i i64 = 0
+    for i < len(gb.accounts) {
+        push(mut addrs, gb.accounts[i].address)
+        push(mut coins, gb.accounts[i].coins)
+        i++
+    }
+    ierr := sdk.baseapp_init_chain(mut app, gb.doc.chain_id, addrs, coins)
+    if ierr != "" {
+        return nil, "InitChain failed: " + ierr
+    }
+    _ = sdk.baseapp_commit(mut app)
+    var gen GenesisDoc = gb.doc
+    gen.app_hash = sdk.baseapp_last_commit_id(app).hash
+
+    st0, ste := state.make_genesis_state(gen)
+    if ste != "" {
+        return nil, "make_genesis_state failed: " + ste
+    }
+    var st State = st0
+    var mp Ref[CListMempool] = mempool.new_clist_mempool(mempool.default_config(), gen.initial_height)
+    var sw Ref[Switch] = p2p.new_switch(nk, gen.chain_id, cfg.moniker, "127.0.0.1", cfg.p2p_port, p2p.default_tm2_channels())
+    var env Ref[Environment] = rpc.new_environment(gen, st, dbs.bs, mp, app, sw)
+
+    // Replay all persisted blocks 1..disk_h through BaseApp + State + RPC tx_index!
+    disk_h := blockstore.bs_height(dbs.bs)
+    var last_cm Commit = types.empty_commit()
+    var h i64 = 1
+    for h <= disk_h {
+        blk, bok := blockstore.bs_load_block(dbs.bs, h)
+        if !bok {
+            return nil, "missing persisted block at height " + i64_to_str(h)
+        }
+        cm, cok := blockstore.bs_load_seen_commit(dbs.bs, h)
+        if cok {
+            last_cm = cm
+        }
+        dres, eres, app_hash, eerr := node.node_execute_block_app(mut app, blk)
+        if eerr != "" {
+            return nil, "replay block " + i64_to_str(h) + " failed: " + eerr
+        }
+        parts := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
+        bid := BlockID{hash: types.block_hash(blk), parts_header: types.part_set_header(parts)}
+        nst, uerr := state.update_state(st, bid, blk.header, dres, eres.validator_updates, app_hash)
+        if uerr != "" {
+            return nil, "replay update_state " + i64_to_str(h) + " failed: " + uerr
+        }
+        st = nst
+        rpc.env_index_block_results(mut env, h, blk.txs, dres, eres)
+        h++
+    }
+    env.state = st
+
+    var cs Ref[ConsensusState] = consensus.new_consensus_state(st, fpv, dbs.bs, dwal.cwal)
+    if disk_h > 0 {
+        cs.last_commit = last_cm
+    }
+    vidx, _, is_val := types.valset_get_by_address(st.validators, fpv.address)
+    var bp Ref[BlockPool] = blockchain.new_block_pool(disk_h + 1)
+
+    now := time_ms()
+    return new(LiveDaemon{
+        cfg: cfg,
+        chain_id: gen.chain_id,
+        node_key: nk,
+        pv_state_path: pv_state_path,
+        fpv: fpv,
+        is_validator: is_val,
+        val_index: vidx,
+        dwal: dwal,
+        dbs: dbs,
+        mp: mp,
+        app: app,
+        cs: cs,
+        bp: bp,
+        rpc_env: env,
+        peers: make([]ActivePeer, 0),
+        waiters: make([]CommitWaiter, 0),
+        ws_subs: make([]WSSubscriber, 0),
+        step_start_ms: now,
+        sent_propose: false,
+        sent_prevote: false,
+        sent_precommit: false,
+        last_rebcast: now,
+        last_sync_req: now,
+        commit_wait_ms: 0,
+        in_commit_wait: false,
+        prop_wire: make([]u8, 0),
+        part_wires: make([]Bytes, 0),
+        vote_wires: make([]Bytes, 0),
+        pending_prop: empty_proposal(),
+        has_pending_prop: false,
+        pending_parts: nil,
+        orphan_parts: make([]Part, 0),
+        orphan_h: 0,
+        orphan_r: 0,
+    }), ""
+}
+
+func daemon_find_peer(peers []ActivePeer, peer_id str) i64 {
+    var i i64 = 0
+    for i < len(peers) {
+        if peers[i].peer_id == peer_id {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+func daemon_find_peer_addr(peers []ActivePeer, addr_key str) i64 {
+    var i i64 = 0
+    for i < len(peers) {
+        if peers[i].addr_key == addr_key {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+func daemon_send_to_peer(peers []ActivePeer, peer_id str, ch_id u8, payload []u8) {
+    idx := daemon_find_peer(peers, peer_id)
+    if idx >= 0 {
+        _ = chan_try_send(peers[idx].send_ch, OutboundP2PMsg{ch_id: ch_id, payload: payload})
+    }
+}
+
+func daemon_broadcast(peers []ActivePeer, ch_id u8, payload []u8) {
+    var i i64 = 0
+    for i < len(peers) {
+        _ = chan_try_send(peers[i].send_ch, OutboundP2PMsg{ch_id: ch_id, payload: payload})
+        i++
+    }
+}
+
+// Updates rpc_env's live Switch peer list count so `/net_info` reflects real TCP connections!
+func daemon_sync_net_info_peers(mut d Ref[LiveDaemon]) {
+    var sw Ref[Switch] = d.rpc_env.p2p_switch
+    var ps []Peer = make([]Peer, 0)
+    var i i64 = 0
+    for i < len(d.peers) {
+        push(mut ps, Peer{
+            id: d.peers[i].peer_id,
+            info: sw.node_info,
+            mconn: nil,
+            is_outbound: true,
+            is_stopped: false,
+        })
+        i++
+    }
+    sw.peers = ps
+}
+
+func daemon_reset_round_flags(mut d Ref[LiveDaemon], now i64) {
+    d.step_start_ms = now
+    d.sent_propose = false
+    d.sent_prevote = false
+    d.sent_precommit = false
+    d.last_rebcast = now
+}
+
+func daemon_notify_commit_waiters(mut d Ref[LiveDaemon], height i64, txs []Bytes, dres []ResponseDeliverTx) {
+    var kept []CommitWaiter = make([]CommitWaiter, 0)
+    var i i64 = 0
+    for i < len(d.waiters) {
+        w := d.waiters[i]
+        var matched bool = false
+        var j i64 = 0
+        for j < len(txs) && j < len(dres) {
+            if tmhash.sum_hex(txs[j].data) == w.tx_hash {
+                js := "{\"height\":" + i64_to_str(height) + ",\"hash\":\"" + w.tx_hash + "\",\"deliver_tx\":{\"code\":" + i64_to_str(dres[j].base.code) + ",\"log\":\"" + dres[j].base.log + "\"}}"
+                _ = chan_try_send(w.reply_ch, rpc.rpc_response_to_json(rpc.rpc_ok(w.req_id, js)))
+                matched = true
+                break
+            }
+            j++
+        }
+        if !matched {
+            push(mut kept, w)
+        }
+        i++
+    }
+    d.waiters = kept
+}
+
+func daemon_handle_ws_ctrl(mut d Ref[LiveDaemon], ev WSControlEvent) {
+    if ev.is_subscribe {
+        var subs []WSSubscriber = d.ws_subs
+        push(mut subs, WSSubscriber{sub_id: ev.sub_id, query: ev.query, out_ch: ev.out_ch})
+        d.ws_subs = subs
+    } else {
+        var kept []WSSubscriber = make([]WSSubscriber, 0)
+        var i i64 = 0
+        for i < len(d.ws_subs) {
+            if d.ws_subs[i].sub_id != ev.sub_id {
+                push(mut kept, d.ws_subs[i])
+            }
+            i++
+        }
+        d.ws_subs = kept
+    }
+}
+
+func daemon_publish_ws_events(mut d Ref[LiveDaemon], blk Block, app_hash []u8, dres []ResponseDeliverTx) {
+    if len(d.ws_subs) > 0 {
+        bh_hex := crypto.bytes_to_hex(types.block_hash(blk))
+        ah_hex := crypto.bytes_to_hex(app_hash)
+        h_s := i64_to_str(blk.header.height)
+        var i i64 = 0
+        for i < len(d.ws_subs) {
+            sub := d.ws_subs[i]
+            is_nb := http_find_substr(sub.query, "NewBlock") >= 0 || len(sub.query) == 0
+            is_tx := http_find_substr(sub.query, "Tx") >= 0
+            if is_nb {
+                nb_js := "{\"query\":\"" + sub.query + "\",\"data\":{\"type\":\"tendermint/event/NewBlock\",\"value\":{\"block\":{\"header\":{\"chain_id\":\"" + blk.header.chain_id + "\",\"height\":" + h_s + ",\"num_txs\":" + i64_to_str(len(blk.txs)) + ",\"hash\":\"" + bh_hex + "\",\"app_hash\":\"" + ah_hex + "\"}}}}}"
+                _ = chan_try_send(sub.out_ch, rpc.rpc_response_to_json(rpc.rpc_ok(sub.sub_id, nb_js)))
+            }
+            if is_tx {
+                var j i64 = 0
+                for j < len(blk.txs) && j < len(dres) {
+                    th := tmhash.sum_hex(blk.txs[j].data)
+                    tx_js := "{\"query\":\"" + sub.query + "\",\"data\":{\"type\":\"tendermint/event/Tx\",\"value\":{\"TxResult\":{\"height\":" + h_s + ",\"index\":" + i64_to_str(j) + ",\"hash\":\"" + th + "\",\"result\":{\"code\":" + i64_to_str(dres[j].base.code) + "}}}}}"
+                    _ = chan_try_send(sub.out_ch, rpc.rpc_response_to_json(rpc.rpc_ok(sub.sub_id, tx_js)))
+                    j++
+                }
+            }
+            i++
+        }
+    }
+}
+
+func daemon_clear_proposal_assembly(mut d Ref[LiveDaemon]) {
+    d.prop_wire = make([]u8, 0)
+    d.part_wires = make([]Bytes, 0)
+    d.pending_prop = empty_proposal()
+    d.has_pending_prop = false
+    d.pending_parts = nil
+    d.orphan_parts = make([]Part, 0)
+    d.orphan_h = 0
+    d.orphan_r = 0
+}
+
+func daemon_try_assemble_proposal(mut d Ref[LiveDaemon]) bool {
+    if !d.has_pending_prop || is_nil(d.pending_parts) || d.cs.has_proposal_block {
+        return false
+    }
+    if !types.part_set_is_complete(d.pending_parts) {
+        return false
+    }
+    blk, berr := types.block_from_part_set(d.pending_parts)
+    if berr != "" {
+        return false
+    }
+    if !crypto.bytes_eq_ct(types.block_hash(blk), d.pending_prop.block_id.hash) {
+        return false
+    }
+    var cs Ref[ConsensusState] = d.cs
+    rerr := consensus.cs_receive_proposal(mut cs, d.pending_prop, blk, d.pending_parts)
+    if rerr == "" {
+        d.prop_wire = types.encode_proposal_msg_any(d.pending_prop)
+        var pws []Bytes = make([]Bytes, 0)
+        var i i64 = 0
+        for i < d.pending_parts.total {
+            push(mut pws, merkle.bytes_of(types.encode_block_part_msg_any(d.pending_prop.height, d.pending_prop.round, d.pending_parts.parts[i])))
+            i++
+        }
+        d.part_wires = pws
+        return true
+    }
+    return false
+}
+
+// Commits a finalized consensus block to DiskBlockStore + DiskWAL + BaseApp + State + Mempool + RPC!
+func daemon_commit_consensus_block(mut d Ref[LiveDaemon], blk Block, round i64, now i64) str {
+    var app Ref[BaseApp] = d.app
+    dres, eres, app_hash, eerr := node.node_execute_block_app(mut app, blk)
+    if eerr != "" {
+        return eerr
+    }
+    var cs Ref[ConsensusState] = d.cs
+    // Extract commit before cs_finalize_commit advances height
+    var hvs Ref[HeightVoteSet] = cs.votes
+    pcs := consensus.hvs_precommits(mut hvs, round)
+    cm, cmerr := types.vote_set_make_commit(pcs)
+    if cmerr != "" {
+        return cmerr
+    }
+    // Persist block + commit to DiskBlockStore BEFORE finalizing memory state!
+    var dbs Ref[DiskBlockStore] = d.dbs
+    // Save directly to disk file (cs_finalize_commit saves into dbs.bs in-memory!)
+    frame, ferr := storage.encode_bs_record(blk, cm)
+    if ferr != "" { return ferr }
+    w := file_pwrite(dbs.fd, dbs.write_off, frame)
+    if w != len(frame) { return "short write to DiskBlockStore" }
+    _ = file_fsync(dbs.fd)
+    dbs.write_off = dbs.write_off + w
+
+    // Persist EndHeight marker to DiskWAL!
+    var dwal Ref[DiskWAL] = d.dwal
+    _ = storage.disk_wal_write_end_height(mut dwal, blk.header.height)
+
+    // Now advance ConsensusState (saves into dbs.bs + updates State + resets to H+1)
+    _, _, cerr := consensus.cs_finalize_commit(mut cs, round, dres, eres.validator_updates, app_hash)
+    if cerr != "" {
+        return cerr
+    }
+    var mp Ref[CListMempool] = d.mp
+    mempool.mp_update(mut mp, blk.header.height, blk.txs)
+
+    var env Ref[Environment] = d.rpc_env
+    env.state = cs.state
+    rpc.env_index_block_results(mut env, blk.header.height, blk.txs, dres, eres)
+
+    // Keep BlockPool height synced above committed height
+    var bp Ref[BlockPool] = d.bp
+    if bp.height <= blk.header.height {
+        bp.height = blk.header.height + 1
+    }
+
+    daemon_notify_commit_waiters(mut d, blk.header.height, blk.txs, dres)
+    daemon_publish_ws_events(mut d, blk, app_hash, dres)
+
+    // Clear per-height gossip caches & enter commit wait
+    daemon_clear_proposal_assembly(mut d)
+    d.vote_wires = make([]Bytes, 0)
+    daemon_reset_round_flags(mut d, now)
+    d.in_commit_wait = true
+    d.commit_wait_ms = now
+
+    // Broadcast new height status (CH_BLOCKCHAIN) + NewRoundStep (CH_CONS_STATE) to all peers!
+    st_msg := blockchain.encode_bc_msg(BlockchainWireMsg{
+        kind: blockchain.BC_MSG_STATUS_RESPONSE,
+        height: blk.header.height,
+        block: blockchain.empty_block(),
+    })
+    daemon_broadcast(d.peers, p2p.CH_BLOCKCHAIN, st_msg)
+    nrs := types.encode_new_round_step_any(cs.height, cs.round, cs.step, 0, round)
+    daemon_broadcast(d.peers, p2p.CH_CONS_STATE, nrs)
+    return ""
+}
+
+// Applies a fast-synced block (received over TCP CH_SYNC_COMMIT) with full BFT2 Commit verification!
+func daemon_apply_synced_block(mut d Ref[LiveDaemon], blk Block, cm Commit, now i64) str {
+    cur_h := blockstore.bs_height(d.dbs.bs)
+    if blk.header.height != cur_h + 1 {
+        return "not next height"
+    }
+    verr := state.validate_block(d.cs.state, blk)
+    if verr != "" {
+        return "sync validate_block failed: " + verr
+    }
+    parts := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
+    bid := BlockID{hash: types.block_hash(blk), parts_header: types.part_set_header(parts)}
+    cerr := types.verify_commit(d.cs.state.validators, d.chain_id, bid, blk.header.height, cm)
+    if cerr != "" {
+        return "sync verify_commit failed: " + cerr
+    }
+    var dbs Ref[DiskBlockStore] = d.dbs
+    serr := storage.disk_bs_save_block(mut dbs, blk, parts, cm)
+    if serr != "" {
+        return serr
+    }
+    var dwal Ref[DiskWAL] = d.dwal
+    _ = storage.disk_wal_write_end_height(mut dwal, blk.header.height)
+
+    var app Ref[BaseApp] = d.app
+    dres, eres, app_hash, eerr := node.node_execute_block_app(mut app, blk)
+    if eerr != "" {
+        return eerr
+    }
+    nst, uerr := state.update_state(d.cs.state, bid, blk.header, dres, eres.validator_updates, app_hash)
+    if uerr != "" {
+        return uerr
+    }
+    var cs Ref[ConsensusState] = d.cs
+    cs.state = nst
+    cs.height = blk.header.height + 1
+    cs.round = 0
+    cs.step = consensus.ROUND_STEP_NEW_HEIGHT
+    cs.locked_round = -1
+    cs.has_locked_block = false
+    cs.valid_round = -1
+    cs.has_valid_block = false
+    cs.has_proposal = false
+    cs.has_proposal_block = false
+    cs.last_commit = cm
+    cs.votes = consensus.new_height_vote_set(nst.chain_id, blk.header.height + 1, nst.validators)
+
+    var mp Ref[CListMempool] = d.mp
+    mempool.mp_update(mut mp, blk.header.height, blk.txs)
+
+    var env Ref[Environment] = d.rpc_env
+    env.state = nst
+    rpc.env_index_block_results(mut env, blk.header.height, blk.txs, dres, eres)
+
+    var bp Ref[BlockPool] = d.bp
+    bp.height = blk.header.height + 1
+
+    daemon_notify_commit_waiters(mut d, blk.header.height, blk.txs, dres)
+    daemon_publish_ws_events(mut d, blk, app_hash, dres)
+    daemon_clear_proposal_assembly(mut d)
+    d.vote_wires = make([]Bytes, 0)
+    daemon_reset_round_flags(mut d, now)
+    d.in_commit_wait = false
+    return ""
+}
+
+// Handles an incoming encrypted TCP P2P message on any TM2 reactor channel.
+func daemon_handle_p2p_msg(mut d Ref[LiveDaemon], m InboundP2PMsg, now i64) i64 {
+    if m.ch_id == p2p.CH_BLOCKCHAIN {
+        wm, derr := blockchain.decode_bc_msg(m.payload)
+        if derr != "" {
+            return 0
+        }
+        if wm.kind == blockchain.BC_MSG_STATUS_REQUEST {
+            resp := blockchain.encode_bc_msg(BlockchainWireMsg{
+                kind: blockchain.BC_MSG_STATUS_RESPONSE,
+                height: blockstore.bs_height(d.dbs.bs),
+                block: blockchain.empty_block(),
+            })
+            daemon_send_to_peer(d.peers, m.peer_id, p2p.CH_BLOCKCHAIN, resp)
+            return 0
+        }
+        if wm.kind == blockchain.BC_MSG_STATUS_RESPONSE {
+            idx := daemon_find_peer(d.peers, m.peer_id)
+            if idx >= 0 {
+                var ps []ActivePeer = d.peers
+                var p ActivePeer = ps[idx]
+                if wm.height > p.height {
+                    p.height = wm.height
+                }
+                ps[idx] = p
+                d.peers = ps
+            }
+            var bp Ref[BlockPool] = d.bp
+            blockchain.bp_set_peer_height(mut bp, m.peer_id, wm.height)
+            return 0
+        }
+        if wm.kind == blockchain.BC_MSG_BLOCK_REQUEST {
+            blk, bok := blockstore.bs_load_block(d.dbs.bs, wm.height)
+            if !bok {
+                nb := blockchain.encode_bc_msg(BlockchainWireMsg{
+                    kind: blockchain.BC_MSG_NO_BLOCK,
+                    height: wm.height,
+                    block: blockchain.empty_block(),
+                })
+                daemon_send_to_peer(d.peers, m.peer_id, p2p.CH_BLOCKCHAIN, nb)
+                return 0
+            }
+            // Always send exact upstream Amino Any /tm.BlockResponse on CH_BLOCKCHAIN (0x40)!
+            bresp := blockchain.encode_bc_msg(BlockchainWireMsg{
+                kind: blockchain.BC_MSG_BLOCK_RESPONSE,
+                height: wm.height,
+                block: blk,
+            })
+            daemon_send_to_peer(d.peers, m.peer_id, p2p.CH_BLOCKCHAIN, bresp)
+            // Only send CH_SYNC_COMMIT (0x41) to peers that advertised 0x41 in NodeInfo.channels!
+            pidx := daemon_find_peer(d.peers, m.peer_id)
+            if pidx >= 0 && d.peers[pidx].supports_sync_commit {
+                cm, cok := blockstore.bs_load_seen_commit(d.dbs.bs, wm.height)
+                if cok {
+                    daemon_send_to_peer(d.peers, m.peer_id, CH_SYNC_COMMIT, encode_block_and_commit(blk, cm))
+                }
+            }
+            return 0
+        }
+        return 0
+    }
+
+    if m.ch_id == CH_SYNC_COMMIT {
+        blk, cm, derr := decode_block_and_commit(m.payload)
+        if derr == "" {
+            _ = daemon_apply_synced_block(mut d, blk, cm, now)
+        }
+        return 0
+    }
+
+    if m.ch_id == p2p.CH_MEMPOOL {
+        var app Ref[BaseApp] = d.app
+        cres := sdk.baseapp_check_tx(mut app, RequestCheckTx{tx: m.payload, check_typ: 0})
+        if cres.base.code == 0 {
+            var mp Ref[CListMempool] = d.mp
+            _ = mempool.mp_check_tx(mut mp, m.payload, cres.gas_wanted)
+        }
+        return 0
+    }
+
+    if m.ch_id == p2p.CH_CONS_DATA {
+        env, aerr := amino.unmarshal_any(m.payload, 0)
+        if aerr != "" {
+            return 0
+        }
+        if env.type_url == types.TYPE_URL_PROPOSAL_MSG {
+            prop, perr := types.decode_proposal_msg_value(env.value)
+            if perr != "" || prop.height != d.cs.height {
+                return 0
+            }
+            var cs Ref[ConsensusState] = d.cs
+            if prop.round > cs.round {
+                _ = consensus.cs_enter_new_round(mut cs, prop.round)
+                daemon_clear_proposal_assembly(mut d)
+                d.vote_wires = make([]Bytes, 0)
+                daemon_reset_round_flags(mut d, now)
+            }
+            if prop.round == cs.round && !cs.has_proposal_block && !d.has_pending_prop {
+                d.pending_prop = prop
+                d.has_pending_prop = true
+                d.pending_parts = types.new_part_set_from_header(prop.block_id.parts_header)
+                // Drain any orphan BlockPartMessages that arrived before ProposalMessage
+                if d.orphan_h == prop.height && d.orphan_r == prop.round {
+                    var oi i64 = 0
+                    var pps Ref[PartSet] = d.pending_parts
+                    for oi < len(d.orphan_parts) {
+                        _, _ = types.part_set_add_part(mut pps, d.orphan_parts[oi])
+                        oi++
+                    }
+                    d.pending_parts = pps
+                    d.orphan_parts = make([]Part, 0)
+                }
+                _ = daemon_try_assemble_proposal(mut d)
+            }
+            return 0
+        }
+        if env.type_url == types.TYPE_URL_BLOCK_PART_MSG {
+            bph, bpr, part, berr := types.decode_block_part_msg_value(env.value)
+            if berr != "" || bph != d.cs.height {
+                return 0
+            }
+            var cs Ref[ConsensusState] = d.cs
+            if bpr > cs.round {
+                _ = consensus.cs_enter_new_round(mut cs, bpr)
+                daemon_clear_proposal_assembly(mut d)
+                d.vote_wires = make([]Bytes, 0)
+                daemon_reset_round_flags(mut d, now)
+            }
+            if bpr == cs.round && !cs.has_proposal_block {
+                if d.has_pending_prop && !is_nil(d.pending_parts) {
+                    var pps Ref[PartSet] = d.pending_parts
+                    _, _ = types.part_set_add_part(mut pps, part)
+                    d.pending_parts = pps
+                    _ = daemon_try_assemble_proposal(mut d)
+                } else {
+                    if d.orphan_h != bph || d.orphan_r != bpr {
+                        d.orphan_parts = make([]Part, 0)
+                        d.orphan_h = bph
+                        d.orphan_r = bpr
+                    }
+                    if len(d.orphan_parts) < 256 {
+                        var ops []Part = d.orphan_parts
+                        push(mut ops, part)
+                        d.orphan_parts = ops
+                    }
+                }
+            }
+            return 0
+        }
+        return 0
+    }
+
+    if m.ch_id == p2p.CH_CONS_VOTE {
+        v, derr := types.decode_vote_msg_any(m.payload)
+        if derr != "" {
+            return 0
+        }
+        if v.height != d.cs.height {
+            return 0
+        }
+        var cs Ref[ConsensusState] = d.cs
+        _, _, _ = consensus.cs_add_vote(mut cs, v)
+        // Tendermint2 +1/3 RoundSkip rule: if >1/3 voting power has voted in a higher round, skip straight to it!
+        if v.round > cs.round {
+            tot := cs.state.validators.total_voting_power
+            var hvs Ref[HeightVoteSet] = cs.votes
+            var rsum i64 = 0
+            if v.vote_type == types.PREVOTE_TYPE {
+                rsum = consensus.hvs_prevotes(mut hvs, v.round).sum
+            } else {
+                rsum = consensus.hvs_precommits(mut hvs, v.round).sum
+            }
+            if tot > 0 && rsum > tot / 3 {
+                _ = consensus.cs_enter_new_round(mut cs, v.round)
+                daemon_clear_proposal_assembly(mut d)
+                d.vote_wires = make([]Bytes, 0)
+                daemon_reset_round_flags(mut d, now)
+            }
+        }
+        return 0
+    }
+    return 0
+}
+
+// Drives one tick of Fast-Sync + BFT2 Consensus + TimeoutTicker!
+func daemon_step_consensus_and_sync(mut d Ref[LiveDaemon], now i64) i64 {
+    local_h := blockstore.bs_height(d.dbs.bs)
+
+    // Periodic status heartbeat every 2000ms (keeps TCP SecretConnections alive & propagates tip height)
+    if now - d.last_sync_req >= 2000 && len(d.peers) > 0 {
+        d.last_sync_req = now
+        hb := blockchain.encode_bc_msg(BlockchainWireMsg{
+            kind: blockchain.BC_MSG_STATUS_RESPONSE,
+            height: local_h,
+            block: blockchain.empty_block(),
+        })
+        daemon_broadcast(d.peers, p2p.CH_BLOCKCHAIN, hb)
+    }
+
+    // 1. Fast-Sync check: if any peer is ahead of local_h, request next block over CH_BLOCKCHAIN!
+    var max_ph i64 = 0
+    var best_peer str = ""
+    var i i64 = 0
+    for i < len(d.peers) {
+        if d.peers[i].height > max_ph {
+            max_ph = d.peers[i].height
+            best_peer = d.peers[i].peer_id
+        }
+        i++
+    }
+    var env Ref[Environment] = d.rpc_env
+    if max_ph > local_h {
+        env.catching_up = true
+        if now - d.last_rebcast >= 100 {
+            d.last_rebcast = now
+            req_b := blockchain.encode_bc_msg(BlockchainWireMsg{
+                kind: blockchain.BC_MSG_BLOCK_REQUEST,
+                height: local_h + 1,
+                block: blockchain.empty_block(),
+            })
+            daemon_send_to_peer(d.peers, best_peer, p2p.CH_BLOCKCHAIN, req_b)
+        }
+        return 0
+    }
+    env.catching_up = false
+
+    // Non-validator full nodes only fast-sync; they do not propose or vote.
+    if !d.is_validator {
+        if now - d.last_rebcast >= 500 && len(d.peers) > 0 {
+            d.last_rebcast = now
+            sreq := blockchain.encode_bc_msg(BlockchainWireMsg{
+                kind: blockchain.BC_MSG_STATUS_REQUEST,
+                height: local_h,
+                block: blockchain.empty_block(),
+            })
+            daemon_broadcast(d.peers, p2p.CH_BLOCKCHAIN, sreq)
+        }
+        return 0
+    }
+
+    // Stop advancing if max_heights reached (for bounded cluster tests)
+    if d.cfg.max_heights > 0 && local_h >= d.cfg.max_heights {
+        return 0
+    }
+
+    // Wait timeout_commit_ms between heights so peers receive final commits cleanly
+    if d.in_commit_wait {
+        if now - d.commit_wait_ms < d.cfg.timeout_commit_ms {
+            return 0
+        }
+        d.in_commit_wait = false
+        daemon_reset_round_flags(mut d, now)
+    }
+
+    // Ensure we have entered a round at current height
+    var cs Ref[ConsensusState] = d.cs
+    if cs.step == consensus.ROUND_STEP_NEW_HEIGHT {
+        _ = consensus.cs_enter_new_round(mut cs, 0)
+        daemon_reset_round_flags(mut d, now)
+    }
+
+    round := cs.round
+    var ts_sec i64 = now / 1000
+    if ts_sec <= cs.state.last_block_time_sec {
+        ts_sec = cs.state.last_block_time_sec + 1
+    }
+
+    // Step A: Propose (if we are proposer for this round and haven't proposed yet)
+    if !d.sent_propose && consensus.cs_is_proposer(cs, round) {
+        txs := mempool.mp_reap_max_bytes_max_gas(d.mp, 1048576, 10000000)
+        prop, _, parts, is_p, perr := consensus.cs_enter_propose(mut cs, round, txs, ts_sec)
+        if perr == "" && is_p {
+            // Atomically persist FilePV state to disk!
+            _ = storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+            pw := types.encode_proposal_msg_any(prop)
+            var pws []Bytes = make([]Bytes, 0)
+            var pi i64 = 0
+            for pi < parts.total {
+                push(mut pws, merkle.bytes_of(types.encode_block_part_msg_any(prop.height, prop.round, parts.parts[pi])))
+                pi++
+            }
+            d.prop_wire = pw
+            d.part_wires = pws
+            d.sent_propose = true
+            nrs := types.encode_new_round_step_any(cs.height, cs.round, cs.step, 0, 0)
+            daemon_broadcast(d.peers, p2p.CH_CONS_STATE, nrs)
+            daemon_broadcast(d.peers, p2p.CH_CONS_DATA, pw)
+            pi = 0
+            for pi < len(pws) {
+                daemon_broadcast(d.peers, p2p.CH_CONS_DATA, pws[pi].data)
+                pi++
+            }
+        }
+    }
+
+    // Step B: Prevote (either we received a valid Proposal+Block OR timeout_propose elapsed!)
+    if !d.sent_prevote {
+        if cs.has_proposal_block || (now - d.step_start_ms >= d.cfg.timeout_propose_ms) {
+            v, did_sign, verr := consensus.cs_enter_prevote(mut cs, round, ts_sec)
+            if verr == "" && did_sign {
+                _ = storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+                _, _, _ = consensus.cs_add_vote(mut cs, v)
+                vw := types.encode_vote_msg_any(v)
+                var vws []Bytes = d.vote_wires
+                push(mut vws, Bytes{data: vw})
+                d.vote_wires = vws
+                d.sent_prevote = true
+                daemon_broadcast(d.peers, p2p.CH_CONS_VOTE, vw)
+            }
+        }
+    }
+
+    // Step C: Precommit (if +2/3 prevotes for block OR +2/3 prevotes for nil OR timeout_prevote elapsed)
+    var hvs Ref[HeightVoteSet] = cs.votes
+    pvs := consensus.hvs_prevotes(mut hvs, round)
+    _, has_pv_maj23 := types.vote_set_two_thirds_majority(pvs)
+    has_pv_any := types.vote_set_has_two_thirds_any(pvs)
+
+    if d.sent_prevote && !d.sent_precommit {
+        if has_pv_maj23 || (has_pv_any && now - d.step_start_ms >= d.cfg.timeout_propose_ms + d.cfg.timeout_prevote_ms) || (now - d.step_start_ms >= d.cfg.timeout_propose_ms + d.cfg.timeout_prevote_ms) {
+            v, did_sign, pcerr := consensus.cs_enter_precommit(mut cs, round, ts_sec)
+            if pcerr == "" && did_sign {
+                _ = storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+                _, _, _ = consensus.cs_add_vote(mut cs, v)
+                vw := types.encode_vote_msg_any(v)
+                var vws []Bytes = d.vote_wires
+                push(mut vws, Bytes{data: vw})
+                d.vote_wires = vws
+                d.sent_precommit = true
+                daemon_broadcast(d.peers, p2p.CH_CONS_VOTE, vw)
+            }
+        }
+    }
+
+    // Step D: Check for +2/3 Precommits (either commit block or advance round!)
+    pcs := consensus.hvs_precommits(mut hvs, round)
+    pc_bid, has_pc_maj23 := types.vote_set_two_thirds_majority(pcs)
+    if has_pc_maj23 && !types.block_id_is_zero(pc_bid) && cs.has_proposal_block {
+        _ = daemon_commit_consensus_block(mut d, cs.proposal_block, round, now)
+        return 0
+    }
+    // Nil +2/3 precommits or full round timeout -> advance to Round + 1!
+    if d.sent_precommit {
+        if (has_pc_maj23 && types.block_id_is_zero(pc_bid)) || (now - d.step_start_ms >= d.cfg.timeout_propose_ms + d.cfg.timeout_prevote_ms + d.cfg.timeout_precommit_ms) {
+            _ = consensus.cs_enter_new_round(mut cs, round + 1)
+            daemon_clear_proposal_assembly(mut d)
+            d.vote_wires = make([]Bytes, 0)
+            daemon_reset_round_flags(mut d, now)
+            nrs := types.encode_new_round_step_any(cs.height, cs.round, cs.step, 0, 0)
+            daemon_broadcast(d.peers, p2p.CH_CONS_STATE, nrs)
+            return 0
+        }
+    }
+
+    // Periodic re-broadcast of our current round proposal, 64 KiB parts & votes (handles async peer startup)
+    if now - d.last_rebcast >= 250 {
+        d.last_rebcast = now
+        if len(d.prop_wire) > 0 {
+            daemon_broadcast(d.peers, p2p.CH_CONS_DATA, d.prop_wire)
+        }
+        var pi i64 = 0
+        for pi < len(d.part_wires) {
+            daemon_broadcast(d.peers, p2p.CH_CONS_DATA, d.part_wires[pi].data)
+            pi++
+        }
+        var k i64 = 0
+        for k < len(d.vote_wires) {
+            daemon_broadcast(d.peers, p2p.CH_CONS_VOTE, d.vote_wires[k].data)
+            k++
+        }
+    }
+    return 0
+}
+
+// Handles an incoming live HTTP JSON-RPC 2.0 job on the daemon main loop.
+func daemon_handle_rpc_job(mut d Ref[LiveDaemon], job HTTPRPCJob, now i64) i64 {
+    if job.req.method == "broadcast_tx_commit" {
+        var env Ref[Environment] = d.rpc_env
+        var sync_req RPCRequest = job.req
+        sync_req.method = "broadcast_tx_sync"
+        sresp := rpc.rpc_dispatch(mut env, sync_req)
+        if sresp.has_error || sresp.code != 0 {
+            _ = chan_try_send(job.reply_ch, rpc.rpc_response_to_json(sresp))
+            return 0
+        }
+        // Gossip tx over encrypted TCP CH_MEMPOOL to all peers!
+        daemon_broadcast(d.peers, p2p.CH_MEMPOOL, job.req.tx_bytes)
+        var ws []CommitWaiter = d.waiters
+        push(mut ws, CommitWaiter{
+            tx_hash: sresp.tx_hash_hex,
+            req_id: job.req.id,
+            reply_ch: job.reply_ch,
+            added_ms: now,
+        })
+        d.waiters = ws
+        return 0
+    }
+    var env Ref[Environment] = d.rpc_env
+    resp := rpc.rpc_dispatch(mut env, job.req)
+    if job.req.method == "broadcast_tx_sync" && !resp.has_error && resp.code == 0 {
+        daemon_broadcast(d.peers, p2p.CH_MEMPOOL, job.req.tx_bytes)
+    }
+    _ = chan_try_send(job.reply_ch, rpc.rpc_response_to_json(resp))
+    return 0
+}
+
+func split_host_port(addr str) (str, i64, bool) {
+    ps := storage.split_char(addr, 58) // ':'
+    if len(ps) != 2 {
+        return "", 0, false
+    }
+    p, ok := storage.parse_i64_dec(ps[1])
+    if !ok || !p2p.net_port_valid(p) {
+        return "", 0, false
+    }
+    return ps[0], p, true
+}
+

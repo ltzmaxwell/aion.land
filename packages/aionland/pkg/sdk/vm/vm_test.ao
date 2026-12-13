@@ -1,0 +1,228 @@
+package vm
+
+import "../../../../tm2/pkg/bft/abci"
+import "../../../../tm2/pkg/crypto"
+import "../../../../tm2/pkg/sdk"
+import "../../../../tm2/pkg/std"
+import "../../../../tm2/pkg/store"
+import "../../gnoland/ugnot"
+
+func make_test_ctx(mut rms Ref[RootMultiStore], height i64, gas_limit i64) Ref[Context] {
+    var cms Ref[CacheMultiStore] = store.rms_cache_multi_store(rms)
+    return new(Context{
+        chain_id: "gnoland-test",
+        block_height: height,
+        block_time_sec: 1700000000 + height,
+        cms: cms,
+        gas_meter: store.new_gas_meter(gas_limit),
+        is_check_tx: false,
+        events: make([]Event, 0),
+    })
+}
+
+func test_vm_msgs_wire_roundtrip_and_proofs() {
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("test-seed-0"))
+    addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv))
+
+    var files []MemFile = make([]MemFile, 0)
+    push(mut files, MemFile{name: "counter.gno", body: "package counter\nfunc Render(p string) string { return \"ok\" }\n"})
+    mp := MemPackage{name: "counter", path: "gno.land/r/demo/counter", files: files}
+
+    madd := VMMsgAddPackage{creator: addr, pkg: mp, send: ugnot_coins(500), max_deposit: ugnot_coins(1000000)}
+    enc := encode_msg_add_package(madd)
+    dec, err := decode_msg_add_package(enc)
+    assert(err == "")
+    assert(dec.pkg.path == "gno.land/r/demo/counter")
+    assert(len(dec.pkg.files) == 1 && dec.pkg.files[0].name == "counter.gno")
+    assert(std.coins_amount_of(dec.send, ugnot.DENOM) == 500)
+
+    var args []str = make([]str, 0)
+    push(mut args, "hello")
+    mcall := VMMsgCall{caller: addr, send: ugnot_coins(10), max_deposit: ugnot_coins(10000), pkg_path: "gno.land/r/demo/counter", func_name: "Set", args: args}
+    cdec, cerr := decode_msg_call(encode_msg_call(mcall))
+    assert(cerr == "" && cdec.func_name == "Set" && len(cdec.args) == 1 && cdec.args[0] == "hello")
+
+    // Proof kernels
+    fee, ok := vm_storage_deposit_calc(100, 100)
+    assert(ok && fee == 10000)
+    nd, ok2 := vm_storage_deposit_lock_conserves(0, 10000, 20000)
+    assert(ok2 && nd == 10000)
+    _, ok_cap := vm_storage_deposit_lock_conserves(0, 30000, 20000)
+    assert(!ok_cap)
+    assert(vm_inert_transition_valid(PKG_STATUS_NONE, PKG_STATUS_INERT))
+    assert(vm_inert_transition_valid(PKG_STATUS_INERT, PKG_STATUS_ACTIVE))
+    assert(vm_inert_transition_valid(PKG_STATUS_INERT, PKG_STATUS_REJECTED))
+    assert(!vm_inert_transition_valid(PKG_STATUS_ACTIVE, PKG_STATUS_REJECTED))
+    assert(!vm_inert_transition_valid(PKG_STATUS_REJECTED, PKG_STATUS_ACTIVE))
+}
+
+func test_vm_add_call_run_and_all_queries() {
+    var rms Ref[RootMultiStore] = store.new_root_multi_store()
+    _ = store.rms_mount_store(mut rms, "main")
+    _ = store.rms_mount_store(mut rms, "auth")
+    _ = store.rms_mount_store(mut rms, "bank")
+    _ = store.rms_mount_store(mut rms, "params")
+    _ = store.rms_mount_store(mut rms, "vm")
+
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("alice-seed-1"))
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv))
+
+    var ctx Ref[Context] = make_test_ctx(mut rms, 1, 5000000)
+    assert(sdk.bank_add_coins(mut ctx, alice, ugnot_coins(100000000)) == "")
+    store.cms_write(mut ctx.cms)
+
+    var vmk Ref[VMKeeper] = new_vm_keeper(default_vm_params())
+
+    // 1. Deploy counter realm via VMMsgAddPackage
+    src := "package counter\nvar count int = 1\nfunc Inc(step int) int {\n\tcount = count + step\n\treturn count\n}\nfunc Render(path string) string {\n\treturn \"# Counter: \" + path\n}\n"
+    var files []MemFile = make([]MemFile, 0)
+    push(mut files, MemFile{name: "counter.gno", body: src})
+    mp := MemPackage{name: "counter", path: "gno.land/r/demo/counter", files: files}
+
+    var ctx1 Ref[Context] = make_test_ctx(mut rms, 2, 5000000)
+    out1, err1 := vm_process_msg(mut vmk, mut ctx1, make_msg_add_package_data(VMMsgAddPackage{
+        creator: alice, pkg: mp, send: ugnot_coins(1000), max_deposit: ugnot_coins(5000000),
+    }))
+    assert(err1 == "")
+    assert(out1 == "deployed:gno.land/r/demo/counter")
+    store.cms_write(mut ctx1.cms)
+
+    // 2. Call Inc(4) via VMMsgCall
+    var cargs []str = make([]str, 0)
+    push(mut cargs, "4")
+    var ctx2 Ref[Context] = make_test_ctx(mut rms, 3, 5000000)
+    out2, err2 := vm_process_msg(mut vmk, mut ctx2, make_msg_call_data(VMMsgCall{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/r/demo/counter", func_name: "Inc", args: cargs,
+    }))
+    assert(err2 == "")
+    assert(out2 == "5")
+    store.cms_write(mut ctx2.cms)
+
+    // 3. Ephemeral VMMsgRun
+    var rfiles []MemFile = make([]MemFile, 0)
+    push(mut rfiles, MemFile{name: "main.gno", body: "package main\nfunc main() {\n\tprintln(\"hello-run\")\n}\n"})
+    var ctx3 Ref[Context] = make_test_ctx(mut rms, 4, 5000000)
+    out3, err3 := vm_process_msg(mut vmk, mut ctx3, make_msg_run_data(VMMsgRun{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg: MemPackage{name: "main", path: "", files: rfiles},
+    }))
+    assert(err3 == "")
+    assert(str_find(out3, "hello-run") >= 0)
+
+    // 4. Query routes: qrender, qeval, qeval_json, qfuncs, qfile, qdoc, qpaths, qstorage, qpkgmeta_json, qpkg_json
+    assert(vm_query_runs_code("vm/qrender"))
+    assert(!vm_query_runs_code("vm/qfile"))
+
+    qr := vm_query(mut vmk, RequestQuery{path: "vm/qrender", data: str_to_bytes("gno.land/r/demo/counter:home"), height: 4, prove: false})
+    assert(qr.base.code == 0 && bytes_to_str(qr.value) == "# Counter: home")
+
+    qe := vm_query(mut vmk, RequestQuery{path: "vm/qeval", data: str_to_bytes("gno.land/r/demo/counter.Inc(10)"), height: 4, prove: false})
+    assert(qe.base.code == 0 && bytes_to_str(qe.value) == "15")
+
+    // Verify qeval was read-only (rolled back!): calling Inc(1) again via qeval must yield 6, not 16!
+    qe2 := vm_query(mut vmk, RequestQuery{path: "vm/qeval_json", data: str_to_bytes("gno.land/r/demo/counter.Inc(1)"), height: 4, prove: false})
+    assert(qe2.base.code == 0 && str_find(bytes_to_str(qe2.value), "\"6\"") > 0)
+
+    qf := vm_query(mut vmk, RequestQuery{path: "vm/qfuncs", data: str_to_bytes("gno.land/r/demo/counter"), height: 4, prove: false})
+    assert(qf.base.code == 0 && str_find(bytes_to_str(qf.value), "Render") > 0 && str_find(bytes_to_str(qf.value), "Inc") > 0)
+
+    qfl := vm_query(mut vmk, RequestQuery{path: "vm/qfile", data: str_to_bytes("gno.land/r/demo/counter"), height: 4, prove: false})
+    assert(qfl.base.code == 0 && bytes_to_str(qfl.value) == "counter.gno")
+
+    qfb := vm_query(mut vmk, RequestQuery{path: "vm/qfile", data: str_to_bytes("gno.land/r/demo/counter/counter.gno"), height: 4, prove: false})
+    assert(qfb.base.code == 0 && str_find(bytes_to_str(qfb.value), "func Inc") > 0)
+
+    qd := vm_query(mut vmk, RequestQuery{path: "vm/qdoc", data: str_to_bytes("gno.land/r/demo/counter"), height: 4, prove: false})
+    assert(qd.base.code == 0 && str_find(bytes_to_str(qd.value), "gno.land/r/demo/counter") > 0)
+
+    qp := vm_query(mut vmk, RequestQuery{path: "vm/qpaths", data: str_to_bytes("gno.land/r/"), height: 4, prove: false})
+    assert(qp.base.code == 0 && bytes_to_str(qp.value) == "gno.land/r/demo/counter")
+
+    qs := vm_query(mut vmk, RequestQuery{path: "vm/qstorage", data: str_to_bytes("gno.land/r/demo/counter"), height: 4, prove: false})
+    assert(qs.base.code == 0 && str_find(bytes_to_str(qs.value), "storage_bytes") > 0)
+
+    qm := vm_query(mut vmk, RequestQuery{path: "vm/qpkgmeta_json", data: str_to_bytes("gno.land/r/demo/counter"), height: 4, prove: false})
+    assert(qm.base.code == 0 && str_find(bytes_to_str(qm.value), "\"status\":\"active\"") > 0)
+
+    qpkg := vm_query(mut vmk, RequestQuery{path: "vm/qpkg_json", data: str_to_bytes("gno.land/r/demo/counter"), height: 4, prove: false})
+    assert(qpkg.base.code == 0 && str_find(bytes_to_str(qpkg.value), "count") > 0)
+}
+
+func test_vm_inert_enable_and_reject_refund() {
+    var rms Ref[RootMultiStore] = store.new_root_multi_store()
+    _ = store.rms_mount_store(mut rms, "main")
+    _ = store.rms_mount_store(mut rms, "auth")
+    _ = store.rms_mount_store(mut rms, "bank")
+    _ = store.rms_mount_store(mut rms, "params")
+    _ = store.rms_mount_store(mut rms, "vm")
+
+    pv_a := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("alice-inert-2"))
+    pv_g := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("gov-approver-3"))
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_a))
+    gov := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_g))
+
+    var ctx0 Ref[Context] = make_test_ctx(mut rms, 1, 5000000)
+    assert(sdk.bank_add_coins(mut ctx0, alice, ugnot_coins(50000000)) == "")
+    store.cms_write(mut ctx0.cms)
+
+    var vmk Ref[VMKeeper] = new_vm_keeper(default_vm_params())
+    vm_set_inert_mode(mut vmk, true, gov)
+
+    var f1 []MemFile = make([]MemFile, 0)
+    push(mut f1, MemFile{name: "a.gno", body: "package a\nfunc Render(p string) string { return \"A\" }\n"})
+    var ctx1 Ref[Context] = make_test_ctx(mut rms, 2, 5000000)
+    o1, e1 := vm_process_msg(mut vmk, mut ctx1, make_msg_add_package_data(VMMsgAddPackage{
+        creator: alice, pkg: MemPackage{name: "a", path: "gno.land/r/u/a", files: f1},
+        send: make([]Coin, 0), max_deposit: ugnot_coins(5000000),
+    }))
+    assert(e1 == "" && o1 == "staged_inert:gno.land/r/u/a")
+    store.cms_write(mut ctx1.cms)
+
+    // Listed in qinertpaths, NOT in qpaths
+    qi := vm_query(mut vmk, RequestQuery{path: "vm/qinertpaths", data: str_to_bytes(""), height: 2, prove: false})
+    assert(qi.base.code == 0 && bytes_to_str(qi.value) == "gno.land/r/u/a")
+
+    // Unauthorized caller cannot enable
+    var ctx_bad Ref[Context] = make_test_ctx(mut rms, 3, 5000000)
+    _, e_bad := vm_process_msg(mut vmk, mut ctx_bad, make_msg_enable_package_data(MsgEnablePackage{
+        caller: alice, pkg_path: "gno.land/r/u/a", pkg_hash: "",
+    }))
+    assert(e_bad != "")
+
+    // Gov approves -> becomes active and renderable!
+    var ctx2 Ref[Context] = make_test_ctx(mut rms, 3, 5000000)
+    o2, e2 := vm_process_msg(mut vmk, mut ctx2, make_msg_enable_package_data(MsgEnablePackage{
+        caller: gov, pkg_path: "gno.land/r/u/a", pkg_hash: "",
+    }))
+    assert(e2 == "" && o2 == "enabled:gno.land/r/u/a")
+    store.cms_write(mut ctx2.cms)
+
+    qr := vm_query(mut vmk, RequestQuery{path: "vm/qrender", data: str_to_bytes("gno.land/r/u/a:"), height: 3, prove: false})
+    assert(qr.base.code == 0 && bytes_to_str(qr.value) == "A")
+
+    // Stage second package, then reject -> creator receives full deposit refund!
+    var ctx_bal_before Ref[Context] = make_test_ctx(mut rms, 4, 5000000)
+    bal_before := std.coins_amount_of(sdk.bank_get_coins(ctx_bal_before, alice), ugnot.DENOM)
+
+    var f2 []MemFile = make([]MemFile, 0)
+    push(mut f2, MemFile{name: "b.gno", body: "package b\nfunc Render(p string) string { return \"B\" }\n"})
+    var ctx3 Ref[Context] = make_test_ctx(mut rms, 4, 5000000)
+    _, e3 := vm_process_msg(mut vmk, mut ctx3, make_msg_add_package_data(VMMsgAddPackage{
+        creator: alice, pkg: MemPackage{name: "b", path: "gno.land/r/u/b", files: f2},
+        send: make([]Coin, 0), max_deposit: ugnot_coins(5000000),
+    }))
+    assert(e3 == "")
+    store.cms_write(mut ctx3.cms)
+
+    var ctx4 Ref[Context] = make_test_ctx(mut rms, 5, 5000000)
+    o4, e4 := vm_process_msg(mut vmk, mut ctx4, make_msg_reject_package_data(MsgRejectPackage{
+        caller: gov, pkg_path: "gno.land/r/u/b", reason: "spam",
+    }))
+    assert(e4 == "" && o4 == "rejected:gno.land/r/u/b")
+    store.cms_write(mut ctx4.cms)
+
+    var ctx_bal_after Ref[Context] = make_test_ctx(mut rms, 5, 5000000)
+    bal_after := std.coins_amount_of(sdk.bank_get_coins(ctx_bal_after, alice), ugnot.DENOM)
+    assert(bal_after == bal_before)
+}

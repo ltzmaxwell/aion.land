@@ -1,0 +1,280 @@
+package state
+
+import "../../amino"
+import "../../crypto"
+import "../../crypto/merkle"
+import "../abci"
+import "../types"
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/bft/state
+// (State, MakeGenesisState, ValidateBlock, ABCIResultsHash, UpdateState).
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `state_next_height_ok`: enforces strict contiguous height progression `blk_h == last_h + 1`
+// - `state_total_txs_next`: overflow-safe monotonic total transaction counter
+// - `state_time_monotonic`: enforces strict timestamp progression for heights > 1
+
+const STATE_MAX_I64 i64 = 9223372036854775806
+
+type State struct {
+    chain_id                             str
+    last_block_height                    i64
+    last_block_total_txs                 i64
+    last_block_id                        BlockID
+    last_block_time_sec                  i64
+    next_validators                      Ref[ValidatorSet]
+    validators                           Ref[ValidatorSet]
+    last_validators                      Ref[ValidatorSet]
+    last_height_validators_changed       i64
+    consensus_params                     ConsensusParams
+    last_height_consensus_params_changed i64
+    last_results_hash                    []u8
+    app_hash                             []u8
+}
+
+// =========================================================================
+// 1. Formally Verified State-Transition Invariant Kernels (nopanic)
+// =========================================================================
+
+func state_next_height_ok(last_h i64, blk_h i64) bool
+    nopanic
+    requires last_h >= 0 && last_h <= STATE_MAX_I64
+    ensures result ==> (blk_h == last_h + 1 && blk_h >= 1 && blk_h > last_h)
+    ensures (blk_h < last_h + 1) ==> !result
+    ensures (blk_h > last_h + 1) ==> !result
+{
+    if blk_h < last_h + 1 {
+        return false
+    }
+    if blk_h > last_h + 1 {
+        return false
+    }
+    proof_assert(blk_h == last_h + 1 && blk_h >= 1)
+    return true
+}
+
+func state_total_txs_next(last_tot i64, num_txs i64) (i64, bool)
+    nopanic
+    requires last_tot >= 0 && last_tot <= STATE_MAX_I64
+    requires num_txs >= 0
+    ensures r1 ==> (r0 == last_tot + num_txs && r0 >= last_tot && r0 <= STATE_MAX_I64)
+{
+    if num_txs > STATE_MAX_I64 - last_tot {
+        return last_tot, false
+    }
+    nt := last_tot + num_txs
+    proof_assert(nt >= last_tot && nt <= STATE_MAX_I64)
+    return nt, true
+}
+
+func state_time_monotonic(last_t i64, blk_t i64, height i64) bool
+    nopanic
+    requires height >= 1
+    ensures (height == 1) ==> result
+    ensures (height > 1 && blk_t <= last_t) ==> !result
+    ensures (height > 1 && blk_t > last_t) ==> result
+{
+    if height == 1 {
+        return true
+    }
+    if blk_t <= last_t {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 2. Genesis State, Block Validation, Results Hash & State Update
+// =========================================================================
+
+func make_genesis_state(gen GenesisDoc) (State, str) {
+    empty_st := State{
+        chain_id: "",
+        last_block_height: 0,
+        last_block_total_txs: 0,
+        last_block_id: types.zero_block_id(),
+        last_block_time_sec: 0,
+        next_validators: nil,
+        validators: nil,
+        last_validators: nil,
+        last_height_validators_changed: 1,
+        consensus_params: abci.default_consensus_params(),
+        last_height_consensus_params_changed: 1,
+        last_results_hash: make([]u8, 0),
+        app_hash: make([]u8, 0),
+    }
+    if len(gen.chain_id) == 0 {
+        return empty_st, "genesis chain_id cannot be empty"
+    }
+    vs, err := types.new_validator_set(gen.validators)
+    if err != "" {
+        return empty_st, err
+    }
+    return State{
+        chain_id: gen.chain_id,
+        last_block_height: 0,
+        last_block_total_txs: 0,
+        last_block_id: types.zero_block_id(),
+        last_block_time_sec: gen.genesis_time_sec,
+        next_validators: types.valset_copy(vs),
+        validators: types.valset_copy(vs),
+        last_validators: nil,
+        last_height_validators_changed: 1,
+        consensus_params: gen.consensus_params,
+        last_height_consensus_params_changed: 1,
+        last_results_hash: make([]u8, 0),
+        app_hash: gen.app_hash,
+    }, ""
+}
+
+func deliver_results_hash(results []ResponseDeliverTx) []u8 {
+    if len(results) == 0 {
+        return make([]u8, 0)
+    }
+    var bzs []Bytes = make([]Bytes, 0)
+    var i i64 = 0
+    for i < len(results) {
+        r := results[i]
+        var buf []u8 = make([]u8, 0)
+        amino.encode_varint(mut buf, r.base.code)
+        amino.encode_byte_slice(mut buf, r.base.data)
+        amino.encode_varint(mut buf, r.gas_wanted)
+        amino.encode_varint(mut buf, r.gas_used)
+        push(mut bzs, merkle.bytes_of(buf))
+        i++
+    }
+    return merkle.simple_hash_from_byte_slices(bzs)
+}
+
+func validate_block(st State, blk Block) str {
+    h := blk.header
+    if h.chain_id != st.chain_id {
+        return "wrong block chain_id"
+    }
+    lh := st.last_block_height
+    if lh < 0 {
+        return "invalid state height"
+    }
+    if lh > STATE_MAX_I64 {
+        return "invalid state height"
+    }
+    if !state_next_height_ok(lh, h.height) {
+        return "wrong block height (expected last_block_height + 1)"
+    }
+    hh := h.height
+    if hh < 1 {
+        return "invalid block height"
+    }
+    if !state_time_monotonic(st.last_block_time_sec, h.time_sec, hh) {
+        return "block timestamp is not strictly monotonic"
+    }
+    if h.num_txs != len(blk.txs) {
+        return "header num_txs mismatch"
+    }
+    lt := st.last_block_total_txs
+    if lt < 0 {
+        return "invalid total_txs"
+    }
+    if lt > STATE_MAX_I64 {
+        return "invalid total_txs"
+    }
+    ntxs := h.num_txs
+    if ntxs < 0 {
+        return "negative num_txs"
+    }
+    exp_tot, tok := state_total_txs_next(lt, ntxs)
+    if !tok || h.total_txs != exp_tot {
+        return "header total_txs mismatch"
+    }
+    if !types.block_id_equals(h.last_block_id, st.last_block_id) {
+        return "wrong last_block_id"
+    }
+    if !crypto.bytes_eq_ct(h.data_hash, types.txs_hash(blk.txs)) {
+        return "wrong data_hash"
+    }
+    if !crypto.bytes_eq_ct(h.validators_hash, types.valset_hash(st.validators)) {
+        return "wrong validators_hash"
+    }
+    if !crypto.bytes_eq_ct(h.next_validators_hash, types.valset_hash(st.next_validators)) {
+        return "wrong next_validators_hash"
+    }
+    if !crypto.bytes_eq_ct(h.app_hash, st.app_hash) {
+        return "wrong app_hash"
+    }
+    if !crypto.bytes_eq_ct(h.last_results_hash, st.last_results_hash) {
+        return "wrong last_results_hash"
+    }
+    _, _, has_prop := types.valset_get_by_address(st.validators, h.proposer_address)
+    if !has_prop {
+        return "block proposer not in validator set"
+    }
+    // Verify LastCommit for height > 1
+    if h.height > 1 {
+        cerr := types.verify_commit(st.last_validators, st.chain_id, st.last_block_id, st.last_block_height, blk.last_commit)
+        if cerr != "" {
+            return "invalid LastCommit: " + cerr
+        }
+    }
+    return ""
+}
+
+// MakeBlock constructs a valid candidate Block from current State, txs, commit, and proposer.
+func state_make_block(st State, height i64, txs []Bytes, last_commit Commit, proposer Address, time_sec i64) Block {
+    hdr := Header{
+        version: "0.1",
+        chain_id: st.chain_id,
+        height: height,
+        time_sec: time_sec,
+        num_txs: len(txs),
+        total_txs: st.last_block_total_txs + len(txs),
+        app_version: "1",
+        last_block_id: st.last_block_id,
+        last_commit_hash: types.commit_hash(last_commit),
+        data_hash: types.txs_hash(txs),
+        validators_hash: types.valset_hash(st.validators),
+        next_validators_hash: types.valset_hash(st.next_validators),
+        consensus_hash: make([]u8, 0),
+        app_hash: st.app_hash,
+        last_results_hash: st.last_results_hash,
+        proposer_address: proposer,
+    }
+    return types.make_block(hdr, txs, last_commit)
+}
+
+// UpdateState transitions State after executing & committing a validated Block.
+func update_state(
+    st State,
+    bid BlockID,
+    hdr Header,
+    deliver_res []ResponseDeliverTx,
+    val_updates []ValidatorUpdate,
+    new_app_hash []u8
+) (State, str) {
+    var next_vals Ref[ValidatorSet] = types.valset_copy(st.next_validators)
+    var val_changed_h i64 = st.last_height_validators_changed
+    if len(val_updates) > 0 {
+        nv, err := types.valset_update_with_changes(next_vals, val_updates)
+        if err != "" {
+            return st, err
+        }
+        next_vals = nv
+        val_changed_h = hdr.height + 1
+    }
+    types.valset_increment_proposer_priority(mut next_vals, 1)
+
+    return State{
+        chain_id: st.chain_id,
+        last_block_height: hdr.height,
+        last_block_total_txs: hdr.total_txs,
+        last_block_id: bid,
+        last_block_time_sec: hdr.time_sec,
+        next_validators: next_vals,
+        validators: types.valset_copy(st.next_validators),
+        last_validators: types.valset_copy(st.validators),
+        last_height_validators_changed: val_changed_h,
+        consensus_params: st.consensus_params,
+        last_height_consensus_params_changed: st.last_height_consensus_params_changed,
+        last_results_hash: deliver_results_hash(deliver_res),
+        app_hash: new_app_hash,
+    }, ""
+}

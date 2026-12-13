@@ -1,0 +1,497 @@
+package gnovm
+
+// GnoBC Verified Bytecode Verifier (M66 — Proved via Viper/Silicon + Z3 with -check-overflow -vacuity -strict-ai).
+//
+// Runs BEFORE `bc_exec_loop` executes any instruction in a compiled `BcProgram`:
+// - Verifies every opcode is in `[0, BC_OP_COUNT)` (strictly positive gas cost -> termination under finite gas)
+// - Verifies every jump target (`BC_JMP`, `BC_JMP_FALSE`, `BC_JMP_TRUE`) stays within `[entry_ip, end_ip]`
+// - Verifies every lexical local slot (`BC_LOAD_LOCAL`, `BC_STORE_LOCAL`, `BC_INC_LOCAL`, `BC_DEC_LOCAL`) is in `[0, num_locals)`
+// - Verifies every upvalue index (`BC_LOAD_UPVAL`, `BC_STORE_UPVAL`, `BC_ADDR_UPVAL`) is in `[0, num_upvals)`
+// - Provides overflow-free stack height transition checking (`bc_verify_stack_transition`)
+
+func bc_verify_instr_shape(
+    op i64,
+    a i64,
+    entry_ip i64,
+    end_ip i64,
+    num_locals i64,
+    num_upvals i64
+) i64
+    nopanic
+    requires entry_ip >= 0
+    requires end_ip >= entry_ip
+    requires num_locals >= 0
+    requires num_upvals >= 0
+    ensures result >= 0
+    ensures result <= 1
+    ensures result == 1 ==> (op >= 0 && op < BC_OP_COUNT)
+    ensures (result == 1 && op == BC_JMP) ==> (a >= entry_ip && a <= end_ip)
+    ensures (result == 1 && op == BC_JMP_FALSE) ==> (a >= entry_ip && a <= end_ip)
+    ensures (result == 1 && op == BC_JMP_TRUE) ==> (a >= entry_ip && a <= end_ip)
+    ensures (result == 1 && op == BC_LOAD_LOCAL) ==> (a >= 0 && a < num_locals)
+    ensures (result == 1 && op == BC_STORE_LOCAL) ==> (a >= 0 && a < num_locals)
+    ensures (result == 1 && op == BC_INC_LOCAL) ==> (a >= 0 && a < num_locals)
+    ensures (result == 1 && op == BC_DEC_LOCAL) ==> (a >= 0 && a < num_locals)
+    ensures (result == 1 && op == BC_LOAD_UPVAL) ==> (a >= 0 && a < num_upvals)
+    ensures (result == 1 && op == BC_STORE_UPVAL) ==> (a >= 0 && a < num_upvals)
+    ensures (result == 1 && op == BC_ADDR_UPVAL) ==> (a >= 0 && a < num_upvals)
+{
+    if op < 0 {
+        return 0
+    }
+    if op >= BC_OP_COUNT {
+        return 0
+    }
+    if op == BC_JMP {
+        if a < entry_ip || a > end_ip { return 0 }
+        return 1
+    }
+    if op == BC_JMP_FALSE {
+        if a < entry_ip || a > end_ip { return 0 }
+        return 1
+    }
+    if op == BC_JMP_TRUE {
+        if a < entry_ip || a > end_ip { return 0 }
+        return 1
+    }
+    if op == BC_LOAD_LOCAL {
+        if a < 0 || a >= num_locals { return 0 }
+        return 1
+    }
+    if op == BC_STORE_LOCAL {
+        if a < 0 || a >= num_locals { return 0 }
+        return 1
+    }
+    if op == BC_INC_LOCAL {
+        if a < 0 || a >= num_locals { return 0 }
+        return 1
+    }
+    if op == BC_DEC_LOCAL {
+        if a < 0 || a >= num_locals { return 0 }
+        return 1
+    }
+    if op == BC_LOAD_UPVAL {
+        if a < 0 || a >= num_upvals { return 0 }
+        return 1
+    }
+    if op == BC_STORE_UPVAL {
+        if a < 0 || a >= num_upvals { return 0 }
+        return 1
+    }
+    if op == BC_ADDR_UPVAL {
+        if a < 0 || a >= num_upvals { return 0 }
+        return 1
+    }
+    return 1
+}
+
+// Verified linear scan over a compiled function's bytecode stream.
+// Proved by Silicon+Z3: slice bounds safety on `ops[i]` and `args_a[i]`, zero i64 overflow,
+// and exact per-instruction validity check across `[0, len(ops))`.
+func bc_verify_code_stream(
+    ops []i64,
+    args_a []i64,
+    entry_ip i64,
+    end_ip i64,
+    num_locals i64,
+    num_upvals i64
+) i64
+    requires len(ops) == len(args_a)
+    requires entry_ip >= 0
+    requires end_ip >= entry_ip
+    requires num_locals >= 0
+    requires num_upvals >= 0
+    ensures result >= 0
+    ensures result <= 1
+    ensures result == 1 ==> forall k, op in ops: op >= 0 && op < BC_OP_COUNT
+{
+    var i i64 = 0
+    for i < len(ops)
+        invariant i >= 0
+        invariant i <= len(ops)
+        invariant len(ops) == len(args_a)
+        invariant forall k, op in ops where i64(k) < i: op >= 0 && op < BC_OP_COUNT
+        decreases len(ops) - i
+    {
+        op := ops[i]
+        arg := args_a[i]
+        ok := bc_verify_instr_shape(op, arg, entry_ip, end_ip, num_locals, num_upvals)
+        if ok == 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    proof_assert(i == len(ops))
+    return 1
+}
+
+// Overflow-safe stack height transition guard:
+// Proves exact stack transition `next_sp == sp - pop_n + push_n`, no underflow below `base_sp`,
+// no overflow above `max_stack`, and zero signed-i64 wraparound.
+func bc_verify_stack_transition(
+    sp i64,
+    base_sp i64,
+    pop_n i64,
+    push_n i64,
+    max_stack i64
+) (i64, i64)
+    nopanic
+    requires base_sp >= 0
+    requires sp >= base_sp
+    requires max_stack >= base_sp
+    requires sp <= max_stack
+    requires pop_n >= 0
+    requires push_n >= 0
+    ensures r0 >= base_sp
+    ensures r0 <= max_stack
+    ensures r1 >= 0
+    ensures r1 <= 1
+    ensures r1 == 1 ==> (pop_n <= sp - base_sp && push_n <= max_stack - (sp - pop_n) && r0 == sp - pop_n + push_n)
+    ensures (pop_n <= sp - base_sp && push_n <= max_stack - (sp - pop_n)) ==> r1 == 1
+    ensures r1 == 0 ==> r0 == sp
+    ensures (pop_n > sp - base_sp) ==> r1 == 0
+{
+    avail := sp - base_sp
+    if pop_n > avail {
+        return sp, 0
+    }
+    after_pop := sp - pop_n
+    proof_assert(after_pop >= base_sp)
+    proof_assert(after_pop <= max_stack)
+    room := max_stack - after_pop
+    if push_n > room {
+        return sp, 0
+    }
+    next_sp := after_pop + push_n
+    proof_assert(next_sp >= base_sp)
+    proof_assert(next_sp <= max_stack)
+    return next_sp, 1
+}
+
+const BC_MIN_I64 i64 = -9223372036854775807 - 1
+
+// Overflow-safe & SIGFPE-free signed int64 division matching Go/Gno semantics:
+// - `b == 0` -> returns `(0, 1)` (div-by-zero panic flag)
+// - `a == MinInt64 && b == -1` -> returns `(MinInt64, 0)` (avoids hardware SIGFPE trap!)
+// - Otherwise `a / b` is proven safe from division-by-zero and signed-i64 overflow by Silicon+Z3.
+func bc_safe_div_i64(a i64, b i64) (i64, i64)
+    nopanic
+    ensures r1 >= 0
+    ensures r1 <= 1
+    ensures b == 0 ==> (r0 == 0 && r1 == 1)
+    ensures b != 0 ==> r1 == 0
+    ensures (a < -9223372036854775807 && b == -1) ==> (r0 < -9223372036854775807 && r1 == 0)
+{
+    if b == 0 {
+        return 0, 1
+    }
+    if b == -1 {
+        if a < -9223372036854775807 {
+            return BC_MIN_I64, 0
+        }
+        q1 := a / b
+        return q1, 0
+    }
+    q := a / b
+    return q, 0
+}
+
+// Overflow-safe & SIGFPE-free signed int64 remainder matching Go/Gno semantics:
+// - `b == 0` -> returns `(0, 1)` (div-by-zero panic flag)
+// - `a == MinInt64 && b == -1` -> returns `(0, 0)` (avoids hardware SIGFPE trap!)
+func bc_safe_mod_i64(a i64, b i64) (i64, i64)
+    nopanic
+    ensures r1 >= 0
+    ensures r1 <= 1
+    ensures b == 0 ==> (r0 == 0 && r1 == 1)
+    ensures b != 0 ==> r1 == 0
+    ensures (a < -9223372036854775807 && b == -1) ==> (r0 == 0 && r1 == 0)
+{
+    if b == 0 {
+        return 0, 1
+    }
+    if b == -1 {
+        if a < -9223372036854775807 {
+            return 0, 0
+        }
+        r1 := a % b
+        return r1, 0
+    }
+    rem := a % b
+    return rem, 0
+}
+
+// Verified 2-index / 3-index slice bounds & offset guard (zero i64 overflow):
+// Returns `(new_off, new_len, new_cap, ok)` where `ok == 1` guarantees
+// `0 <= lo <= hi <= mx <= base_cap`, `new_off == base_off + lo`, `0 <= new_len <= new_cap <= base_cap`.
+func bc_slice_bounds_ok(base_off i64, base_cap i64, lo i64, hi i64, mx i64) (i64, i64, i64, i64)
+    nopanic
+    requires base_off >= 0
+    requires base_cap >= 0
+    ensures r0 >= 0
+    ensures r1 >= 0
+    ensures r2 >= r1
+    ensures r3 >= 0
+    ensures r3 <= 1
+    ensures r3 == 1 ==> (lo >= 0 && hi >= lo && mx >= hi && mx <= base_cap)
+    ensures r3 == 1 ==> (r0 == base_off + lo && r1 == hi - lo && r2 == mx - lo && r2 <= base_cap)
+    ensures lo < 0 ==> r3 == 0
+    ensures hi < lo ==> r3 == 0
+    ensures mx < hi ==> r3 == 0
+    ensures mx > base_cap ==> r3 == 0
+{
+    if lo < 0 {
+        return 0, 0, 0, 0
+    }
+    if hi < lo {
+        return 0, 0, 0, 0
+    }
+    if mx < hi {
+        return 0, 0, 0, 0
+    }
+    if mx > base_cap {
+        return 0, 0, 0, 0
+    }
+    if base_off >= BC_MAX_I64 {
+        return 0, 0, 0, 0
+    }
+    if lo > BC_MAX_I64 - base_off {
+        return 0, 0, 0, 0
+    }
+    new_off := base_off + lo
+    new_len := hi - lo
+    new_cap := mx - lo
+    proof_assert(new_off >= base_off)
+    proof_assert(new_len >= 0)
+    proof_assert(new_cap >= new_len)
+    proof_assert(new_cap <= base_cap)
+    return new_off, new_len, new_cap, 1
+}
+
+// Verified string slice bounds guard (`0 <= lo <= hi <= slen`).
+func bc_str_slice_bounds_ok(slen i64, lo i64, hi i64) i64
+    nopanic
+    ensures result >= 0
+    ensures result <= 1
+    ensures result == 1 ==> (lo >= 0 && hi >= lo && hi <= slen)
+    ensures (lo >= 0 && hi >= lo && hi <= slen) ==> result == 1
+{
+    if lo < 0 {
+        return 0
+    }
+    if hi < lo {
+        return 0
+    }
+    if hi > slen {
+        return 0
+    }
+    proof_assert(lo >= 0)
+    proof_assert(hi >= lo)
+    proof_assert(hi <= slen)
+    return 1
+}
+
+// Verified heap cell index guard (`0 <= cid < heap_len`).
+func bc_heap_idx_ok(cid i64, heap_len i64) i64
+    nopanic
+    ensures result >= 0
+    ensures result <= 1
+    ensures result == 1 ==> (cid >= 0 && cid < heap_len)
+    ensures (cid >= 0 && cid < heap_len) ==> result == 1
+{
+    if cid < 0 {
+        return 0
+    }
+    if cid >= heap_len {
+        return 0
+    }
+    proof_assert(cid >= 0)
+    proof_assert(cid < heap_len)
+    return 1
+}
+
+// Verified shift-count guard (eliminates C UB on negative or >= 64 shifts):
+// Returns 0 if negative (runtime panic), 1 if in [0, 63] (safe hardware shift), 2 if >= 64 (saturating zero/sign).
+func bc_shift_amount_ok(amt i64) i64
+    nopanic
+    ensures result >= 0 && result <= 2
+    ensures result == 0 ==> amt < 0
+    ensures result == 1 ==> (amt >= 0 && amt < 64)
+    ensures result == 2 ==> amt >= 64
+{
+    if amt < 0 {
+        return 0
+    }
+    if amt >= 64 {
+        return 2
+    }
+    proof_assert(amt >= 0 && amt < 64)
+    return 1
+}
+
+// Verified overflow-safe array allocation size calculator (`64 + alen * esz`, capped at 10^9).
+func bc_array_alloc_bytes_ok(alen i64, esz i64) i64
+    nopanic
+    requires alen >= 0
+    requires esz >= 1 && esz <= 1000000000
+    ensures result >= 64
+    ensures result <= 1000000064
+{
+    if alen == 0 {
+        return 64
+    }
+    lim := 1000000000 / esz
+    if alen > lim {
+        return 1000000000
+    }
+    tot := 64 + alen * esz
+    if tot < 64 || tot > 1000000064 {
+        return 1000000000
+    }
+    return tot
+}
+
+// Verified overflow-safe string concatenation length & allocation charge (`llen + rlen`, `16 + llen + rlen`).
+// Returns `(new_len, ok)` where `ok == 1` guarantees zero signed-i64 overflow.
+func bc_str_concat_len_ok(llen i64, rlen i64) (i64, i64)
+    nopanic
+    requires llen >= 0
+    requires rlen >= 0
+    ensures r0 >= 0
+    ensures r1 >= 0 && r1 <= 1
+    ensures r1 == 1 ==> r0 <= BC_MAX_I64 - 16
+{
+    if llen > BC_MAX_I64 - 16 {
+        return 0, 0
+    }
+    rem := (BC_MAX_I64 - 16) - llen
+    if rlen > rem {
+        return 0, 0
+    }
+    nlen := llen + rlen
+    proof_assert(nlen >= 0)
+    proof_assert(nlen <= BC_MAX_I64 - 16)
+    return nlen, 1
+}
+
+// Verified compiler jump-patching guard (`bcc_patch`):
+// Proves patched instruction index `ip` is in `[0, code_len)` and target is in `[0, code_len]`.
+func bc_jump_patch_ok(ip i64, target i64, code_len i64) i64
+    nopanic
+    ensures result >= 0 && result <= 1
+    ensures result == 1 ==> (ip >= 0 && ip < code_len && target >= 0 && target <= code_len)
+{
+    if ip >= 0 && ip < code_len && target >= 0 && target <= code_len {
+        proof_assert(ip >= 0 && ip < code_len)
+        return 1
+    }
+    return 0
+}
+
+// Verified LIFO defer-stack depth bound (`depth < max_defers`, zero i64 overflow).
+func bc_defer_depth_ok(depth i64, max_defers i64) i64
+    nopanic
+    requires depth >= 0
+    requires max_defers >= 0 && max_defers <= 1048576
+    ensures result >= 0 && result <= 1
+    ensures result == 1 ==> depth < max_defers
+    ensures depth < max_defers ==> result == 1
+{
+    if depth < max_defers {
+        proof_assert(depth + 1 <= max_defers)
+        return 1
+    }
+    return 0
+}
+
+// Verified bit-width representability guard for narrowed integer values (8, 16, 32 bit signed/unsigned).
+func bc_int_width_bounds_ok(v i64, bits i64, is_unsigned i64) i64
+    nopanic
+    requires is_unsigned >= 0 && is_unsigned <= 1
+    ensures result >= 0 && result <= 1
+{
+    if is_unsigned == 1 {
+        if bits == 8 && v >= 0 && v <= 255 { return 1 }
+        if bits == 16 && v >= 0 && v <= 65535 { return 1 }
+        if bits == 32 && v >= 0 && v <= 4294967295 { return 1 }
+        return 0
+    }
+    if bits == 8 && v >= -128 && v <= 127 { return 1 }
+    if bits == 16 && v >= -32768 && v <= 32767 { return 1 }
+    if bits == 32 && v >= -2147483648 && v <= 2147483647 { return 1 }
+    return 0
+}
+
+// Live pre-execution verifier called by `run_file_bc` before `bc_exec_tx` executes any bytecode.
+// Because closures are emitted inline inside their enclosing function's `[entry_ip, end_ip)`
+// (jumped over by `BC_JMP`), each instruction `ip` is verified under its innermost owning `BcFunc`.
+func bc_verify_program(prog Ref[BcProgram]) str {
+    if is_nil(prog) {
+        return "bc_verify: nil program"
+    }
+    code_len := len(prog.code)
+    var owner []i64 = make([]i64, code_len)
+    var owner_span []i64 = make([]i64, code_len)
+    var zi i64 = 0
+    for zi < code_len {
+        owner[zi] = -1
+        owner_span[zi] = code_len + 1
+        zi++
+    }
+    var fi0 i64 = 0
+    for fi0 < len(prog.funcs) {
+        fn0 := prog.funcs[fi0]
+        if is_nil(fn0) {
+            return "bc_verify: nil function entry"
+        }
+        if fn0.entry_ip < 0 || fn0.end_ip < fn0.entry_ip || fn0.end_ip > code_len {
+            return "bc_verify: invalid function ip range in " + fn0.name
+        }
+        if fn0.num_locals < 0 {
+            return "bc_verify: negative local count in " + fn0.name
+        }
+        span := fn0.end_ip - fn0.entry_ip
+        var ip0 i64 = fn0.entry_ip
+        for ip0 < fn0.end_ip {
+            if span <= owner_span[ip0] {
+                owner[ip0] = fi0
+                owner_span[ip0] = span
+            }
+            ip0++
+        }
+        fi0++
+    }
+    var fi i64 = 0
+    for fi < len(prog.funcs) {
+        fn := prog.funcs[fi]
+        ep := fn.entry_ip
+        ed := fn.end_ip
+        nl := fn.num_locals
+        nu := len(fn.upvals)
+        if ep < 0 || ed < ep || ed > code_len {
+            return "bc_verify: invalid function ip range in " + fn.name
+        }
+        if nl < 0 || nu < 0 {
+            return "bc_verify: negative slot count in " + fn.name
+        }
+        var ops []i64 = make([]i64, 0)
+        var args_a []i64 = make([]i64, 0)
+        var ip i64 = ep
+        for ip < ed {
+            if owner[ip] == fi {
+                ins := prog.code[ip]
+                push(mut ops, ins.op)
+                push(mut args_a, ins.a)
+            }
+            ip++
+        }
+        if len(ops) != len(args_a) {
+            return "bc_verify: mismatched stream length in " + fn.name
+        }
+        if bc_verify_code_stream(ops, args_a, ep, ed, nl, nu) == 0 {
+            return "bc_verify: invalid bytecode instruction in " + fn.name
+        }
+        fi++
+    }
+    return ""
+}

@@ -1,0 +1,113 @@
+package sdk
+
+import "../bft/abci"
+import "../crypto"
+import "../std"
+
+func test_baseapp_auth_bank_conservation_atomic_rollback_and_iavl_proof() {
+    var app Ref[BaseApp] = new_base_app("gno-sdk")
+    alice_pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("alice-sdk"))
+    alice_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(alice_pv))
+    bob_pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("bob-sdk"))
+    bob_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(bob_pv))
+
+    var addrs []Address = make([]Address, 0)
+    var coins []str = make([]str, 0)
+    push(mut addrs, alice_addr)
+    push(mut coins, "10000ugnot")
+    push(mut addrs, bob_addr)
+    push(mut coins, "500ugnot")
+    assert(baseapp_init_chain(mut app, "sdk-chain-1", addrs, coins) == "", "init_chain ok")
+
+    // BeginBlock 1
+    _ = baseapp_begin_block(mut app, RequestBeginBlock{
+        hash: make([]u8, 0),
+        header: ABCIHeader{
+            chain_id: "sdk-chain-1", height: 1, time_sec: 1700000010,
+            num_txs: 2, total_txs: 2, app_hash: make([]u8, 0), proposer_address: alice_addr,
+        },
+    })
+
+    // Tx 1: Alice sends 2500ugnot to Bob with 100ugnot fee (gas_wanted=50000, seq=0, acc_num=0)
+    send_amt, _ := std.parse_coins("2500ugnot")
+    fee := Fee{gas_wanted: 50000, gas_fee: Coin{denom: "ugnot", amount: 100}}
+    tx1 := build_signed_send_tx(alice_pv, "sdk-chain-1", 0, 0, bob_addr, send_amt, fee, "pay bob")
+
+    chk1 := baseapp_check_tx(mut app, RequestCheckTx{tx: tx1, check_typ: abci.CHECK_TX_NEW})
+    assert(abci.response_is_ok(chk1.base), "CheckTx tx1 ok")
+
+    del1 := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx1})
+    assert(abci.response_is_ok(del1.base) && del1.gas_used > 0, "DeliverTx tx1 ok")
+
+    // Replay attack with stale seq=0 MUST fail!
+    del_replay := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx1})
+    assert(!abci.response_is_ok(del_replay.base), "replay with stale seq=0 rejected")
+
+    // Tx 2: Alice tries to overspend 99999ugnot (seq=1) -> fails & atomically rolls back fee + seq!
+    huge_amt, _ := std.parse_coins("99999ugnot")
+    tx2_fail := build_signed_send_tx(alice_pv, "sdk-chain-1", 0, 1, bob_addr, huge_amt, fee, "overspend")
+    del2 := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx2_fail})
+    assert(!abci.response_is_ok(del2.base), "overspend tx fails")
+
+    // Commit Block 1
+    _ = baseapp_end_block(mut app, RequestEndBlock{height: 1})
+    com1 := baseapp_commit(mut app)
+    assert(abci.response_is_ok(com1.base) && len(com1.data) == 32, "commit produces 32B AppHash")
+
+    // Query Alice & Bob with verified IAVL+ proofs:
+    // Alice: 10000 - 100(fee) - 2500 = 7400ugnot, seq == 1 (rolled back tx2 did NOT deduct fee or bump seq!)
+    // Bob: 500 + 2500 = 3000ugnot
+    qa := baseapp_query_store(app, "auth", auth_acct_key(alice_addr), 1)
+    assert(abci.response_is_ok(qa.base) && qa.proof_ok, "Alice IAVL proof verified")
+    alice_acc, aerr := decode_account(qa.value)
+    assert(aerr == "" && std.coins_amount_of(alice_acc.coins, "ugnot") == 7400 && alice_acc.sequence == 1, "Alice balance 7400 & seq 1 (tx2 atomically rolled back!)")
+
+    qb := baseapp_query_store(app, "auth", auth_acct_key(bob_addr), 1)
+    assert(abci.response_is_ok(qb.base) && qb.proof_ok, "Bob IAVL proof verified")
+    bob_acc, berr := decode_account(qb.value)
+    assert(berr == "" && std.coins_amount_of(bob_acc.coins, "ugnot") == 3000, "Bob balance 3000 (exact conservation: 7400 + 3000 + 100 fee == 10500!)")
+}
+
+func test_baseapp_gnovm_realm_deploy_call_and_iavl_proof() {
+    var app Ref[BaseApp] = new_base_app("gnoland-vm")
+    pv_alice := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("alice-vm-seed-123456789012345678"))
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_alice))
+
+    var addrs []Address = make([]Address, 0)
+    push(mut addrs, alice)
+    var coins []str = make([]str, 0)
+    push(mut coins, "1000000ugnot")
+    assert(baseapp_init_chain(mut app, "gnoland-vm-1", addrs, coins) == "")
+    _ = baseapp_commit(mut app)
+
+    // 1. Deploy real stateful Gno realm `gno.land/r/demo/counter` via signed MsgAddPackage!
+    src := "package counter\n\nvar count int\n\nfunc Inc(delta int) int {\n\tcount += delta\n\treturn count\n}\n\nfunc Get() int {\n\treturn count\n}\n"
+    fee := Fee{gas_wanted: 500000, gas_fee: Coin{denom: "ugnot", amount: 1000}}
+    tx_dep := build_signed_addpkg_tx(pv_alice, "gnoland-vm-1", 0, 0, "gno.land/r/demo/counter", src, fee, "deploy")
+    dres1 := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx_dep})
+    assert(dres1.base.code == 0, "MsgAddPackage failed: " + dres1.base.log)
+    assert(bytes_to_str(dres1.base.data) == "deployed:gno.land/r/demo/counter")
+    _ = baseapp_commit(mut app)
+
+    // 2. Call `Inc(7)` and `Inc(35)` via signed MsgCall!
+    var args1 []str = make([]str, 0)
+    push(mut args1, "7")
+    tx_c1 := build_signed_call_tx(pv_alice, "gnoland-vm-1", 0, 1, "gno.land/r/demo/counter", "Inc", args1, make([]Coin, 0), fee, "inc7")
+    dres2 := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx_c1})
+    assert(dres2.base.code == 0, "MsgCall Inc(7) failed: " + dres2.base.log)
+
+    var args2 []str = make([]str, 0)
+    push(mut args2, "35")
+    tx_c2 := build_signed_call_tx(pv_alice, "gnoland-vm-1", 0, 2, "gno.land/r/demo/counter", "Inc", args2, make([]Coin, 0), fee, "inc35")
+    dres3 := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx_c2})
+    assert(dres3.base.code == 0, "MsgCall Inc(35) failed: " + dres3.base.log)
+    _ = baseapp_commit(mut app)
+
+    // 3. Query `Get()` via `vm/qeval` -> MUST return "42"!
+    qeval := baseapp_query_store(app, "vm/qeval", str_to_bytes("gno.land/r/demo/counter|Get"), 0)
+    assert(qeval.base.code == 0 && bytes_to_str(qeval.value) == "42")
+
+    // 4. Query `vm/root/gno.land/r/demo/counter` in IAVL+ store -> MUST have verified Merkle inclusion proof!
+    qroot := baseapp_query_store(app, "vm", vm_store_key_root("gno.land/r/demo/counter"), 0)
+    assert(qroot.base.code == 0 && qroot.proof_ok && len(qroot.value) > 0)
+}

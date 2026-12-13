@@ -1,0 +1,348 @@
+package main
+
+import "std/http"
+import "std/encoding"
+import "std/crypto"
+import "std/avl"
+import "../../packages/tm2"
+import "../../packages/aionvm"
+
+// Full aion.land Node — pure-Aion mirror of gnolang/gno (tm2 + gnovm + gnoweb):
+// - Ed25519-signed dynamic realm deployment & execution via TM2 BFT2 blocks
+// - Deterministic gas-metered smart-contract VM (`packages/aionvm`) backed by Merkle `std/avl`
+// - Live `aionweb` HTTP/1.1 explorer (`GET /`, `GET /r/<pkg>`, `POST /tx/deploy`,
+//   `POST /tx/call`, `GET /proof?key=...`, `GET /blocks`) scoped in `region req_arena`
+// - Append-only signed tx log replay recovering bit-identical Merkle AVL `app_hash` & BFT2 blocks
+
+type AionNodeApp struct {
+    vm Ref[Machine]
+}
+
+func (a mut AionNodeApp) deliver_tx(tx Tx, caller str, gas_limit i64) TxResult {
+    txh := sha256_hex(tx.sig_hex + "|" + tx.pkg_path + "|" + tx.func_name + "|" + tx.args)
+    if tx.func_name == "__deploy__" {
+        gas, err := aionvm.deploy_realm(mut a.vm, tx.pkg_path, tx.args, caller, gas_limit)
+        if len(err) > 0 {
+            return TxResult{ok: 0, gas_used: gas, output: "", err: err, tx_hash: txh}
+        }
+        return TxResult{ok: 1, gas_used: gas, output: "deployed:" + tx.pkg_path, err: "", tx_hash: txh}
+    }
+    out, gas, err := aionvm.call_realm(mut a.vm, tx.pkg_path, tx.func_name, tx.args, caller, gas_limit)
+    if len(err) > 0 {
+        return TxResult{ok: 0, gas_used: gas, output: "", err: err, tx_hash: txh}
+    }
+    return TxResult{ok: 1, gas_used: gas, output: out, err: "", tx_hash: txh}
+}
+
+func (a AionNodeApp) app_hash() str {
+    return aionvm.state_root(a.vm)
+}
+
+func escape_line(s str) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(s) {
+        ch := s[i]
+        if ch == 10 {
+            out = out + "\\n"
+        } else if ch == 92 {
+            out = out + "\\\\"
+        } else if ch == 124 {
+            out = out + "\\p"
+        } else {
+            out = out + s[i:i + 1]
+        }
+        i++
+    }
+    return out
+}
+
+func unescape_line(s str) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(s) {
+        if s[i] == 92 && i + 1 < len(s) {
+            nxt := s[i + 1]
+            if nxt == 110 {
+                out = out + "\n"
+            } else if nxt == 92 {
+                out = out + "\\"
+            } else if nxt == 112 {
+                out = out + "|"
+            } else {
+                out = out + s[i + 1:i + 2]
+            }
+            i = i + 2
+        } else {
+            out = out + s[i:i + 1]
+            i++
+        }
+    }
+    return out
+}
+
+func form_get(body, key str) str {
+    needle := key + "="
+    var cur str = body
+    for len(cur) > 0 {
+        amp := str_find(cur, "&")
+        var part str = ""
+        if amp < 0 {
+            part = cur
+            cur = ""
+        } else {
+            part = cur[0:amp]
+            cur = cur[amp + 1:]
+        }
+        if len(part) >= len(needle) && part[0:len(needle)] == needle {
+            return part[len(needle):]
+        }
+    }
+    return ""
+}
+
+func deploy_genesis_realms(mut chain Ref[Chain], mut app Ref[AionNodeApp], val_seed str) i64 {
+    bank_src := "realm r/demo/bank\nstate supply = 1000\nfunc Mint(to, amt) {\n    let prev = int(sget(to))\n    sset(to, str(prev + amt))\n    supply = supply + amt\n    return prev + amt\n}\nfunc Render(path) {\n    return \"# r/demo/bank\\nsupply=\" + str(supply) + \" alice=\" + sget(\"alice\")\n}\n"
+    boards_src := "realm r/demo/boards\nstate posts = 0\nfunc Post(title) {\n    posts = posts + 1\n    sset(str(posts), title)\n    return posts\n}\nfunc Render(path) {\n    return \"# r/demo/boards\\nposts=\" + str(posts)\n}\n"
+
+    t1 := tm2.sign_tx(val_seed, "aion-land-1", "r/demo/bank", "__deploy__", bank_src, 1, 10000, 1)
+    t2 := tm2.sign_tx(val_seed, "aion-land-1", "r/demo/boards", "__deploy__", boards_src, 2, 10000, 1)
+    tm2.submit_tx(mut chain, t1)
+    tm2.submit_tx(mut chain, t2)
+    _, _ = tm2.commit_block(mut chain, app)
+    return 0
+}
+
+func replay_tx_line(mut chain Ref[Chain], mut app Ref[AionNodeApp], line str) i64 {
+    // Format: seed|nonce|gas|pkg|fn|escaped_args
+    var parts []str = make([]str, 0)
+    var cur str = line
+    var k i64 = 0
+    for k < 5 {
+        p := str_find(cur, "|")
+        if p < 0 {
+            return 0
+        }
+        push(mut parts, cur[0:p])
+        cur = cur[p + 1:]
+        k++
+    }
+    push(mut parts, cur)
+    seed := parts[0]
+    nonce := str_to_i64(parts[1])
+    gas := str_to_i64(parts[2])
+    pkg := parts[3]
+    fn_name := parts[4]
+    args := unescape_line(parts[5])
+    if len(seed) != 64 {
+        return 0
+    }
+    tx := tm2.sign_tx(seed, "aion-land-1", pkg, fn_name, args, nonce, gas, 1)
+    serr := tm2.submit_tx(mut chain, tx)
+    if len(serr) > 0 {
+        return 0
+    }
+    _, _ = tm2.commit_block(mut chain, app)
+    return 1
+}
+
+func replay_log(mut chain Ref[Chain], mut app Ref[AionNodeApp], log_path str) i64 {
+    if len(log_path) == 0 || file_exists(log_path) == 0 {
+        return 0
+    }
+    raw := file_read_text(log_path)
+    var cur str = raw
+    for len(cur) > 0 {
+        nl := str_find(cur, "\n")
+        var line str = ""
+        if nl < 0 {
+            line = cur
+            cur = ""
+        } else {
+            line = cur[0:nl]
+            cur = cur[nl + 1:]
+        }
+        if len(line) > 0 {
+            replay_tx_line(mut chain, mut app, line)
+        }
+    }
+    return 0
+}
+
+func json_str(s str) str {
+    return "\"" + encoding.json_escape(s) + "\""
+}
+
+func handle_request(raw str, mut chain Ref[Chain], mut app Ref[AionNodeApp], log_path str) str {
+    method := http.parse_method(raw)
+    target := http.parse_target(raw)
+    path := http.parse_path(target)
+    query := http.parse_query(target)
+    body := http.parse_body(raw)
+
+    if method == "GET" && path == "/" {
+        ah := aionvm.state_root(app.vm)
+        cv := tm2.verify_chain(chain.blocks, chain.val_pub)
+        var rlist str = ""
+        var i i64 = 0
+        for i < len(app.vm.realms) {
+            r := app.vm.realms[i]
+            rlist = rlist + "<li><a href=\"/" + r + "\">" + r + "</a></li>"
+            i++
+        }
+        html := "<!doctype html><html><head><title>aion.land — TM2 + AionVM</title></head><body>" +
+            "<h1>aion.land</h1>" +
+            "<p>chain_id=aion-land-1 height=" + i64_to_str(chain.height) +
+            " validator=" + chain.val_addr + " chain_valid=" + i64_to_str(cv) + "</p>" +
+            "<p>app_hash=" + ah + "</p>" +
+            "<ul>" + rlist + "</ul><footer>Built on <a href=\"https://gno.land\" rel=\"noopener noreferrer\">gno.land</a></footer></body></html>"
+        return http.response(200, "text/html; charset=utf-8", html)
+    }
+
+    if method == "GET" && path == "/blocks" {
+        ah := aionvm.state_root(app.vm)
+        cv := tm2.verify_chain(chain.blocks, chain.val_pub)
+        j := "{\"height\":" + i64_to_str(chain.height) +
+            ",\"chain_valid\":" + i64_to_str(cv) +
+            ",\"app_hash\":" + json_str(ah) +
+            ",\"last_block_hash\":" + json_str(chain.last_hash) + "}"
+        return http.response(200, "application/json", j)
+    }
+
+    if method == "GET" && path == "/proof" {
+        key := map_get(query, "key")
+        ah := aionvm.state_root(app.vm)
+        val, found := avl.get(app.vm.store, key)
+        if found == 0 {
+            j := "{\"found\":0,\"key\":" + json_str(key) + ",\"app_hash\":" + json_str(ah) + "}"
+            return http.response(200, "application/json", j)
+        }
+        steps, ok := aionvm.prove_key(app.vm, key)
+        var ver i64 = 0
+        if ok == 1 {
+            ver = avl.verify_proof(ah, key, val, steps)
+        }
+        j := "{\"found\":1,\"key\":" + json_str(key) +
+            ",\"val\":" + json_str(val) +
+            ",\"app_hash\":" + json_str(ah) +
+            ",\"steps\":" + i64_to_str(len(steps)) +
+            ",\"verified\":" + i64_to_str(ver) + "}"
+        return http.response(200, "application/json", j)
+    }
+
+    if method == "GET" && len(path) > 3 && path[0:3] == "/r/" {
+        pkg := path[1:]
+        rendered, rerr := aionvm.query_render(mut app.vm, pkg, "/")
+        if len(rerr) > 0 {
+            return http.response(404, "text/plain", "realm render error: " + rerr)
+        }
+        ah := aionvm.state_root(app.vm)
+        html := "<!doctype html><html><body><h1>" + pkg + "</h1><pre>" + rendered +
+            "</pre><p>app_hash=" + ah + "</p><footer>Built on <a href=\"https://gno.land\" rel=\"noopener noreferrer\">gno.land</a></footer></body></html>"
+        return http.response(200, "text/html; charset=utf-8", html)
+    }
+
+    if method == "POST" && (path == "/tx/deploy" || path == "/tx/call") {
+        seed := form_get(body, "seed")
+        nonce := str_to_i64(form_get(body, "nonce"))
+        gas := str_to_i64(form_get(body, "gas"))
+        pkg := form_get(body, "pkg")
+        var fn_name str = "__deploy__"
+        var args str = ""
+        if path == "/tx/deploy" {
+            args = form_get(body, "src")
+        } else {
+            fn_name = form_get(body, "fn")
+            args = form_get(body, "args")
+        }
+        if len(seed) != 64 || nonce <= 0 || gas <= 0 || len(pkg) == 0 {
+            return http.response(400, "application/json", "{\"ok\":0,\"err\":\"invalid signed tx parameters\"}")
+        }
+        tx := tm2.sign_tx(seed, "aion-land-1", pkg, fn_name, args, nonce, gas, 1)
+        serr := tm2.submit_tx(mut chain, tx)
+        if len(serr) > 0 {
+            return http.response(400, "application/json", "{\"ok\":0,\"err\":" + json_str(serr) + "}")
+        }
+        blk, results := tm2.commit_block(mut chain, app)
+        if len(log_path) > 0 {
+            line := seed + "|" + i64_to_str(nonce) + "|" + i64_to_str(gas) + "|" + pkg + "|" + fn_name + "|" + escape_line(args)
+            file_append_line(log_path, line)
+        }
+        res := results[0]
+        j := "{\"ok\":" + i64_to_str(res.ok) +
+            ",\"height\":" + i64_to_str(blk.header.height) +
+            ",\"gas_used\":" + i64_to_str(res.gas_used) +
+            ",\"output\":" + json_str(res.output) +
+            ",\"err\":" + json_str(res.err) +
+            ",\"app_hash\":" + json_str(blk.header.app_hash) +
+            ",\"block_hash\":" + json_str(blk.block_hash) + "}"
+        return http.response(200, "application/json", j)
+    }
+
+    return http.response(404, "text/plain", "not found")
+}
+
+func main() i64 {
+    val_seed := "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    var chain Ref[Chain] = tm2.new_chain("aion-land-1", val_seed)
+    var app Ref[AionNodeApp] = new(AionNodeApp{vm: aionvm.new_machine()})
+    deploy_genesis_realms(mut chain, mut app, val_seed)
+
+    var pipe_mode i64 = 0
+    var port i64 = 8080
+    var log_path str = ""
+    var max_reqs i64 = 0
+
+    if args_len() >= 2 && args_get(1) == "--pipe" {
+        pipe_mode = 1
+        if args_len() >= 3 {
+            log_path = args_get(2)
+        }
+    } else {
+        if args_len() >= 2 {
+            port = str_to_i64(args_get(1))
+        }
+        if args_len() >= 3 {
+            log_path = args_get(2)
+        }
+        if args_len() >= 4 {
+            max_reqs = str_to_i64(args_get(3))
+        }
+    }
+
+    replay_log(mut chain, mut app, log_path)
+
+    if pipe_mode == 1 {
+        region req_arena {
+            raw := tcp_read(0, 65536)
+            resp := handle_request(raw, mut chain, mut app, log_path)
+            tcp_write(1, resp)
+            flush_stdout()
+        }
+        return 0
+    }
+
+    lfd := tcp_listen(port)
+    actual_port := tcp_port(lfd)
+    print_str("LISTENING " + i64_to_str(actual_port) + "\n")
+    flush_stdout()
+
+    var served i64 = 0
+    for max_reqs == 0 || served < max_reqs {
+        cfd := tcp_accept(lfd)
+        if cfd < 0 {
+            break
+        }
+        region req_arena {
+            raw := tcp_read(cfd, 65536)
+            if len(raw) > 0 {
+                resp := handle_request(raw, mut chain, mut app, log_path)
+                tcp_write(cfd, resp)
+            }
+            tcp_close(cfd)
+        }
+        served++
+    }
+    tcp_close(lfd)
+    return 0
+}

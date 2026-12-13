@@ -1,0 +1,346 @@
+package gnoland
+
+import "../../../tm2/pkg/bft/abci"
+import "../../../tm2/pkg/bft/rpc"
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/std"
+import "../sdk/vm"
+import "./ugnot"
+
+func test_genesis_balance_sheet_and_allow_paths() {
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("genesis-alice"))
+    addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv))
+    b32 := crypto.address_to_bech32(addr)
+
+    sheet := "# Genesis balances\n" + b32 + "=10000000ugnot\n"
+    bals, err := parse_balance_sheet(sheet)
+    assert(err == "" && len(bals) == 1)
+    assert(std.coins_amount_of(bals[0].amount, ugnot.DENOM) == 10000000)
+
+    e1, eerr := parse_allow_path_entry("gno.land/r/demo/boards:CreateThread")
+    assert(eerr == "")
+    assert(allow_path_matches(e1, "gno.land/r/demo/boards", "CreateThread"))
+    assert(!allow_path_matches(e1, "gno.land/r/demo/boards", "DeleteThread"))
+
+    assert(replay_counts_consistent(5, 4, 1))
+    assert(!replay_counts_consistent(5, 4, 2))
+    assert(node_port_valid(26657))
+    assert(!node_port_valid(0))
+}
+
+func test_gnoland_node_full_lifecycle_addpkg_call_send_query_rollback() {
+    pv_a := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("node-alice"))
+    pv_b := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("node-bob"))
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_a))
+    bob := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_b))
+
+    var gs GnoGenesisState = default_genesis_state("gnoland-local")
+    push(mut gs.balances, GenesisBalance{address: alice, amount: vm.ugnot_coins(50000000), lock_until_height: 0})
+    push(mut gs.balances, GenesisBalance{address: bob, amount: vm.ugnot_coins(1000000), lock_until_height: 0})
+
+    nd, rep, err := new_inmemory_node("gnoland-local", gs, default_app_options("local-1"))
+    assert(err == "" && rep.txs_total == 0)
+
+    // 1. Query Alice's initial balance via ABCI bank/balances/<addr>
+    var app Ref[GnoLandApp] = nd.app
+    qb0 := gnoland_query(mut app, RequestQuery{path: "bank/balances/" + crypto.address_to_bech32(alice), data: make([]u8, 0), height: 0, prove: false})
+    assert(qb0.base.code == 0 && bytes_to_str(qb0.value) == "50000000ugnot")
+
+    // 2. Deploy a Gno realm via Ed25519-signed VMMsgAddPackage + BroadcastTxCommit
+    realm_src := "package hello\nvar msg string = \"world\"\nfunc SetMsg(s string) string {\n\tmsg = s\n\treturn msg\n}\nfunc FailTx() string {\n\tmsg = \"corrupted\"\n\tpanic(\"boom\")\n}\nfunc Render(p string) string {\n\treturn \"# Hello \" + msg + \" (\" + p + \")\"\n}\n"
+    var files []MemFile = make([]MemFile, 0)
+    push(mut files, MemFile{name: "hello.gno", body: realm_src})
+    var msgs1 []MsgData = make([]MsgData, 0)
+    push(mut msgs1, vm.make_msg_add_package_data(VMMsgAddPackage{
+        creator: alice,
+        pkg: MemPackage{name: "hello", path: "gno.land/r/demo/hello", files: files},
+        send: make([]Coin, 0),
+        max_deposit: vm.ugnot_coins(5000000),
+    }))
+    fee := Fee{gas_wanted: 2000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    tx1 := build_signed_tx(pv_a, "gnoland-local", 0, 0, msgs1, fee, "deploy hello")
+
+    bc1 := gnoland_broadcast_tx_commit(mut nd, tx1, 1700000010)
+    assert(bc1.err == "" && bc1.height == 1 && bc1.deliver_tx.base.code == 0)
+    assert(bytes_to_str(bc1.deliver_tx.base.data) == "deployed:gno.land/r/demo/hello")
+
+    // 3. Call SetMsg("aion") via RPC broadcast_tx_commit
+    var cargs []str = make([]str, 0)
+    push(mut cargs, "aion")
+    var msgs2 []MsgData = make([]MsgData, 0)
+    push(mut msgs2, vm.make_msg_call_data(VMMsgCall{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/r/demo/hello", func_name: "SetMsg", args: cargs,
+    }))
+    tx2 := build_signed_tx(pv_a, "gnoland-local", 0, 1, msgs2, fee, "call SetMsg")
+    r_bc := gnoland_rpc_dispatch(mut nd, RPCRequest{
+        jsonrpc: "2.0", id: "1", method: "broadcast_tx_commit",
+        height: 0, min_height: 0, max_height: 0, page: 0, per_page: 0,
+        path: "", data: make([]u8, 0), tx_bytes: tx2, hash_hex: "", prove: false,
+    })
+    assert(!r_bc.has_error && str_find(r_bc.result_json, "\"data\":\"aion\"") > 0)
+
+    // 4. Query Render via JSON-RPC abci_query vm/qrender
+    r_qr := gnoland_rpc_dispatch(mut nd, RPCRequest{
+        jsonrpc: "2.0", id: "2", method: "abci_query",
+        height: 0, min_height: 0, max_height: 0, page: 0, per_page: 0,
+        path: "vm/qrender", data: str_to_bytes("gno.land/r/demo/hello:v1"), tx_bytes: make([]u8, 0), hash_hex: "", prove: false,
+    })
+    assert(!r_qr.has_error && str_find(r_qr.result_json, "# Hello aion (v1)") > 0)
+
+    // 5. Call FailTx() which mutates `msg = "corrupted"` then panics -> MUST atomically roll back!
+    var msgs3 []MsgData = make([]MsgData, 0)
+    push(mut msgs3, vm.make_msg_call_data(VMMsgCall{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/r/demo/hello", func_name: "FailTx", args: make([]str, 0),
+    }))
+    tx3 := build_signed_tx(pv_a, "gnoland-local", 0, 2, msgs3, fee, "call FailTx")
+    bc3 := gnoland_broadcast_tx_commit(mut nd, tx3, 1700000030)
+    assert(bc3.err == "" && bc3.height == 3 && bc3.deliver_tx.base.code != 0)
+
+    // Confirm `msg` is STILL "aion", NOT "corrupted"!
+    qr_after := gnoland_query(mut app, RequestQuery{path: "vm/qrender", data: str_to_bytes("gno.land/r/demo/hello:check"), height: 3, prove: false})
+    assert(qr_after.base.code == 0 && bytes_to_str(qr_after.value) == "# Hello aion (check)")
+
+    // Confirm JSON-RPC status reports height 3
+    r_st := gnoland_rpc_dispatch(mut nd, RPCRequest{
+        jsonrpc: "2.0", id: "3", method: "status",
+        height: 0, min_height: 0, max_height: 0, page: 0, per_page: 0,
+        path: "", data: make([]u8, 0), tx_bytes: make([]u8, 0), hash_hex: "", prove: false,
+    })
+    assert(!r_st.has_error && str_find(r_st.result_json, "gnoland-local") > 0)
+}
+
+func test_4node_bft2_wire_consensus_and_crash_fault_tolerance() {
+    n0, r0, e0 := new_testchain_node("aion-testchain-1", 0, 4, 26656)
+    n1, r1, e1 := new_testchain_node("aion-testchain-1", 1, 4, 26666)
+    n2, r2, e2 := new_testchain_node("aion-testchain-1", 2, 4, 26676)
+    n3, r3, e3 := new_testchain_node("aion-testchain-1", 3, 4, 26686)
+    assert(e0 == "" && e1 == "" && e2 == "" && e3 == "")
+    assert(r0.txs_ok == 10 && r1.txs_ok == 10 && r2.txs_ok == 10 && r3.txs_ok == 10)
+    assert(bytes_to_hex(n0.app.app_hash) == bytes_to_hex(n3.app.app_hash))
+
+    // Verify formally-proven genesis Vault, AI Judge, and Predict realms carry real gnoprove cert_hashes!
+    var app0 Ref[GnoLandApp] = n0.app
+    qv := gnoland_query(mut app0, RequestQuery{path: "vm/qpkgmeta_json", data: str_to_bytes("gno.land/r/demo/vault"), height: 0, prove: false})
+    assert(qv.base.code == 0 && str_find(bytes_to_str(qv.value), "\"cert_proven_count\":") > 0)
+    assert(str_find(bytes_to_str(qv.value), "\"cert_hash\":\"\"") < 0)
+    qj := gnoland_query(mut app0, RequestQuery{path: "vm/qpkgmeta_json", data: str_to_bytes("gno.land/r/aion/ai_judge"), height: 0, prove: false})
+    assert(qj.base.code == 0 && str_find(bytes_to_str(qj.value), "\"cert_proven_count\":4") > 0)
+    assert(str_find(bytes_to_str(qj.value), "\"cert_hash\":\"\"") < 0)
+    qp := gnoland_query(mut app0, RequestQuery{path: "vm/qpkgmeta_json", data: str_to_bytes("gno.land/r/aion/predict"), height: 0, prove: false})
+    assert(qp.base.code == 0 && str_find(bytes_to_str(qp.value), "\"cert_proven_count\":4") > 0)
+    assert(str_find(bytes_to_str(qp.value), "\"cert_hash\":\"\"") < 0)
+
+    var v0 Ref[GnoLandNode] = n0
+    var v1 Ref[GnoLandNode] = n1
+    var v2 Ref[GnoLandNode] = n2
+    var v3 Ref[GnoLandNode] = n3
+
+    // Submit a signed VMMsgCall to counter.Inc(7) into val0's mempool!
+    pv_a := testchain_dev_privkey("alice")
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_a))
+    var cargs []str = make([]str, 0)
+    push(mut cargs, "7")
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, vm.make_msg_call_data(VMMsgCall{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/r/demo/counter", func_name: "Inc", args: cargs,
+    }))
+    // Alice had 4 genesis txs skipped sig verification (seq stayed 0!)
+    fee := Fee{gas_wanted: 2000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    tx_inc := build_signed_tx(pv_a, "aion-testchain-1", 0, 0, msgs, fee, "inc7")
+    // Find the height-1 proposer dynamically (TM2 sorts validators by address!)
+    var nodes []Ref[GnoLandNode] = make([]Ref[GnoLandNode], 0)
+    push(mut nodes, v0)
+    push(mut nodes, v1)
+    push(mut nodes, v2)
+    push(mut nodes, v3)
+    var p_idx i64 = -1
+    var k i64 = 0
+    for k < 4 {
+        if gnoland_bft_is_proposer(nodes[k]) { p_idx = k }
+        k++
+    }
+    assert(p_idx >= 0)
+
+    var pnode Ref[GnoLandNode] = nodes[p_idx]
+    _, sub_err := gnoland_node_submit_tx(mut pnode, tx_inc)
+    assert(sub_err == "", "submit_tx failed: " + sub_err)
+
+    // Height 1: proposer -> wire propose -> all 4 prevote -> all 4 precommit -> all 4 commit!
+    po := gnoland_bft_propose_step(mut pnode, 1700000010)
+    assert(po.err == "")
+
+    var prevotes_bundle str = encode_vote_wire(po.self_prevote)
+    k = 0
+    for k < 4 {
+        if k != p_idx {
+            var peer Ref[GnoLandNode] = nodes[k]
+            pvs, pe := gnoland_bft_handle_propose(mut peer, po.prop_wire)
+            assert(pe == "", "handle_propose failed: " + pe)
+            prevotes_bundle = prevotes_bundle + "\n" + pvs
+        }
+        k++
+    }
+
+    var precommits_bundle str = ""
+    k = 0
+    for k < 4 {
+        var nd_k Ref[GnoLandNode] = nodes[k]
+        pcs, ce := gnoland_bft_handle_precommit(mut nd_k, prevotes_bundle, 1700000010)
+        assert(ce == "")
+        if k > 0 { precommits_bundle = precommits_bundle + "\n" }
+        precommits_bundle = precommits_bundle + pcs
+        k++
+    }
+
+    var first_ah str = ""
+    k = 0
+    for k < 4 {
+        var nd_k Ref[GnoLandNode] = nodes[k]
+        ah, fe := gnoland_bft_handle_commit(mut nd_k, precommits_bundle)
+        assert(fe == "")
+        if k == 0 { first_ah = ah }
+        assert(ah == first_ah)
+        k++
+    }
+
+    var app3 Ref[GnoLandApp] = v3.app
+    q3 := gnoland_query(mut app3, RequestQuery{path: "vm/qeval", data: str_to_bytes("gno.land/r/demo/counter.Get()"), height: 1, prove: false})
+    assert(q3.base.code == 0 && bytes_to_str(q3.value) == "7")
+
+    // Height 2: simulate 1 non-proposer validator CRASHED/OFFLINE -> remaining 3/4 (> 2/3) still finalize!
+    var p2_idx i64 = -1
+    k = 0
+    for k < 4 {
+        if gnoland_bft_is_proposer(nodes[k]) { p2_idx = k }
+        k++
+    }
+    assert(p2_idx >= 0)
+    var offline_idx i64 = (p2_idx + 1) % 4
+
+    var p2node Ref[GnoLandNode] = nodes[p2_idx]
+    po2 := gnoland_bft_propose_step(mut p2node, 1700000012)
+    assert(po2.err == "")
+
+    var pvs_2 str = encode_vote_wire(po2.self_prevote)
+    k = 0
+    for k < 4 {
+        if k != p2_idx && k != offline_idx {
+            var peer Ref[GnoLandNode] = nodes[k]
+            pv_s, pe := gnoland_bft_handle_propose(mut peer, po2.prop_wire)
+            assert(pe == "")
+            pvs_2 = pvs_2 + "\n" + pv_s
+        }
+        k++
+    }
+
+    var pcs_2 str = ""
+    var pc_first bool = true
+    k = 0
+    for k < 4 {
+        if k != offline_idx {
+            var nd_k Ref[GnoLandNode] = nodes[k]
+            pc_s, ce := gnoland_bft_handle_precommit(mut nd_k, pvs_2, 1700000012)
+            assert(ce == "")
+            if !pc_first { pcs_2 = pcs_2 + "\n" }
+            pc_first = false
+            pcs_2 = pcs_2 + pc_s
+        }
+        k++
+    }
+
+    var h2_ah str = ""
+    var h2_first bool = true
+    k = 0
+    for k < 4 {
+        if k != offline_idx {
+            var nd_k Ref[GnoLandNode] = nodes[k]
+            ah, fe := gnoland_bft_handle_commit(mut nd_k, pcs_2)
+            assert(fe == "")
+            if h2_first { h2_ah = ah }
+            h2_first = false
+            assert(ah == h2_ah)
+            assert(gnoland_node_height(nd_k) == 2)
+        }
+        k++
+    }
+
+    // Height 3: Round-1 Proposer Failover! Kill the Round-0 proposer -> remaining 3/4 escalate to Round 1 & commit!
+    var r0_prop i64 = -1
+    var r1_prop i64 = -1
+    k = 0
+    for k < 4 {
+        if k != offline_idx {
+            if gnoland_bft_is_proposer_round(nodes[k], 0) { r0_prop = k }
+            if gnoland_bft_is_proposer_round(nodes[k], 1) { r1_prop = k }
+        }
+        k++
+    }
+    // Use offline_idx as a fresh restarted node catching up from height 1 -> 2 via Fast-Sync!
+    sync_h2, ok_s2 := gnoland_bft_export_sync_block(nodes[p2_idx], 2)
+    assert(ok_s2)
+    var crashed_nd Ref[GnoLandNode] = nodes[offline_idx]
+    ah_sync2, serr2 := gnoland_bft_apply_sync_block(mut crashed_nd, sync_h2)
+    assert(serr2 == "" && ah_sync2 == h2_ah && gnoland_node_height(crashed_nd) == 2)
+
+    // Now simulate Round-0 proposer crashed at Height 3 -> Round-1 proposer drives 3/4 failover commit!
+    var dead_r0 i64 = -1
+    var live_r1 i64 = -1
+    k = 0
+    for k < 4 {
+        if gnoland_bft_is_proposer_round(nodes[k], 0) { dead_r0 = k }
+        if gnoland_bft_is_proposer_round(nodes[k], 1) { live_r1 = k }
+        k++
+    }
+    assert(dead_r0 >= 0 && live_r1 >= 0 && dead_r0 != live_r1)
+    var r1_node Ref[GnoLandNode] = nodes[live_r1]
+    po3 := gnoland_bft_propose_round(mut r1_node, 1, 1700000015)
+    assert(po3.err == "")
+
+    var pvs_3 str = encode_vote_wire(po3.self_prevote)
+    k = 0
+    for k < 4 {
+        if k != dead_r0 && k != live_r1 {
+            var peer Ref[GnoLandNode] = nodes[k]
+            pv_s, pe := gnoland_bft_handle_propose(mut peer, po3.prop_wire)
+            assert(pe == "")
+            pvs_3 = pvs_3 + "\n" + pv_s
+        }
+        k++
+    }
+    var pcs_3 str = ""
+    var p3_first bool = true
+    k = 0
+    for k < 4 {
+        if k != dead_r0 {
+            var nd_k Ref[GnoLandNode] = nodes[k]
+            pc_s, ce := gnoland_bft_handle_precommit(mut nd_k, pvs_3, 1700000015)
+            assert(ce == "")
+            if !p3_first { pcs_3 = pcs_3 + "\n" }
+            p3_first = false
+            pcs_3 = pcs_3 + pc_s
+        }
+        k++
+    }
+    var h3_ah str = ""
+    k = 0
+    for k < 4 {
+        if k != dead_r0 {
+            var nd_k Ref[GnoLandNode] = nodes[k]
+            ah, fe := gnoland_bft_handle_commit(mut nd_k, pcs_3)
+            assert(fe == "")
+            if h3_ah == "" { h3_ah = ah }
+            assert(ah == h3_ah && gnoland_node_height(nd_k) == 3)
+        }
+        k++
+    }
+
+    // Dead Round-0 proposer comes back online and Fast-Syncs Height 3 (committed in Round 1)!
+    sync_h3, ok_s3 := gnoland_bft_export_sync_block(r1_node, 3)
+    assert(ok_s3)
+    var recovered Ref[GnoLandNode] = nodes[dead_r0]
+    ah_rec3, serr3 := gnoland_bft_apply_sync_block(mut recovered, sync_h3)
+    assert(serr3 == "" && ah_rec3 == h3_ah && gnoland_node_height(recovered) == 3)
+}

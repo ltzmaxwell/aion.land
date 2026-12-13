@@ -1,0 +1,28 @@
+# 4-Node Pure-Aion BFT2 Testchain + GnoWeb Portal (Docker Compose / Host Networking)
+services:
+  val0:
+    build: { context: .., dockerfile: testchain/Dockerfile }
+    network_mode: host
+    command: ["start", "--chain-id", "aion-testchain-1", "--val-index", "0", "--val-count", "4", "--rpc-port", "26657", "--p2p-port", "26656", "--peers", "26656,26666,26676,26686", "--block-ms", "2000"]
+
+  val1:
+    build: { context: .., dockerfile: testchain/Dockerfile }
+    network_mode: host
+    command: ["start", "--chain-id", "aion-testchain-1", "--val-index", "1", "--val-count", "4", "--rpc-port", "26667", "--p2p-port", "26666", "--peers", "26656,26666,26676,26686", "--block-ms", "2000"]
+
+  val2:
+    build: { context: .., dockerfile: testchain/Dockerfile }
+    network_mode: host
+    command: ["start", "--chain-id", "aion-testchain-1", "--val-index", "2", "--val-count", "4", "--rpc-port", "26677", "--p2p-port", "26676", "--peers", "26656,26666,26676,26686", "--block-ms", "2000"]
+
+  val3:
+    build: { context: .., dockerfile: testchain/Dockerfile }
+    network_mode: host
+    command: ["start", "--chain-id", "aion-testchain-1", "--val-index", "3", "--val-count", "4", "--rpc-port", "26687", "--p2p-port", "26686", "--peers", "26656,26666,26676,26686", "--block-ms", "2000"]
+
+  gnoweb:
+    build: { context: .., dockerfile: testchain/Dockerfile }
+    network_mode: host
+    entrypoint: ["gnoweb"]
+    command: ["--port", "8888", "--remote", "127.0.0.1:26657", "--chain-id", "aion-testchain-1", "--domain", "gno.land"]
+    depends_on: [val0, val1, val2, val3]

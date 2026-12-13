@@ -1,0 +1,923 @@
+package main
+
+import "../../packages/aionland/pkg/gnoland"
+import "../../packages/aionland/pkg/gnoland/ugnot"
+import "../../packages/aionland/pkg/gnoweb/weburl"
+import "../../packages/aionland/pkg/sdk/vm"
+import "../../packages/gnovm"
+import "aion/llm"
+import "../../packages/tm2/pkg/bft/abci"
+import "../../packages/tm2/pkg/bft/mempool"
+import "../../packages/tm2/pkg/bft/rpc"
+import "../../packages/tm2/pkg/crypto"
+import "../../packages/tm2/pkg/crypto/tmhash"
+
+// 1:1 pure-Aion gno.land/cmd/gnoland — Full Multi-Validator BFT2 Daemon:
+// - Round-1+ automatic proposer failover (survives proposer crash at 3/4 quorum, halts safely at 2/4)
+// - Persistent disk WAL (--data-dir) + automatic Fast-Sync catchup (/p2p/height, /p2p/block)
+// - Full JSON-RPC 2.0 (hex + base64 Tendermint tx parity), REST Explorer (/blocks, /txs, /mempool)
+// - Live gnoprove contract verifier endpoint (POST /vm/verify)
+
+const GNOLAND_VERSION str = "aionland-v1.1.0 (1:1 gno.land pure-Aion BFT2 + Failover + FastSync)"
+
+func parse_http_req(raw str) (str, str, str) {
+    var method str = "GET"
+    var target str = "/"
+    var body str = ""
+    sp1 := str_find(raw, " ")
+    if sp1 > 0 {
+        method = str_slice(raw, 0, sp1)
+        rest := str_slice(raw, sp1 + 1, len(raw))
+        sp2 := str_find(rest, " ")
+        if sp2 >= 0 {
+            target = str_slice(rest, 0, sp2)
+        } else {
+            target = rest
+        }
+    }
+    sep := str_find(raw, "\r\n\r\n")
+    if sep >= 0 {
+        body = str_slice(raw, sep + 4, len(raw))
+    }
+    return method, target, body
+}
+
+func split_target_path_query(target str) (str, str) {
+    q := str_find(target, "?")
+    if q < 0 {
+        return target, ""
+    }
+    return str_slice(target, 0, q), str_slice(target, q + 1, len(target))
+}
+
+func http_resp(code i64, reason str, ct str, body str) str {
+    return "HTTP/1.1 " + i64_to_str(code) + " " + reason +
+        "\r\nContent-Type: " + ct +
+        "\r\nContent-Length: " + i64_to_str(len(body)) +
+        "\r\nAccess-Control-Allow-Origin: *" +
+        "\r\nConnection: close\r\n\r\n" + body
+}
+
+func http_peer_req(port i64, method str, path str, body str) (i64, str) {
+    fd := tcp_connect("127.0.0.1", port)
+    if fd < 0 {
+        return 0, ""
+    }
+    _ = tcp_set_timeout(fd, 1200)
+    req := method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + i64_to_str(port) +
+        "\r\nContent-Type: text/plain\r\nContent-Length: " + i64_to_str(len(body)) +
+        "\r\nConnection: close\r\n\r\n" + body
+    _ = tcp_write(fd, req)
+    raw := tcp_read(fd, 2097152)
+    _ = tcp_close(fd)
+    if len(raw) < 12 {
+        return 0, ""
+    }
+    code := str_to_i64(str_slice(raw, 9, 12))
+    sep := str_find(raw, "\r\n\r\n")
+    var rbody str = ""
+    if sep >= 0 {
+        rbody = str_slice(raw, sep + 4, len(raw))
+    }
+    return code, rbody
+}
+
+func http_post_peer(port i64, path str, body str) (i64, str) {
+    return http_peer_req(port, "POST", path, body)
+}
+
+func http_get_peer(port i64, path str) (i64, str) {
+    return http_peer_req(port, "GET", path, "")
+}
+
+func b64_val(b i64) i64 {
+    if b >= 65 && b <= 90 { return b - 65 }
+    if b >= 97 && b <= 122 { return b - 71 }
+    if b >= 48 && b <= 57 { return b + 4 }
+    if b == 43 { return 62 }
+    if b == 47 { return 63 }
+    return -1
+}
+
+func decode_base64_bytes(s str) []u8 {
+    var out []u8 = make([]u8, 0)
+    var buf i64 = 0
+    var bits i64 = 0
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        if b == 61 { break } // '='
+        v := b64_val(b)
+        if v >= 0 {
+            buf = (buf * 64) + v
+            bits = bits + 6
+            if bits >= 8 {
+                bits = bits - 8
+                var div i64 = 1
+                var k i64 = 0
+                for k < bits {
+                    div = div * 2
+                    k++
+                }
+                byte_v := (buf / div) % 256
+                push(mut out, u8(byte_v))
+                buf = buf % div
+            }
+        }
+        i++
+    }
+    return out
+}
+
+func is_pure_hex(s str) bool {
+    if len(s) == 0 || (len(s) % 2) != 0 { return false }
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        ok := (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+        if !ok { return false }
+        i++
+    }
+    return true
+}
+
+// Accepts either hex-encoded or standard Tendermint base64-encoded tx payloads!
+func decode_tx_wire_auto(raw str) []u8 {
+    var s str = raw
+    if vm.has_prefix_str(s, "0x") || vm.has_prefix_str(s, "0X") {
+        s = str_slice(s, 2, len(s))
+    }
+    if is_pure_hex(s) {
+        return gnoland.hex_to_bytes(s)
+    }
+    return decode_base64_bytes(s)
+}
+
+func json_extract_str(js str, key str) str {
+    needle := "\"" + key + "\":\""
+    idx := str_find(js, needle)
+    if idx < 0 {
+        needle2 := "\"" + key + "\": \""
+        idx2 := str_find(js, needle2)
+        if idx2 < 0 { return "" }
+        pos2 := idx2 + len(needle2)
+        var e2 i64 = pos2
+        for e2 < len(js) && str_byte(js, e2) != 34 { e2++ }
+        return str_slice(js, pos2, e2)
+    }
+    pos := idx + len(needle)
+    var end i64 = pos
+    for end < len(js) && str_byte(js, end) != 34 {
+        end++
+    }
+    return str_slice(js, pos, end)
+}
+
+func parse_peer_ports(csv str) []i64 {
+    var out []i64 = make([]i64, 0)
+    if csv == "" {
+        return out
+    }
+    parts := gnoland.split_char(csv, 44)
+    var i i64 = 0
+    for i < len(parts) {
+        p := str_to_i64(parts[i])
+        if p > 0 { push(mut out, p) }
+        i++
+    }
+    return out
+}
+
+func persist_last_block_wal(wal_file str, nd Ref[GnoLandNode]) {
+    if wal_file != "" && !is_nil(nd) {
+        h := gnoland.gnoland_node_height(nd)
+        line, ok := gnoland.gnoland_bft_export_sync_block(nd, h)
+        if ok && len(line) > 0 {
+            _ = file_append_line(wal_file, line)
+        }
+    }
+}
+
+func replay_disk_wal(mut nd Ref[GnoLandNode], wal_file str) i64 {
+    if wal_file == "" {
+        return 0
+    }
+    raw := file_read_text(wal_file)
+    if len(raw) == 0 {
+        return 0
+    }
+    lines := gnoland.split_char(raw, 10)
+    var replayed i64 = 0
+    var i i64 = 0
+    for i < len(lines) {
+        if len(lines[i]) > 0 {
+            _, err := gnoland.gnoland_bft_apply_sync_block(mut nd, lines[i])
+            if err != "" {
+                print_str("[wal] stop replay at line " + i64_to_str(i) + ": " + err + "\n")
+                _ = flush_stdout()
+                break
+            }
+            replayed = replayed + 1
+        }
+        i++
+    }
+    return replayed
+}
+
+// Fast-Sync Catchup: queries peers for tip height and syncs missing committed blocks H+1..max_peer_h!
+func fast_sync_from_peers(mut nd Ref[GnoLandNode], peers []i64, my_p2p_port i64, wal_file str) i64 {
+    if is_nil(nd) || len(peers) == 0 {
+        return 0
+    }
+    var best_port i64 = 0
+    var best_h i64 = gnoland.gnoland_node_height(nd)
+    var i i64 = 0
+    for i < len(peers) {
+        if peers[i] != my_p2p_port {
+            c, rb := http_get_peer(peers[i], "/p2p/height")
+            if c == 200 && len(rb) > 0 {
+                ph := str_to_i64(rb)
+                if ph > best_h {
+                    best_h = ph
+                    best_port = peers[i]
+                }
+            }
+        }
+        i++
+    }
+    if best_port == 0 {
+        return 0
+    }
+    var synced i64 = 0
+    var next_h i64 = gnoland.gnoland_node_height(nd) + 1
+    for next_h <= best_h {
+        c, frame := http_get_peer(best_port, "/p2p/block?height=" + i64_to_str(next_h))
+        if c != 200 || len(frame) == 0 {
+            break
+        }
+        ah, err := gnoland.gnoland_bft_apply_sync_block(mut nd, frame)
+        if err != "" {
+            print_str("[fastsync] failed at height=" + i64_to_str(next_h) + ": " + err + "\n")
+            _ = flush_stdout()
+            break
+        }
+        if wal_file != "" {
+            _ = file_append_line(wal_file, frame)
+        }
+        synced = synced + 1
+        print_str("[fastsync] caught up height=" + i64_to_str(next_h) + " app_hash=" + str_slice(ah, 0, 16) + "...\n")
+        _ = flush_stdout()
+        next_h = next_h + 1
+    }
+    return synced
+}
+
+func gossip_tx_to_peers(peers []i64, my_p2p_port i64, tx_hex str) {
+    var i i64 = 0
+    for i < len(peers) {
+        if peers[i] != my_p2p_port {
+            _, _ = http_post_peer(peers[i], "/p2p/tx", tx_hex)
+        }
+        i++
+    }
+}
+
+func format_recent_blocks_json(nd Ref[GnoLandNode], limit i64) str {
+    n := len(nd.committed_blocks)
+    var start i64 = 0
+    if n > limit { start = n - limit }
+    var out str = "["
+    var first bool = true
+    var i i64 = n - 1
+    for i >= start {
+        b := nd.committed_blocks[i]
+        if !first { out = out + "," }
+        first = false
+        out = out + "{\"height\":" + i64_to_str(b.height) +
+            ",\"round\":" + i64_to_str(b.round) +
+            ",\"ts\":" + i64_to_str(b.ts_sec) +
+            ",\"tx_count\":" + i64_to_str(b.tx_count) +
+            ",\"quorum\":" + i64_to_str(b.quorum_cnt) +
+            ",\"app_hash\":\"" + b.app_hash_hex + "\"" +
+            ",\"block_hash\":\"" + b.block_hash_hex + "\"}"
+        i = i - 1
+    }
+    return out + "]"
+}
+
+func format_recent_txs_json(nd Ref[GnoLandNode], limit i64) str {
+    n := len(nd.tx_res_list)
+    var start i64 = 0
+    if n > limit { start = n - limit }
+    var out str = "["
+    var first bool = true
+    var i i64 = n - 1
+    for i >= start {
+        t := nd.tx_res_list[i]
+        if !first { out = out + "," }
+        first = false
+        out = out + "{\"hash\":\"" + t.hash_hex +
+            "\",\"height\":" + i64_to_str(t.height) +
+            ",\"index\":" + i64_to_str(t.index) +
+            ",\"code\":" + i64_to_str(t.code) +
+            ",\"log\":\"" + vm.vm_json_escape(t.log) +
+            "\",\"data\":\"" + vm.vm_json_escape(t.data) + "\"}"
+        i = i - 1
+    }
+    return out + "]"
+}
+
+func handle_rpc_http(
+    mut nd Ref[GnoLandNode],
+    peers []i64,
+    my_p2p_port i64,
+    val_count i64,
+    wal_file str,
+    raw str
+) (str, bool) {
+    method, target, body := parse_http_req(raw)
+    path, query := split_target_path_query(target)
+
+    if path == "/shutdown" {
+        return http_resp(200, "OK", "application/json", "{\"status\":\"shutting_down\"}"), true
+    }
+
+    // Explorer endpoints: /blocks, /txs, /mempool, /unconfirmed_txs
+    if path == "/blocks" {
+        var lim i64 = 20
+        ls := weburl.url_query_get(query, "limit")
+        if ls != "" { lim = str_to_i64(ls) }
+        if lim < 1 { lim = 20 }
+        return http_resp(200, "OK", "application/json", format_recent_blocks_json(nd, lim)), false
+    }
+    if path == "/txs" {
+        var lim i64 = 30
+        ls := weburl.url_query_get(query, "limit")
+        if ls != "" { lim = str_to_i64(ls) }
+        if lim < 1 { lim = 30 }
+        return http_resp(200, "OK", "application/json", format_recent_txs_json(nd, lim)), false
+    }
+    if path == "/mempool" || path == "/unconfirmed_txs" {
+        return http_resp(200, "OK", "application/json", "{\"n_txs\":" + i64_to_str(mempool.mp_size(nd.mempool)) + "}"), false
+    }
+
+    // Live gnoprove contract verifier endpoint: POST /vm/verify (body = raw .gno source)
+    if path == "/vm/verify" {
+        if len(body) == 0 {
+            return http_resp(400, "Bad Request", "application/json", "{\"status\":\"failed\",\"diagnostic\":\"empty source\"}"), false
+        }
+        f, perrs := gnovm.parse_gno_file(body)
+        if len(perrs) > 0 {
+            return http_resp(200, "OK", "application/json", "{\"status\":\"failed\",\"cert_hash\":\"\",\"proven_count\":0,\"diagnostic\":\"parse error: " + vm.vm_json_escape(perrs[0]) + "\"}"), false
+        }
+        pcert := gnovm.prove_gno_contract(f, body)
+        var diag str = ""
+        if len(pcert.diagnostics) > 0 { diag = pcert.diagnostics[0] }
+        js := "{\"status\":\"" + pcert.status + "\",\"cert_hash\":\"" + pcert.cert_hash + "\",\"proven_count\":" + i64_to_str(pcert.proven_count) + ",\"diagnostic\":\"" + vm.vm_json_escape(diag) + "\"}"
+        return http_resp(200, "OK", "application/json", js), false
+    }
+
+    // Native Zero-ZK Verifiable AI Judge Precompile: POST /ai/judge/run
+    // Executes pinned 4-layer GQA+RoPE+QK-Norm+SwiGLU Transformer deterministically,
+    // signs an Ed25519 InferenceReceipt, and optionally runs a live 1-layer fraud-proof duel!
+    if path == "/ai/judge/run" {
+        var src str = body
+        if src == "" { src = query }
+        var mkt_id str = weburl.url_decode_basic(weburl.url_query_get(src, "market_id"))
+        q_txt := weburl.url_decode_basic(weburl.url_query_get(src, "question"))
+        r_txt := weburl.url_decode_basic(weburl.url_query_get(src, "rubric"))
+        ev_txt := weburl.url_decode_basic(weburl.url_query_get(src, "evidence"))
+        cheat_s := weburl.url_query_get(src, "cheat")
+        tl_s := weburl.url_query_get(src, "tamper_layer")
+        bond_s := weburl.url_query_get(src, "bond")
+        var cheat i64 = 0
+        if cheat_s == "1" || cheat_s == "true" { cheat = 1 }
+        var tl i64 = 2
+        if tl_s != "" { tl = str_to_i64(tl_s) }
+        var bond i64 = 100000
+        if bond_s != "" { bond = str_to_i64(bond_s) }
+        if mkt_id == "" { mkt_id = "mkt-1" }
+        res := llm.run_verifiable_judge_case_det(mkt_id, q_txt, r_txt, ev_txt, cheat, tl, bond)
+        return http_resp(200, "OK", "application/json", llm.judge_result_to_json(res)), false
+    }
+
+    // Raw ABCI query endpoint
+    if path == "/abci_query_raw" {
+        qpath := weburl.url_decode_basic(weburl.url_query_get(query, "path"))
+        qdata := weburl.url_decode_basic(weburl.url_query_get(query, "data"))
+        var app Ref[GnoLandApp] = nd.app
+        qr := gnoland.gnoland_query(mut app, RequestQuery{
+            path: qpath, data: str_to_bytes(qdata), height: 0, prove: false,
+        })
+        if qr.base.code != 0 {
+            return http_resp(404, "Not Found", "text/plain; charset=utf-8", qr.base.log), false
+        }
+        return http_resp(200, "OK", "text/plain; charset=utf-8", bytes_to_str(qr.value)), false
+    }
+
+    if path == "/abci_query" {
+        qpath := weburl.url_decode_basic(weburl.url_query_get(query, "path"))
+        qdata := weburl.url_decode_basic(weburl.url_query_get(query, "data"))
+        resp := gnoland.gnoland_rpc_dispatch(mut nd, RPCRequest{
+            jsonrpc: "2.0", id: "1", method: "abci_query",
+            height: 0, min_height: 0, max_height: 0, page: 0, per_page: 0,
+            path: qpath, data: str_to_bytes(qdata), tx_bytes: make([]u8, 0), hash_hex: "", prove: false,
+        })
+        return http_resp(200, "OK", "application/json", rpc.rpc_response_to_json(resp)), false
+    }
+
+    // Broadcast signed Tx (accepts hex or standard Tendermint base64!)
+    if path == "/broadcast_tx_sync" || path == "/broadcast_tx_commit" {
+        var tx_raw str = body
+        if tx_raw == "" { tx_raw = weburl.url_query_get(query, "tx") }
+        if len(tx_raw) > 0 && str_byte(tx_raw, 0) == 123 { tx_raw = json_extract_str(tx_raw, "tx") }
+        tx_bz := decode_tx_wire_auto(tx_raw)
+        if len(tx_bz) == 0 {
+            return http_resp(400, "Bad Request", "application/json", "{\"code\":1,\"log\":\"empty or invalid tx encoding\"}"), false
+        }
+        tx_hex := gnoland.bytes_to_hex(tx_bz)
+        txh := tmhash.sum_hex(tx_bz)
+        chk, serr := gnoland.gnoland_node_submit_tx(mut nd, tx_bz)
+        if serr != "" {
+            return http_resp(200, "OK", "application/json", "{\"code\":" + i64_to_str(chk.base.code) + ",\"log\":\"" + vm.vm_json_escape(serr) + "\",\"hash\":\"" + txh + "\"}"), false
+        }
+        gossip_tx_to_peers(peers, my_p2p_port, tx_hex)
+        if val_count == 1 && path == "/broadcast_tx_commit" {
+            _, dres, berr := gnoland.gnoland_node_produce_block(mut nd, 1700000000 + gnoland.gnoland_node_height(nd) + 1)
+            if berr != "" {
+                return http_resp(200, "OK", "application/json", "{\"code\":1,\"log\":\"" + vm.vm_json_escape(berr) + "\",\"hash\":\"" + txh + "\"}"), false
+            }
+            var dcode i64 = 0
+            var dlog str = ""
+            var ddata str = ""
+            if len(dres) > 0 {
+                dcode = dres[0].base.code
+                dlog = dres[0].base.log
+                ddata = bytes_to_str(dres[0].base.data)
+            }
+            return http_resp(200, "OK", "application/json", "{\"code\":" + i64_to_str(dcode) + ",\"log\":\"" + vm.vm_json_escape(dlog) + "\",\"data\":\"" + vm.vm_json_escape(ddata) + "\",\"hash\":\"" + txh + "\",\"height\":" + i64_to_str(gnoland.gnoland_node_height(nd)) + "}"), false
+        }
+        return http_resp(200, "OK", "application/json", "{\"code\":0,\"log\":\"\",\"hash\":\"" + txh + "\",\"height\":" + i64_to_str(gnoland.gnoland_node_height(nd)) + "}"), false
+    }
+
+    if path == "/tx" {
+        hx := weburl.url_query_get(query, "hash")
+        if map_has(nd.tx_res_idx, hx) {
+            e := nd.tx_res_list[map_get(nd.tx_res_idx, hx)]
+            js := "{\"hash\":\"" + e.hash_hex + "\",\"height\":" + i64_to_str(e.height) + ",\"index\":" + i64_to_str(e.index) + ",\"tx_result\":{\"code\":" + i64_to_str(e.code) + ",\"log\":\"" + vm.vm_json_escape(e.log) + "\",\"data\":\"" + vm.vm_json_escape(e.data) + "\"}}"
+            return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":" + js + "}"), false
+        }
+        return http_resp(404, "Not Found", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"error\":{\"code\":-32603,\"message\":\"tx not found\"}}"), false
+    }
+
+    // Standard Tendermint JSON-RPC 2.0 POST / (supports BOTH hex and base64 tx params!)
+    var rpc_method str = "status"
+    var rpc_id str = "1"
+    var rpc_h i64 = 0
+    var rpc_path str = ""
+    var rpc_data []u8 = make([]u8, 0)
+    var rpc_tx []u8 = make([]u8, 0)
+    if method == "POST" && path == "/" && len(body) > 0 {
+        m := json_extract_str(body, "method")
+        if m != "" { rpc_method = m }
+        id_s := json_extract_str(body, "id")
+        if id_s != "" { rpc_id = id_s }
+        if rpc_method == "abci_query" {
+            rpc_path = json_extract_str(body, "path")
+            rpc_data = str_to_bytes(json_extract_str(body, "data"))
+        } else if rpc_method == "broadcast_tx_sync" || rpc_method == "broadcast_tx_commit" {
+            tx_raw := json_extract_str(body, "tx")
+            rpc_tx = decode_tx_wire_auto(tx_raw)
+            if len(rpc_tx) > 0 {
+                chk, serr := gnoland.gnoland_node_submit_tx(mut nd, rpc_tx)
+                hhex := tmhash.sum_hex(rpc_tx)
+                if serr != "" {
+                    return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"" + vm.vm_json_escape(rpc_id) + "\",\"result\":{\"code\":" + i64_to_str(chk.base.code) + ",\"log\":\"" + vm.vm_json_escape(serr) + "\",\"hash\":\"" + hhex + "\"}}"), false
+                }
+                gossip_tx_to_peers(peers, my_p2p_port, gnoland.bytes_to_hex(rpc_tx))
+                return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"" + vm.vm_json_escape(rpc_id) + "\",\"result\":{\"code\":0,\"log\":\"\",\"hash\":\"" + hhex + "\"}}"), false
+            }
+        }
+    } else {
+        if path == "/health" { rpc_method = "health" }
+        else if path == "/status" || path == "/" { rpc_method = "status" }
+        else if path == "/net_info" { rpc_method = "net_info" }
+        else if path == "/validators" { rpc_method = "validators" }
+        else if path == "/abci_info" { rpc_method = "abci_info" }
+        else if path == "/block" {
+            rpc_method = "block"
+            hs := weburl.url_query_get(query, "height")
+            if hs != "" { rpc_h = str_to_i64(hs) }
+        }
+    }
+
+    resp := gnoland.gnoland_rpc_dispatch(mut nd, RPCRequest{
+        jsonrpc: "2.0", id: rpc_id, method: rpc_method,
+        height: rpc_h, min_height: 0, max_height: 0, page: 1, per_page: 30,
+        path: rpc_path, data: rpc_data, tx_bytes: rpc_tx, hash_hex: "", prove: false,
+    })
+    return http_resp(200, "OK", "application/json", rpc.rpc_response_to_json(resp)), false
+}
+
+func handle_p2p_http(mut nd Ref[GnoLandNode], wal_file str, raw str) (str, bool, bool) {
+    _, target, body := parse_http_req(raw)
+    path, query := split_target_path_query(target)
+
+    if path == "/p2p/height" {
+        return http_resp(200, "OK", "text/plain", i64_to_str(gnoland.gnoland_node_height(nd))), false, false
+    }
+    if path == "/p2p/block" {
+        h := str_to_i64(weburl.url_query_get(query, "height"))
+        frame, ok := gnoland.gnoland_bft_export_sync_block(nd, h)
+        if !ok {
+            return http_resp(404, "Not Found", "text/plain", "block not found"), false, false
+        }
+        return http_resp(200, "OK", "text/plain", frame), false, false
+    }
+    if path == "/p2p/tx" {
+        tx_bz := gnoland.hex_to_bytes(body)
+        if len(tx_bz) == 0 {
+            return http_resp(400, "Bad Request", "text/plain", "empty tx"), false, false
+        }
+        _, err := gnoland.gnoland_node_submit_tx(mut nd, tx_bz)
+        if err != "" {
+            return http_resp(200, "OK", "text/plain", "dup_or_err:" + err), false, false
+        }
+        return http_resp(200, "OK", "text/plain", "ok"), false, false
+    }
+    if path == "/p2p/propose" {
+        pv_wire, err := gnoland.gnoland_bft_handle_propose(mut nd, body)
+        if err != "" {
+            return http_resp(409, "Conflict", "text/plain", err), false, true
+        }
+        return http_resp(200, "OK", "text/plain", pv_wire), false, false
+    }
+    if path == "/p2p/precommit" {
+        ts_s := weburl.url_query_get(query, "ts")
+        ts := str_to_i64(ts_s)
+        pc_wire, err := gnoland.gnoland_bft_handle_precommit(mut nd, body, ts)
+        if err != "" {
+            return http_resp(409, "Conflict", "text/plain", err), false, false
+        }
+        return http_resp(200, "OK", "text/plain", pc_wire), false, false
+    }
+    if path == "/p2p/commit" {
+        ah, err := gnoland.gnoland_bft_handle_commit(mut nd, body)
+        if err != "" {
+            return http_resp(409, "Conflict", "text/plain", err), false, true
+        }
+        persist_last_block_wal(wal_file, nd)
+        print_str("[val] committed height=" + i64_to_str(gnoland.gnoland_node_height(nd)) + " app_hash=" + str_slice(ah, 0, 16) + "...\n")
+        _ = flush_stdout()
+        return http_resp(200, "OK", "text/plain", ah), true, false
+    }
+    return http_resp(404, "Not Found", "text/plain", "unknown p2p route"), false, false
+}
+
+// Drives one full multi-validator BFT2 height for `round` (supports round 0 AND failover rounds 1+!).
+func run_proposer_bft2_round(
+    mut nd Ref[GnoLandNode],
+    round i64,
+    peers []i64,
+    my_p2p_port i64,
+    val_count i64,
+    wal_file str,
+    ts_sec i64
+) bool {
+    if !gnoland.gnoland_bft_is_proposer_round(nd, round) {
+        return false
+    }
+    po := gnoland.gnoland_bft_propose_round(mut nd, round, ts_sec)
+    if po.err != "" {
+        return false
+    }
+
+    var prevotes_str str = gnoland.encode_vote_wire(po.self_prevote)
+    var pv_cnt i64 = 1
+    var i i64 = 0
+    for i < len(peers) {
+        if peers[i] != my_p2p_port {
+            c, rb := http_post_peer(peers[i], "/p2p/propose", po.prop_wire)
+            if c == 200 && len(rb) > 0 {
+                prevotes_str = prevotes_str + "\n" + rb
+                pv_cnt = pv_cnt + 1
+            }
+        }
+        i++
+    }
+    if 3 * pv_cnt <= 2 * val_count {
+        print_str("[proposer r=" + i64_to_str(round) + "] waiting for >2/3 prevote quorum (" + i64_to_str(pv_cnt) + "/" + i64_to_str(val_count) + ")\n")
+        _ = flush_stdout()
+        return false
+    }
+
+    self_pc, spc_err := gnoland.gnoland_bft_handle_precommit(mut nd, prevotes_str, ts_sec)
+    if spc_err != "" {
+        return false
+    }
+    var precommits_str str = self_pc
+    var pc_cnt i64 = 1
+    i = 0
+    for i < len(peers) {
+        if peers[i] != my_p2p_port {
+            c, rb := http_post_peer(peers[i], "/p2p/precommit?ts=" + i64_to_str(ts_sec), prevotes_str)
+            if c == 200 && len(rb) > 0 {
+                precommits_str = precommits_str + "\n" + rb
+                pc_cnt = pc_cnt + 1
+            }
+        }
+        i++
+    }
+    if 3 * pc_cnt <= 2 * val_count {
+        print_str("[proposer r=" + i64_to_str(round) + "] waiting for >2/3 precommit quorum (" + i64_to_str(pc_cnt) + "/" + i64_to_str(val_count) + ")\n")
+        _ = flush_stdout()
+        return false
+    }
+
+    ah, cerr := gnoland.gnoland_bft_handle_commit(mut nd, precommits_str)
+    if cerr != "" {
+        print_str("[proposer r=" + i64_to_str(round) + "] local commit error: " + cerr + "\n")
+        _ = flush_stdout()
+        return false
+    }
+    persist_last_block_wal(wal_file, nd)
+
+    i = 0
+    for i < len(peers) {
+        if peers[i] != my_p2p_port {
+            _, _ = http_post_peer(peers[i], "/p2p/commit", precommits_str)
+        }
+        i++
+    }
+    print_str("[proposer r=" + i64_to_str(round) + "] committed height=" + i64_to_str(gnoland.gnoland_node_height(nd)) + " txs=" + i64_to_str(len(po.blk.txs)) + " quorum=" + i64_to_str(pc_cnt) + "/" + i64_to_str(val_count) + " app_hash=" + str_slice(ah, 0, 16) + "...\n")
+    _ = flush_stdout()
+    return true
+}
+
+func main() i64 {
+    if args_len() < 2 {
+        print_str("usage:\n  gnoland version\n  gnoland config <init|get|set>\n  gnoland secrets <init|verify> <seed>\n  gnoland start [--chain-id <id>] [--val-index <0..3>] [--val-count <4>] [--rpc-port <26657>] [--p2p-port <26656>] [--peers <p0,p1,p2,p3>] [--data-dir <dir>] [--block-ms <2000>] [--smoke]\n")
+        return 0
+    }
+    cmd := args_get(1)
+    if cmd == "version" {
+        print_str(GNOLAND_VERSION + "\n")
+        return 0
+    }
+    if cmd == "config" {
+        var sub str = ""
+        if args_len() >= 3 { sub = args_get(2) }
+        if sub == "init" {
+            print_str("chain_id=aion-testchain-1\nmoniker=val-0\nrpc_laddr=tcp://127.0.0.1:26657\np2p_laddr=tcp://127.0.0.1:26656\ndenom=" + ugnot.DENOM + "\n")
+            return 0
+        }
+        if sub == "get" && args_len() >= 4 {
+            k := args_get(3)
+            if k == "denom" { print_str(ugnot.DENOM + "\n") }
+            else if k == "rpc.laddr" { print_str("tcp://127.0.0.1:26657\n") }
+            else { print_str(k + "=default\n") }
+            return 0
+        }
+        if sub == "set" && args_len() >= 5 {
+            print_str("set " + args_get(3) + "=" + args_get(4) + "\n")
+            return 0
+        }
+        print_str("usage: gnoland config <init|get|set>\n")
+        return 1
+    }
+    if cmd == "secrets" {
+        if args_len() < 4 {
+            print_str("usage: gnoland secrets <init|verify> <seed>\n")
+            return 1
+        }
+        sub := args_get(2)
+        seed := args_get(3)
+        pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes(seed))
+        pk := crypto.ed25519_privkey_pubkey(pv)
+        addr := crypto.ed25519_pubkey_address(pk)
+        b32 := crypto.address_to_bech32(addr)
+        if sub == "init" {
+            print_str("validator_address=" + b32 + " pubkey_bech32=" + crypto.ed25519_pubkey_to_bech32(pk) + "\n")
+            return 0
+        }
+        if sub == "verify" {
+            sig, serr := crypto.ed25519_privkey_sign(pv, str_to_bytes("gnoland-secrets-verify"))
+            ok := serr == "" && crypto.ed25519_pubkey_verify(pk, str_to_bytes("gnoland-secrets-verify"), sig)
+            if ok {
+                print_str("secrets_ok address=" + b32 + "\n")
+                return 0
+            }
+            print_str("secrets_invalid\n")
+            return 1
+        }
+        print_str("unknown secrets subcommand: " + sub + "\n")
+        return 1
+    }
+    if cmd == "start" {
+        var chain_id str = "aion-testchain-1"
+        var val_idx i64 = 0
+        var val_cnt i64 = 1
+        var rpc_port i64 = 26657
+        var p2p_port i64 = 26656
+        var peers_csv str = ""
+        var data_dir str = ""
+        var block_ms i64 = 2000
+        var smoke bool = false
+        var ai i64 = 2
+        for ai < args_len() {
+            a := args_get(ai)
+            if a == "--chain-id" && ai + 1 < args_len() {
+                chain_id = args_get(ai + 1)
+                ai = ai + 2
+            } else if a == "--val-index" && ai + 1 < args_len() {
+                val_idx = str_to_i64(args_get(ai + 1))
+                ai = ai + 2
+            } else if a == "--val-count" && ai + 1 < args_len() {
+                val_cnt = str_to_i64(args_get(ai + 1))
+                ai = ai + 2
+            } else if a == "--rpc-port" && ai + 1 < args_len() {
+                rpc_port = str_to_i64(args_get(ai + 1))
+                ai = ai + 2
+            } else if a == "--p2p-port" && ai + 1 < args_len() {
+                p2p_port = str_to_i64(args_get(ai + 1))
+                ai = ai + 2
+            } else if a == "--peers" && ai + 1 < args_len() {
+                peers_csv = args_get(ai + 1)
+                ai = ai + 2
+            } else if a == "--data-dir" && ai + 1 < args_len() {
+                data_dir = args_get(ai + 1)
+                ai = ai + 2
+            } else if a == "--block-ms" && ai + 1 < args_len() {
+                block_ms = str_to_i64(args_get(ai + 1))
+                ai = ai + 2
+            } else if a == "--smoke" {
+                smoke = true
+                ai = ai + 1
+            } else {
+                ai = ai + 1
+            }
+        }
+
+        nd0, rep, err := gnoland.new_testchain_node(chain_id, val_idx, val_cnt, p2p_port)
+        if err != "" {
+            print_str("node init failed: " + err + "\n")
+            return 1
+        }
+        var nd Ref[GnoLandNode] = nd0
+
+        if smoke {
+            _, _, berr := gnoland.gnoland_node_produce_block(mut nd, 1700000001)
+            if berr != "" {
+                print_str("smoke block failed: " + berr + "\n")
+                return 1
+            }
+            st := gnoland.gnoland_rpc_dispatch(mut nd, RPCRequest{
+                jsonrpc: "2.0", id: "1", method: "status",
+                height: 0, min_height: 0, max_height: 0, page: 0, per_page: 0,
+                path: "", data: make([]u8, 0), tx_bytes: make([]u8, 0), hash_hex: "", prove: false,
+            })
+            print_str("gnoland_smoke_ok chain_id=" + chain_id + " height=" + i64_to_str(gnoland.gnoland_node_height(nd)) + " genesis_realms=" + i64_to_str(rep.txs_ok) + " rpc=" + rpc.rpc_response_to_json(st) + "\n")
+            return 0
+        }
+
+        var wal_file str = ""
+        if data_dir != "" {
+            wal_file = data_dir + "/blocks.wal"
+        }
+        peers := parse_peer_ports(peers_csv)
+
+        // 1. Replay persisted disk WAL (if restarting!)
+        replayed := replay_disk_wal(mut nd, wal_file)
+        // 2. Fast-Sync any missed blocks from live peers before binding/joining consensus!
+        synced := fast_sync_from_peers(mut nd, peers, p2p_port, wal_file)
+
+        rpc_fd := tcp_listen(rpc_port)
+        if rpc_fd < 0 {
+            print_str("failed to bind RPC port " + i64_to_str(rpc_port) + "\n")
+            return 1
+        }
+        p2p_fd := tcp_listen(p2p_port)
+        if p2p_fd < 0 {
+            _ = tcp_close(rpc_fd)
+            print_str("failed to bind P2P port " + i64_to_str(p2p_port) + "\n")
+            return 1
+        }
+
+        print_str("[val-" + i64_to_str(val_idx) + "] READY chain_id=" + chain_id + " vals=" + i64_to_str(val_cnt) + " height=" + i64_to_str(gnoland.gnoland_node_height(nd)) + " wal_replayed=" + i64_to_str(replayed) + " fast_synced=" + i64_to_str(synced) + " rpc=127.0.0.1:" + i64_to_str(rpc_port) + " p2p=127.0.0.1:" + i64_to_str(p2p_port) + " genesis_pkgs=" + i64_to_str(rep.txs_ok) + "\n")
+        _ = flush_stdout()
+
+        var running bool = true
+        var ms_since_block i64 = 0
+        var stall_ms i64 = 0
+        var cur_round i64 = 0
+        var did_stagger_sync bool = false
+        var eff_block_ms i64 = block_ms
+        if eff_block_ms < 200 { eff_block_ms = 200 }
+        failover_ms := eff_block_ms * 2 + 800
+        stagger_sync_ms := eff_block_ms + 400 + val_idx * 350
+
+        for running {
+            var dt_ms i64 = 0
+            var need_sync bool = false
+            pfd := tcp_accept_timeout(p2p_fd, 40)
+            if pfd >= 0 {
+                dt_ms = dt_ms + 2
+                _ = tcp_set_timeout(pfd, 1200)
+                praw := tcp_read(pfd, 2097152)
+                if len(praw) > 0 {
+                    presp, did_commit, want_sync := handle_p2p_http(mut nd, wal_file, praw)
+                    _ = tcp_write(pfd, presp)
+                    if did_commit {
+                        ms_since_block = 0
+                        stall_ms = 0
+                        cur_round = 0
+                        did_stagger_sync = false
+                    }
+                    if want_sync {
+                        need_sync = true
+                    }
+                }
+                _ = tcp_close(pfd)
+            } else {
+                dt_ms = dt_ms + 40
+            }
+
+            if need_sync {
+                got := fast_sync_from_peers(mut nd, peers, p2p_port, wal_file)
+                if got > 0 {
+                    ms_since_block = 0
+                    stall_ms = 0
+                    cur_round = 0
+                    did_stagger_sync = false
+                }
+            }
+
+            rfd := tcp_accept_timeout(rpc_fd, 40)
+            if rfd >= 0 {
+                dt_ms = dt_ms + 2
+                _ = tcp_set_timeout(rfd, 1500)
+                rraw := tcp_read(rfd, 2097152)
+                if len(rraw) > 0 {
+                    rresp, stop := handle_rpc_http(mut nd, peers, p2p_port, val_cnt, wal_file, rraw)
+                    _ = tcp_write(rfd, rresp)
+                    if stop { running = false }
+                }
+                _ = tcp_close(rfd)
+            } else {
+                dt_ms = dt_ms + 40
+            }
+
+            if nd.cs.round > cur_round {
+                cur_round = nd.cs.round
+            }
+
+            ms_since_block = ms_since_block + dt_ms
+            stall_ms = stall_ms + dt_ms
+
+            // Staggered deadlock-free Fast-Sync fallback (distinct ms offset per val_idx, never during own proposal!)
+            if !did_stagger_sync && stall_ms >= stagger_sync_ms && !gnoland.gnoland_bft_is_proposer_round(nd, cur_round) {
+                did_stagger_sync = true
+                got := fast_sync_from_peers(mut nd, peers, p2p_port, wal_file)
+                if got > 0 {
+                    ms_since_block = 0
+                    stall_ms = 0
+                    cur_round = 0
+                    did_stagger_sync = false
+                }
+            }
+
+            // Timeout-Propose Round Escalation: monotonically advance cur_round (0 -> 1 -> 2 -> ...)
+            // so Tendermint cs_enter_new_round never regresses and every live validator gets a turn!
+            if stall_ms >= failover_ms {
+                if val_cnt > 1 && cur_round < 1000 {
+                    cur_round = cur_round + 1
+                    print_str("[val-" + i64_to_str(val_idx) + "] timeoutPropose -> escalating to round " + i64_to_str(cur_round) + " at height " + i64_to_str(gnoland.gnoland_node_height(nd) + 1) + "\n")
+                    _ = flush_stdout()
+                }
+                stall_ms = 0
+                did_stagger_sync = false
+                ms_since_block = eff_block_ms // trigger immediate failover proposal check!
+            }
+
+            has_pending := mempool.mp_size(nd.mempool) > 0
+            if (has_pending && ms_since_block >= 120) || ms_since_block >= eff_block_ms {
+                if gnoland.gnoland_bft_is_proposer_round(nd, cur_round) {
+                    ts := 1700000000 + gnoland.gnoland_node_height(nd) + 1
+                    committed := run_proposer_bft2_round(mut nd, cur_round, peers, p2p_port, val_cnt, wal_file, ts)
+                    if committed {
+                        stall_ms = 0
+                        cur_round = 0
+                        did_stagger_sync = false
+                    }
+                }
+                ms_since_block = 0
+            }
+        }
+
+        _ = tcp_close(rpc_fd)
+        _ = tcp_close(p2p_fd)
+        return 0
+    }
+    print_str("unknown command: " + cmd + "\n")
+    return 1
+}

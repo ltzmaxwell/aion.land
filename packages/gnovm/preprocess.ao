@@ -1,0 +1,3304 @@
+package gnovm
+
+// Metered, accumulate-mode GnoVM preprocessor (#6344) + Interrealm v3 static checker (#6580).
+// - Charges OpCPUSlopeCheckNode gas per AST node checked.
+// - Accumulates ALL diagnostics in a single pass (duplicate decls, init cycles, undefined names, arg mismatches).
+// - On Gno 0.10 packages, enforces PR #6580 Boundary Laws B1/B2, deep read-only default vs explicit `mut`,
+//   package global mutation restriction in non-crossing functions, `scoped` non-escape (R2/R4),
+//   `v.(mut *T)` on read-only `any`, and R3 foreign realm value prohibition.
+
+type CheckCtx struct {
+    file          Ref[GnoFile]
+    errs          []str
+    gas_used      i64
+    gas_limit     i64
+    oog           i64
+    is_v3         i64
+    is_realm      i64
+    realm_imports Map[str, i64]
+    pkg_decls     Map[str, i64]
+    pkg_vars      Map[str, Ref[GnoType]]
+    pkg_var_names Map[str, i64]
+    pkg_funcs     Map[str, Ref[GnoFuncDecl]]
+    pkg_methods   Map[str, Ref[GnoFuncDecl]]
+    pkg_ifaces    Map[str, Ref[GnoIfaceDecl]]
+    pkg_types     Map[str, Ref[GnoType]]
+    imports_map   Map[str, str]
+    struct_fields Map[str, Ref[GnoStructDecl]]
+    ext_pkgs      Map[str, Ref[GnoPkg]]
+}
+
+// Verified overflow-safe preprocessor AST-node gas metering (Viper/Silicon + Z3, nopanic).
+func pp_charge_node_gas(used i64, cost i64, limit i64) (i64, i64)
+    nopanic
+    requires used >= 0
+    requires cost >= 0
+    requires limit >= 0
+    ensures r0 >= used
+    ensures r1 >= 0 && r1 <= 1
+    ensures (limit > 0 && r0 > limit) ==> r1 == 1
+{
+    if used >= BC_MAX_I64 {
+        if limit > 0 {
+            if used > limit {
+                return used, 1
+            } else {
+                return used, 0
+            }
+        }
+        return used, 0
+    }
+    if cost > BC_MAX_I64 - used {
+        if limit > 0 {
+            if BC_MAX_I64 > limit {
+                return BC_MAX_I64, 1
+            } else {
+                return BC_MAX_I64, 0
+            }
+        }
+        return BC_MAX_I64, 0
+    }
+    next := used + cost
+    if limit > 0 {
+        if next > limit {
+            return next, 1
+        } else {
+            return next, 0
+        }
+    }
+    return next, 0
+}
+
+// Verified ASCII uppercase export byte predicate (`'A'..'Z'`).
+func pp_is_exported_byte(b i64) i64
+    nopanic
+    ensures result >= 0 && result <= 1
+    ensures result == 1 ==> (b >= 65 && b <= 90)
+    ensures result == 0 ==> (b < 65 || b > 90)
+{
+    if b < 65 {
+        return 0
+    }
+    if b > 90 {
+        return 0
+    }
+    return 1
+}
+
+// Verified ASCII decimal digit predicate (`'0'..'9'`).
+func pp_is_digit_byte(b i64) i64
+    nopanic
+    ensures result >= 0 && result <= 1
+    ensures result == 1 ==> (b >= 48 && b <= 57)
+{
+    if b >= 48 && b <= 57 {
+        return 1
+    }
+    return 0
+}
+
+// Verified preprocessor recursion-depth DoS bound (`0 <= depth <= max_depth`).
+func pp_recursion_depth_ok(depth i64, max_depth i64) i64
+    nopanic
+    requires depth >= 0
+    requires max_depth >= 0 && max_depth <= 4096
+    ensures result >= 0 && result <= 1
+    ensures result == 1 ==> depth <= max_depth
+{
+    if depth <= max_depth {
+        return 1
+    }
+    return 0
+}
+
+func charge_node(mut ctx Ref[CheckCtx], cost i64) i64 {
+    var cur_g i64 = ctx.gas_used
+    if cur_g < 0 { cur_g = 0 }
+    var c i64 = cost
+    if c < 0 { c = 0 }
+    var lim i64 = ctx.gas_limit
+    if lim < 0 { lim = 0 }
+    next_g, is_oog := pp_charge_node_gas(cur_g, c, lim)
+    ctx.gas_used = next_g
+    if is_oog == 1 {
+        if ctx.oog == 0 {
+            ctx.oog = 1
+            push(mut ctx.errs, "out of gas during preprocessing")
+        }
+        return 1
+    }
+    return 0
+}
+
+func add_err(mut ctx Ref[CheckCtx], line i64, msg str) i64 {
+    push(mut ctx.errs, "line " + i64_to_str(line) + ": " + msg)
+    return 0
+}
+
+func is_exported_name(name str) i64 {
+    if len(name) == 0 {
+        return 0
+    }
+    return pp_is_exported_byte(str_byte(name, 0))
+}
+
+func is_version_seg(s str) i64 {
+    if len(s) < 2 || str_byte(s, 0) != 118 {
+        return 0
+    }
+    var i i64 = 1
+    for i < len(s) {
+        if is_digit(str_byte(s, i)) == 0 {
+            return 0
+        }
+        i++
+    }
+    return 1
+}
+
+func import_default_alias(path str) str {
+    var n i64 = len(path)
+    var last i64 = -1
+    var prev i64 = -1
+    var i i64 = 0
+    for i < n {
+        if str_byte(path, i) == 47 {
+            prev = last
+            last = i
+        }
+        i++
+    }
+    if last >= 0 && last + 1 < n {
+        tail := str_slice(path, last + 1, n)
+        if is_version_seg(tail) == 1 && prev >= 0 && prev + 1 < last {
+            return str_slice(path, prev + 1, last)
+        }
+        return tail
+    }
+    return path
+}
+
+func is_universe_ident(name str) i64 {
+    switch name {
+    case "_", "int", "int8", "int16", "int32", "int64",
+         "uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+         "byte", "rune", "float32", "float64", "string", "bool", "any", "error", "realm",
+         "true", "false", "nil", "iota",
+         "len", "cap", "append", "copy", "delete", "make", "new",
+         "panic", "recover", "revive", "print", "println",
+         "min", "max", "clear", "close", "complex", "real", "imag",
+         "cross", "is_origin_call", "attach":
+        return 1
+    default:
+        return 0
+    }
+}
+
+func type_has_mut(t Ref[GnoType]) i64 {
+    if is_nil(t) {
+        return 0
+    }
+    if t.is_mut == 1 {
+        return 1
+    }
+    if type_has_mut(t.elem) == 1 {
+        return 1
+    }
+    if type_has_mut(t.key_ty) == 1 {
+        return 1
+    }
+    var i i64 = 0
+    for i < len(t.params) {
+        if type_has_mut(t.params[i]) == 1 {
+            return 1
+        }
+        i++
+    }
+    var j i64 = 0
+    for j < len(t.rets) {
+        if type_has_mut(t.rets[j]) == 1 {
+            return 1
+        }
+        j++
+    }
+    return 0
+}
+
+func type_has_scoped(t Ref[GnoType]) i64 {
+    if is_nil(t) {
+        return 0
+    }
+    if t.is_scoped == 1 {
+        return 1
+    }
+    if t.kind == 0 && t.name == "realm" {
+        return 1
+    }
+    if type_has_scoped(t.elem) == 1 {
+        return 1
+    }
+    if type_has_scoped(t.key_ty) == 1 {
+        return 1
+    }
+    // Note: function parameter types are contravariant (`func(scoped func())` does NOT return/expose a scoped value),
+    // so only check return types when recursing through a func type!
+    var j i64 = 0
+    for j < len(t.rets) {
+        if type_has_scoped(t.rets[j]) == 1 {
+            return 1
+        }
+        j++
+    }
+    return 0
+}
+
+func type_has_foreign_realm_val(t Ref[GnoType], realm_imports Map[str, i64]) i64 {
+    if is_nil(t) {
+        return 0
+    }
+    // R3: pointer *foreign.T is allowed (opaque RO handle), direct value foreign.T or [N]foreign.T is forbidden.
+    if t.kind == 1 {
+        return 0
+    }
+    if t.kind == 0 && len(t.pkg) > 0 {
+        if map_has(realm_imports, t.pkg) == 1 {
+            return 1
+        }
+        return 0
+    }
+    if t.kind == 3 {
+        return type_has_foreign_realm_val(t.elem, realm_imports)
+    }
+    return 0
+}
+
+func collect_expr_idents(e Ref[GnoExpr], mut out Map[str, i64]) i64 {
+    if is_nil(e) {
+        return 0
+    }
+    if e.kind == 1 {
+        map_set(mut out, e.name, 1)
+        return 0
+    }
+    if !is_nil(e.x) {
+        collect_expr_idents(e.x, mut out)
+    }
+    if !is_nil(e.y) {
+        collect_expr_idents(e.y, mut out)
+    }
+    if !is_nil(e.z) {
+        collect_expr_idents(e.z, mut out)
+    }
+    var i i64 = 0
+    for i < len(e.args) {
+        collect_expr_idents(e.args[i], mut out)
+        i++
+    }
+    return 0
+}
+
+func dfs_init_cycle(
+    name str,
+    deps Map[str, []str],
+    mut color Map[str, i64],
+    mut reported Map[str, i64],
+    var_lines Map[str, i64],
+    mut ctx Ref[CheckCtx]
+) i64 {
+    map_set(mut color, name, 1)
+    if map_has(deps, name) == 1 {
+        ds := map_get(deps, name)
+        var i i64 = 0
+        for i < len(ds) {
+            d := ds[i]
+            var st i64 = 0
+            if map_has(color, d) == 1 {
+                st = map_get(color, d)
+            }
+            if st == 1 {
+                // Found a cycle; report once per cycle root.
+                if map_has(reported, d) == 0 && map_has(reported, name) == 0 {
+                    map_set(mut reported, d, 1)
+                    map_set(mut reported, name, 1)
+                    var ln i64 = 0
+                    if map_has(var_lines, d) == 1 {
+                        ln = map_get(var_lines, d)
+                    }
+                    add_err(mut ctx, ln, "initialization cycle for " + d)
+                }
+            } else if st == 0 && map_has(deps, d) == 1 {
+                dfs_init_cycle(d, deps, mut color, mut reported, var_lines, mut ctx)
+            }
+            i++
+        }
+    }
+    map_set(mut color, name, 2)
+    return 0
+}
+
+func root_expr_ident(e Ref[GnoExpr]) str {
+    if is_nil(e) {
+        return ""
+    }
+    if e.kind == 1 {
+        return e.name
+    }
+    if e.kind == 10 || e.kind == 11 || e.kind == 12 {
+        return root_expr_ident(e.x)
+    }
+    if e.kind == 7 && e.op == "*" {
+        return root_expr_ident(e.x)
+    }
+    return ""
+}
+
+func is_indirect_write(e Ref[GnoExpr]) i64 {
+    if is_nil(e) {
+        return 0
+    }
+    if e.kind == 10 || e.kind == 11 {
+        return 1
+    }
+    if e.kind == 7 && e.op == "*" {
+        return 1
+    }
+    return 0
+}
+
+func clone_type_with_mut(t Ref[GnoType], new_mut i64) Ref[GnoType] {
+    if is_nil(t) {
+        return nil
+    }
+    return new(GnoType{
+        kind: t.kind, is_mut: new_mut, is_scoped: t.is_scoped,
+        pkg: t.pkg, name: t.name, arr_len: t.arr_len,
+        elem: t.elem, key_ty: t.key_ty,
+        params: t.params, rets: t.rets, fields: t.fields,
+    })
+}
+
+func resolve_underlying_type(t Ref[GnoType], ctx Ref[CheckCtx]) Ref[GnoType] {
+    if is_nil(t) {
+        return nil
+    }
+    var cur Ref[GnoType] = t
+    var eff_mut i64 = t.is_mut
+    var guard i64 = 0
+    for !is_nil(cur) && cur.kind == 0 && len(cur.pkg) == 0 && map_has(ctx.pkg_types, cur.name) == 1 && guard < 16 {
+        nxt := map_get(ctx.pkg_types, cur.name)
+        if is_nil(nxt) {
+            break
+        }
+        if nxt.is_mut == 1 {
+            eff_mut = 1
+        }
+        cur = nxt
+        guard++
+    }
+    if cur.is_mut != eff_mut {
+        return clone_type_with_mut(cur, eff_mut)
+    }
+    return cur
+}
+
+func type_to_qual_str(t Ref[GnoType], pkgpath str, ctx Ref[CheckCtx]) str {
+    if is_nil(t) {
+        return "invalid"
+    }
+    var pref str = ""
+    if t.is_scoped == 1 {
+        pref = pref + "scoped "
+    }
+    if t.is_mut == 1 {
+        pref = pref + "mut "
+    }
+    switch t.kind {
+    case 0:
+        if len(t.pkg) > 0 {
+            return pref + t.pkg + "." + t.name
+        }
+        if len(pkgpath) > 0 && (map_has(ctx.pkg_types, t.name) == 1 || map_has(ctx.struct_fields, t.name) == 1) {
+            return pref + pkgpath + "." + t.name
+        }
+        return pref + t.name
+    case 1:
+        return pref + "*" + type_to_qual_str(t.elem, pkgpath, ctx)
+    case 2:
+        return pref + "[]" + type_to_qual_str(t.elem, pkgpath, ctx)
+    case 3:
+        return pref + "[" + i64_to_str(t.arr_len) + "]" + type_to_qual_str(t.elem, pkgpath, ctx)
+    case 4:
+        return pref + "map[" + type_to_qual_str(t.key_ty, pkgpath, ctx) + "]" + type_to_qual_str(t.elem, pkgpath, ctx)
+    default:
+        return type_to_str(t)
+    }
+}
+
+func conv_target_type(e Ref[GnoExpr], ctx Ref[CheckCtx]) Ref[GnoType] {
+    if is_nil(e) || e.kind != 9 || len(e.args) != 1 || is_nil(e.x) {
+        return nil
+    }
+    if e.x.kind == 16 && !is_nil(e.x.ty) {
+        return e.x.ty
+    }
+    if e.x.kind == 1 && (map_has(ctx.pkg_types, e.x.name) == 1 || map_has(ctx.struct_fields, e.x.name) == 1 || e.x.name == "string" || e.x.name == "int" || e.x.name == "byte" || e.x.name == "rune") {
+        return new_type_named("", e.x.name)
+    }
+    if e.x.kind == 7 && e.x.op == "*" && !is_nil(e.x.x) && e.x.x.kind == 1 {
+        if map_has(ctx.pkg_types, e.x.x.name) == 1 || map_has(ctx.struct_fields, e.x.x.name) == 1 {
+            return new(GnoType{
+                kind: 1, is_mut: 0, is_scoped: 0, pkg: "", name: "", arr_len: 0,
+                elem: new_type_named("", e.x.x.name), key_ty: nil,
+                params: make([]Ref[GnoType], 0), rets: make([]Ref[GnoType], 0),
+                fields: make([]Ref[GnoField], 0),
+            })
+        }
+    }
+    return nil
+}
+
+func infer_expr_type(e Ref[GnoExpr], locals Map[str, Ref[GnoType]], ctx Ref[CheckCtx]) Ref[GnoType] {
+    if is_nil(e) {
+        return new_type_named("", "invalid")
+    }
+    switch e.kind {
+    case 1:
+        if map_has(locals, e.name) == 1 {
+            return map_get(locals, e.name)
+        }
+        if map_has(ctx.pkg_vars, e.name) == 1 {
+            return map_get(ctx.pkg_vars, e.name)
+        }
+        return new_type_named("", "int")
+    case 2:
+        return new_type_named("", "int")
+    case 3:
+        return new_type_named("", "string")
+    case 4:
+        return new_type_named("", "rune")
+    case 5:
+        return new_type_named("", "bool")
+    case 6:
+        return new_type_named("", "nil")
+    case 7:
+        if e.op == "&" {
+            sub := infer_expr_type(e.x, locals, ctx)
+            var ptr_mut i64 = 1
+            rn := root_expr_ident(e.x)
+            if map_has(ctx.imports_map, rn) == 1 {
+                ptr_mut = 0
+            }
+            return new(GnoType{
+                kind: 1, is_mut: ptr_mut, is_scoped: 0, pkg: "", name: "", arr_len: 0,
+                elem: sub, key_ty: nil,
+                params: make([]Ref[GnoType], 0), rets: make([]Ref[GnoType], 0),
+                fields: make([]Ref[GnoField], 0),
+            })
+        }
+        if e.op == "*" {
+            sub := infer_expr_type(e.x, locals, ctx)
+            if !is_nil(sub) && !is_nil(sub.elem) {
+                return sub.elem
+            }
+        }
+        return infer_expr_type(e.x, locals, ctx)
+    case 9:
+        // Type conversion `T(x)`:
+        // Allocating conversions (string/nil -> slice) yield mut (1); reference aliasing conversions preserve src_mut.
+        ct := conv_target_type(e, ctx)
+        if !is_nil(ct) {
+            src_t := infer_expr_type(e.args[0], locals, ctx)
+            src_u := resolve_underlying_type(src_t, ctx)
+            dst_u := resolve_underlying_type(ct, ctx)
+            var is_alloc i64 = 0
+            if !is_nil(dst_u) && dst_u.kind == 2 && !is_nil(src_u) && (src_u.name == "string" || src_u.name == "nil") {
+                is_alloc = 1
+            }
+            var src_m i64 = 0
+            if !is_nil(src_u) && src_u.is_mut == 1 {
+                src_m = 1
+            }
+            res_m := v3_conv_result_mut(is_alloc, src_m)
+            return clone_type_with_mut(ct, res_m)
+        }
+        // Builtin append([]byte(nil), ...) yields fresh mut slice if arg 0 is mut
+        if !is_nil(e.x) && e.x.kind == 1 && e.x.name == "append" && len(e.args) >= 1 {
+            return infer_expr_type(e.args[0], locals, ctx)
+        }
+        // `tr.GetMut(...)` returns `mut any` under PR #6580!
+        if !is_nil(e.x) && e.x.kind == 10 && e.x.name == "GetMut" {
+            var ma Ref[GnoType] = new_type_named("", "any")
+            ma.is_mut = 1
+            return ma
+        }
+        // Imported package function call `pkg.Fn(...)` -> resolve return type via ext_pkgs
+        if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 && map_has(ctx.imports_map, e.x.x.name) == 1 {
+            ipath := map_get(ctx.imports_map, e.x.x.name)
+            if map_has(ctx.ext_pkgs, ipath) == 1 {
+                epkg := map_get(ctx.ext_pkgs, ipath)
+                if map_has(epkg.funcs, e.x.name) == 1 {
+                    efd := map_get(epkg.funcs, e.x.name)
+                    if len(efd.rets) >= 1 && !is_nil(efd.rets[0].ty) {
+                        rt := efd.rets[0].ty
+                        if rt.kind == 1 && !is_nil(rt.elem) && len(rt.elem.pkg) > 0 && map_has(epkg.imports, rt.elem.pkg) == 1 {
+                            rpath := map_get(epkg.imports, rt.elem.pkg)
+                            var nel Ref[GnoType] = new_type_named(rpath, rt.elem.name)
+                            var npt Ref[GnoType] = new(GnoType{
+                                kind: 1, is_mut: rt.is_mut, is_scoped: 0, pkg: "", name: "", arr_len: 0,
+                                elem: nel, key_ty: nil,
+                                params: make([]Ref[GnoType], 0), rets: make([]Ref[GnoType], 0),
+                                fields: make([]Ref[GnoField], 0),
+                            })
+                            return npt
+                        }
+                        return rt
+                    }
+                }
+            }
+        }
+        // Local method call `recv.Method(...)` -> resolve return type via pkg_methods
+        if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) {
+            rty := infer_expr_type(e.x.x, locals, ctx)
+            if !is_nil(rty) {
+                var rname str = rty.name
+                if rty.kind == 1 && !is_nil(rty.elem) {
+                    rname = rty.elem.name
+                }
+                if len(rname) > 0 && map_has(ctx.pkg_methods, rname + "." + e.x.name) == 1 {
+                    md := map_get(ctx.pkg_methods, rname + "." + e.x.name)
+                    if len(md.rets) >= 1 && !is_nil(md.rets[0].ty) {
+                        return md.rets[0].ty
+                    }
+                }
+            }
+        }
+        if !is_nil(e.x) && e.x.kind == 1 && map_has(ctx.pkg_funcs, e.x.name) == 1 {
+            fd := map_get(ctx.pkg_funcs, e.x.name)
+            if len(fd.rets) >= 1 && !is_nil(fd.rets[0].ty) {
+                return fd.rets[0].ty
+            }
+        }
+        return new_type_named("", "any")
+    case 13:
+        if !is_nil(e.ty) {
+            // Fresh composite literal is mutable at the outer level; inner element mutability stays as declared!
+            if e.ty.kind == 2 || e.ty.kind == 4 || e.ty.kind == 0 {
+                return clone_type_with_mut(e.ty, 1)
+            }
+            return e.ty
+        }
+        return new_type_named("", "any")
+    case 14:
+        var ptys []Ref[GnoType] = make([]Ref[GnoType], 0)
+        var i i64 = 0
+        for i < len(e.fn_params) {
+            push(mut ptys, e.fn_params[i].ty)
+            i++
+        }
+        var rtys []Ref[GnoType] = make([]Ref[GnoType], 0)
+        var j i64 = 0
+        for j < len(e.fn_rets) {
+            push(mut rtys, e.fn_rets[j].ty)
+            j++
+        }
+        return new(GnoType{
+            kind: 5, is_mut: 0, is_scoped: 0, pkg: "", name: "", arr_len: 0,
+            elem: nil, key_ty: nil,
+            params: ptys, rets: rtys,
+            fields: make([]Ref[GnoField], 0),
+        })
+    case 15:
+        if !is_nil(e.ty) {
+            return e.ty
+        }
+        return new_type_named("", "any")
+    default:
+        return new_type_named("", "any")
+    }
+}
+
+func check_iface_assign_v3(mut ctx Ref[CheckCtx], line i64, dst_ty Ref[GnoType], src_ty Ref[GnoType]) i64 {
+    if ctx.is_v3 == 0 || is_nil(dst_ty) || is_nil(src_ty) {
+        return 0
+    }
+    if dst_ty.kind == 0 && dst_ty.is_mut == 0 && map_has(ctx.pkg_ifaces, dst_ty.name) == 1 {
+        ifd := map_get(ctx.pkg_ifaces, dst_ty.name)
+        var tname str = src_ty.name
+        var tpkg str = src_ty.pkg
+        if src_ty.kind == 1 && !is_nil(src_ty.elem) {
+            tname = src_ty.elem.name
+            tpkg = src_ty.elem.pkg
+        }
+        var mi i64 = 0
+        for mi < len(ifd.methods) {
+            mn := ifd.methods[mi].name
+            // Check local methods
+            if len(tpkg) == 0 && map_has(ctx.pkg_methods, tname + "." + mn) == 1 {
+                md := map_get(ctx.pkg_methods, tname + "." + mn)
+                var req_mut i64 = 0
+                if type_has_mut(md.recv_ty) == 1 {
+                    req_mut = 1
+                }
+                var pk i64 = 0
+                for pk < len(md.params) {
+                    if type_has_mut(md.params[pk].ty) == 1 || type_has_scoped(md.params[pk].ty) == 1 {
+                        req_mut = 1
+                    }
+                    pk++
+                }
+                var rm i64 = 0
+                if req_mut != 0 {
+                    rm = 1
+                }
+                if v3_nonmut_iface_method_ok(0, rm) == 0 {
+                    add_err(mut ctx, line, "interrealm v3: cannot satisfy non-mut interface " + ctx.file.pkgpath + "." + dst_ty.name + " with *" + ctx.file.pkgpath + "." + tname + " because method " + mn + " requires a mut receiver or takes a mut/scoped parameter (use mut " + ctx.file.pkgpath + "." + dst_ty.name + ")")
+                }
+            } else if mn == "Set" || mn == "Remove" || mn == "Delete" {
+                // Imported mutable library container method (e.g. *gno.land/p/nt/avl/v0.Tree.Set)
+                var ipath str = tpkg
+                if map_has(ctx.imports_map, tpkg) == 1 {
+                    ipath = map_get(ctx.imports_map, tpkg)
+                }
+                if is_p_path(ipath) == 1 {
+                    if v3_nonmut_iface_method_ok(0, 1) == 0 {
+                        add_err(mut ctx, line, "interrealm v3: cannot satisfy non-mut interface " + ctx.file.pkgpath + "." + dst_ty.name + " with *" + ipath + "." + tname + " because method " + mn + " requires a mut receiver or takes a mut/scoped parameter (use mut " + ctx.file.pkgpath + "." + dst_ty.name + ")")
+                    }
+                }
+            }
+            mi++
+        }
+    }
+    return 0
+}
+
+func check_expr(
+    mut ctx Ref[CheckCtx],
+    e Ref[GnoExpr],
+    locals Map[str, Ref[GnoType]],
+    fn_name str,
+    is_crossing i64
+) i64 {
+    if is_nil(e) {
+        return 0
+    }
+    if charge_node(mut ctx, 10) == 1 {
+        return 0
+    }
+
+    switch e.kind {
+    case 1:
+        // Identifier resolution (#6348)
+        if is_universe_ident(e.name) == 0 &&
+           map_has(locals, e.name) == 0 &&
+           map_has(ctx.pkg_decls, e.name) == 0 &&
+           map_has(ctx.imports_map, e.name) == 0 {
+            add_err(mut ctx, e.line, "undefined: " + e.name)
+        }
+    case 7:
+        check_expr(mut ctx, e.x, locals, fn_name, is_crossing)
+    case 8:
+        check_expr(mut ctx, e.x, locals, fn_name, is_crossing)
+        check_expr(mut ctx, e.y, locals, fn_name, is_crossing)
+    case 9:
+        check_expr(mut ctx, e.x, locals, fn_name, is_crossing)
+        // Check argument count for direct package-level non-variadic calls (#6362)
+        if !is_nil(e.x) && e.x.kind == 1 && map_has(ctx.pkg_funcs, e.x.name) == 1 && map_has(locals, e.x.name) == 0 {
+            callee := map_get(ctx.pkg_funcs, e.x.name)
+            var is_var i64 = 0
+            if len(callee.params) > 0 {
+                last_p := callee.params[len(callee.params) - 1]
+                if !is_nil(last_p.ty) && last_p.ty.kind == 8 {
+                    is_var = 1
+                }
+            }
+            var eff_argc i64 = len(e.args)
+            var skip_arity i64 = 0
+            if len(e.args) == 1 && !is_nil(e.args[0]) && e.args[0].kind == 9 {
+                inner_call := e.args[0]
+                if !is_nil(inner_call.x) && inner_call.x.kind == 1 && map_has(ctx.pkg_funcs, inner_call.x.name) == 1 {
+                    inner_fn := map_get(ctx.pkg_funcs, inner_call.x.name)
+                    if len(inner_fn.rets) > 1 {
+                        eff_argc = len(inner_fn.rets)
+                    }
+                } else {
+                    skip_arity = 1
+                }
+            }
+            if is_var == 0 && skip_arity == 0 && eff_argc != len(callee.params) {
+                add_err(mut ctx, e.line, "wrong number of arguments in call to " + e.x.name + ": have " + i64_to_str(eff_argc) + ", want " + i64_to_str(len(callee.params)))
+            } else if is_var == 1 && skip_arity == 0 {
+                if eff_argc < len(callee.params) - 1 {
+                    add_err(mut ctx, e.line, "not enough arguments in call to " + e.x.name)
+                } else if e.has_ellipsis == 1 && eff_argc != len(callee.params) {
+                    add_err(mut ctx, e.line, "too many arguments in call to " + e.x.name)
+                }
+            }
+        }
+        var i i64 = 0
+        for i < len(e.args) {
+            check_expr(mut ctx, e.args[i], locals, fn_name, is_crossing)
+            i++
+        }
+        // PR #6580: Check mut parameter & variadic spread & non-mut interface args on direct calls
+        if ctx.is_v3 == 1 && !is_nil(e.x) && e.x.kind == 1 && map_has(ctx.pkg_funcs, e.x.name) == 1 {
+            callee := map_get(ctx.pkg_funcs, e.x.name)
+            var ai i64 = 0
+            for ai < len(e.args) && ai < len(callee.params) {
+                pt := callee.params[ai].ty
+                at := infer_expr_type(e.args[ai], locals, ctx)
+                at_u := resolve_underlying_type(at, ctx)
+                if !is_nil(pt) {
+                    check_iface_assign_v3(mut ctx, e.args[ai].line, pt, at)
+                    // Variadic spread `fn(s...)` into `mut ...T` requires `s` to be `mut`!
+                    if pt.kind == 8 && pt.is_mut == 1 && e.has_ellipsis == 1 && ai == len(e.args) - 1 {
+                        var sm i64 = 0
+                        if !is_nil(at_u) && at_u.is_mut == 1 {
+                            sm = 1
+                        }
+                        if v3_mut_subtyping_ok(sm, 1) == 0 {
+                            add_err(mut ctx, e.args[ai].line, "interrealm v3: cannot pass or assign read-only value of type " + type_to_str(at) + " where ..." + type_to_str(pt.elem) + " (mut) is required")
+                        }
+                    } else if pt.is_mut == 1 && pt.kind != 8 {
+                        var sm i64 = 0
+                        if !is_nil(at_u) && at_u.is_mut == 1 {
+                            sm = 1
+                        }
+                        // Package global var in crossing function is mutable
+                        if e.args[ai].kind == 1 && map_has(locals, e.args[ai].name) == 0 && map_has(ctx.pkg_var_names, e.args[ai].name) == 1 && is_crossing == 1 {
+                            sm = 1
+                        }
+                        if v3_mut_subtyping_ok(sm, 1) == 0 {
+                            var dt_str str = type_to_str(pt)
+                            if pt.kind == 0 && pt.name == "any" {
+                                dt_str = "interface {}"
+                            }
+                            var st_str str = type_to_str(at)
+                            if !is_nil(at) && at.kind == 0 && at.name == "any" {
+                                st_str = "interface {}"
+                            }
+                            add_err(mut ctx, e.args[ai].line, "interrealm v3: cannot pass or assign read-only value of type " + st_str + " where " + dt_str + " (mut) is required")
+                        }
+                    }
+                }
+                ai++
+            }
+        }
+        // PR #6580: Check calling a mutating method (`Set`/`Remove`/local mut-recv method) on a read-only receiver (e.g. `ifacevictim.Tree().Set`)
+        if ctx.is_v3 == 1 && !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) {
+            if e.x.x.kind == 9 && !is_nil(e.x.x.x) && e.x.x.x.kind == 10 && !is_nil(e.x.x.x.x) && e.x.x.x.x.kind == 1 {
+                if map_has(ctx.realm_imports, e.x.x.x.x.name) == 1 && (e.x.name == "Set" || e.x.name == "Remove" || e.x.name == "Delete") {
+                    add_err(mut ctx, e.line, "interrealm v3: cannot mutate read-only reference " + e.x.x.x.x.name + "." + e.x.x.x.name + "()." + e.x.name + " (requires mut qualifier)")
+                }
+            }
+        }
+        // PR #6580: Check mut/scoped qualifier compatibility on type conversions `DstT(arg)`
+        if ctx.is_v3 == 1 && len(e.args) == 1 {
+            ct := conv_target_type(e, ctx)
+            if !is_nil(ct) {
+                src_t := infer_expr_type(e.args[0], locals, ctx)
+                src_u := resolve_underlying_type(src_t, ctx)
+                dst_u := resolve_underlying_type(ct, ctx)
+                var is_alloc i64 = 0
+                if !is_nil(dst_u) && dst_u.kind == 2 && !is_nil(src_u) && (src_u.name == "string" || src_u.name == "nil") {
+                    is_alloc = 1
+                }
+                if is_alloc == 0 && !is_nil(dst_u) && !is_nil(src_u) {
+                    var compat i64 = 1
+                    var sm i64 = 0
+                    if src_u.is_mut == 1 {
+                        sm = 1
+                    }
+                    var dm i64 = 0
+                    if dst_u.is_mut == 1 {
+                        dm = 1
+                    }
+                    if v3_mut_subtyping_ok(sm, dm) == 0 {
+                        compat = 0
+                    }
+                    // Inner element mutability check (e.g. mut []*Box -> mut []mut *Box is forbidden!)
+                    if !is_nil(dst_u.elem) && !is_nil(src_u.elem) {
+                        var sem i64 = 0
+                        if src_u.elem.is_mut == 1 {
+                            sem = 1
+                        }
+                        var dem i64 = 0
+                        if dst_u.elem.is_mut == 1 {
+                            dem = 1
+                        }
+                        if v3_mut_subtyping_ok(sem, dem) == 0 {
+                            compat = 0
+                        }
+                    }
+                    if compat == 0 {
+                        add_err(mut ctx, e.line, "interrealm v3: incompatible mut/scoped qualifiers assigning " + type_to_qual_str(src_t, ctx.file.pkgpath, ctx) + " to " + type_to_qual_str(ct, ctx.file.pkgpath, ctx))
+                    }
+                }
+            }
+        }
+    case 10:
+        check_expr(mut ctx, e.x, locals, fn_name, is_crossing)
+        if ctx.is_v3 == 1 && !is_nil(e.x) && (e.name == "Set" || e.name == "Remove" || e.name == "Delete") {
+            xt := infer_expr_type(e.x, locals, ctx)
+            if !is_nil(xt) && xt.kind == 1 && xt.is_mut == 0 && !is_nil(xt.elem) && is_p_path(xt.elem.pkg) == 1 {
+                var base_s str = expr_target_name(e.x)
+                if e.x.kind == 9 && !is_nil(e.x.x) {
+                    base_s = expr_target_name(e.x.x) + "()"
+                }
+                add_err(mut ctx, e.line, "interrealm v3: cannot mutate read-only reference " + base_s + "." + e.name + " (requires mut qualifier)")
+            }
+        }
+    case 11:
+        check_expr(mut ctx, e.x, locals, fn_name, is_crossing)
+        check_expr(mut ctx, e.y, locals, fn_name, is_crossing)
+    case 12:
+        check_expr(mut ctx, e.x, locals, fn_name, is_crossing)
+        check_expr(mut ctx, e.y, locals, fn_name, is_crossing)
+        check_expr(mut ctx, e.z, locals, fn_name, is_crossing)
+    case 13:
+        var i i64 = 0
+        for i < len(e.args) {
+            arg := e.args[i]
+            check_expr(mut ctx, arg, locals, fn_name, is_crossing)
+            if ctx.is_v3 == 1 && !is_nil(arg) && arg.kind == 1 && map_has(locals, arg.name) == 1 {
+                at := map_get(locals, arg.name)
+                if type_has_scoped(at) == 1 {
+                    add_err(mut ctx, arg.line, "interrealm v3: scoped value " + arg.name + " cannot escape its lexical call frame via composite literal")
+                }
+            }
+            i++
+        }
+    case 14:
+        // Nested closure body: escaping non-scoped closure downgrades captured mut bindings to read-only (#6580)!
+        var sub_locals Map[str, Ref[GnoType]] = make(Map[str, Ref[GnoType]])
+        ks := map_keys(locals)
+        var k i64 = 0
+        for k < len(ks) {
+            lt := map_get(locals, ks[k])
+            if ctx.is_v3 == 1 && !is_nil(lt) && lt.is_mut == 1 {
+                var ro_lt Ref[GnoType] = new(GnoType{
+                    kind: lt.kind, is_mut: 0, is_scoped: lt.is_scoped, pkg: lt.pkg, name: lt.name, arr_len: lt.arr_len,
+                    elem: lt.elem, key_ty: lt.key_ty, params: lt.params, rets: lt.rets, fields: lt.fields,
+                })
+                map_set(mut sub_locals, ks[k], ro_lt)
+            } else {
+                map_set(mut sub_locals, ks[k], lt)
+            }
+            k++
+        }
+        var p i64 = 0
+        for p < len(e.fn_params) {
+            fp := e.fn_params[p]
+            if len(fp.name) > 0 {
+                map_set(mut sub_locals, fp.name, fp.ty)
+            }
+            p++
+        }
+        var r i64 = 0
+        for r < len(e.fn_rets) {
+            fr := e.fn_rets[r]
+            if len(fr.name) > 0 {
+                map_set(mut sub_locals, fr.name, fr.ty)
+            }
+            r++
+        }
+        var s i64 = 0
+        for s < len(e.body) {
+            check_stmt(mut ctx, e.body[s], mut sub_locals, fn_name, e.is_crossing)
+            s++
+        }
+    case 15:
+        // Type assertion `v.(T)` — check #6580 Bucket B `v.(mut *T)` on RO `any`
+        check_expr(mut ctx, e.x, locals, fn_name, is_crossing)
+        if ctx.is_v3 == 1 && !is_nil(e.ty) && type_has_mut(e.ty) == 1 {
+            xt := infer_expr_type(e.x, locals, ctx)
+            if is_nil(xt) || xt.is_mut == 0 {
+                add_err(mut ctx, e.line, "interrealm v3: type assertion to mut type " + type_to_str(e.ty) + " requires mut any, got " + type_to_str(xt))
+            }
+        }
+    case 17:
+        check_expr(mut ctx, e.x, locals, fn_name, is_crossing)
+    default:
+        _ = 0
+    }
+    return 0
+}
+
+func check_write_target(
+    mut ctx Ref[CheckCtx],
+    target Ref[GnoExpr],
+    locals Map[str, Ref[GnoType]],
+    fn_name str,
+    is_crossing i64
+) i64 {
+    if ctx.is_v3 == 0 || is_nil(target) {
+        return 0
+    }
+    if target.kind == 1 && target.name == "_" {
+        return 0
+    }
+    rname := root_expr_ident(target)
+    if len(rname) == 0 {
+        return 0
+    }
+    // Check write to another package's variable (e.g. `fvx.Arr[0].N = 1`)
+    if map_has(locals, rname) == 0 && map_has(ctx.imports_map, rname) == 1 {
+        var fvar str = rname
+        if target.kind == 10 {
+            fvar = expr_target_name(target)
+        } else if target.kind == 11 && !is_nil(target.x) {
+            fvar = expr_target_name(target.x)
+        }
+        // Strip trailing field/index to get `pkg.Var`
+        var cur Ref[GnoExpr] = target
+        for !is_nil(cur) && !(cur.kind == 10 && !is_nil(cur.x) && cur.x.kind == 1 && cur.x.name == rname) {
+            cur = cur.x
+        }
+        if !is_nil(cur) && cur.kind == 10 {
+            fvar = rname + "." + cur.name
+        }
+        add_err(mut ctx, target.line, "interrealm v3: cannot mutate another package's variable " + fvar + " (only a crossing function of its own realm can)")
+        return 0
+    }
+    // Check write to package global in non-crossing (RO) function (`init` and `main` are exempt)
+    if map_has(locals, rname) == 0 && map_has(ctx.pkg_var_names, rname) == 1 {
+        if is_crossing == 0 && fn_name != "init" && fn_name != "main" {
+            add_err(mut ctx, target.line, "interrealm v3: cannot mutate package global " + rname + " in non-crossing function " + fn_name)
+        }
+        return 0
+    }
+    // Check indirect write through a read-only reference parameter/local (b.V = ..., *p = ..., s[0] = ...)
+    if is_indirect_write(target) == 1 && map_has(locals, rname) == 1 {
+        vt := resolve_underlying_type(map_get(locals, rname), ctx)
+        if !is_nil(vt) && (vt.kind == 1 || vt.kind == 2 || vt.kind == 4) && vt.is_mut == 0 {
+            add_err(mut ctx, target.line, "interrealm v3: cannot mutate read-only reference " + expr_target_name(target) + " (requires mut qualifier)")
+        }
+    }
+    return 0
+}
+
+func check_stmt(
+    mut ctx Ref[CheckCtx],
+    st Ref[GnoStmt],
+    mut locals Map[str, Ref[GnoType]],
+    fn_name str,
+    is_crossing i64
+) i64 {
+    if is_nil(st) {
+        return 0
+    }
+    if charge_node(mut ctx, 10) == 1 {
+        return 0
+    }
+
+    switch st.kind {
+    case 1:
+        var i i64 = 0
+        for i < len(st.body) {
+            check_stmt(mut ctx, st.body[i], mut locals, fn_name, is_crossing)
+            i++
+        }
+    case 2, 14:
+        var j i64 = 0
+        for j < len(st.rhs) {
+            check_expr(mut ctx, st.rhs[j], locals, fn_name, is_crossing)
+            j++
+        }
+        var i i64 = 0
+        for i < len(st.names) {
+            var vty Ref[GnoType] = st.ty
+            var rty Ref[GnoType] = nil
+            if i < len(st.rhs) {
+                rty = infer_expr_type(st.rhs[i], locals, ctx)
+                // PR #6580: scoped value cannot escape via var declaration `var g = f`
+                if ctx.is_v3 == 1 && !is_nil(st.rhs[i]) && st.rhs[i].kind == 1 && map_has(locals, st.rhs[i].name) == 1 {
+                    lt := map_get(locals, st.rhs[i].name)
+                    if type_has_scoped(lt) == 1 {
+                        if v3_scoped_escape_allowed(1, 1) == 0 {
+                            var td str = type_to_str(lt)
+                            if lt.kind == 0 && lt.name == "realm" {
+                                td = ".uverse.realm"
+                            } else if str_find(td, "scoped ") == 0 {
+                                td = str_slice(td, 7, len(td))
+                            }
+                            add_err(mut ctx, st.rhs[i].line, "interrealm v3 (R2/R4): scoped value of type " + td + " cannot escape its lexical call frame (var declaration " + st.names[i] + ")")
+                        }
+                    }
+                }
+                if !is_nil(vty) && !is_nil(rty) {
+                    check_iface_assign_v3(mut ctx, st.line, vty, rty)
+                    // Check `var m mut any = ro_x` -> read-only cannot assign to mut!
+                    if ctx.is_v3 == 1 && vty.is_mut == 1 {
+                        rty_u := resolve_underlying_type(rty, ctx)
+                        var sm i64 = 0
+                        if !is_nil(rty_u) && rty_u.is_mut == 1 {
+                            sm = 1
+                        }
+                        if !is_nil(st.rhs[i]) && st.rhs[i].kind == 1 && map_has(locals, st.rhs[i].name) == 0 && map_has(ctx.pkg_var_names, st.rhs[i].name) == 1 && is_crossing == 1 {
+                            sm = 1
+                        }
+                        if v3_mut_subtyping_ok(sm, 1) == 0 {
+                            var dt_str str = type_to_str(vty)
+                            if vty.kind == 0 && vty.name == "any" {
+                                dt_str = "interface {}"
+                            }
+                            var st_str str = type_to_str(rty)
+                            if rty.kind == 0 && rty.name == "any" {
+                                st_str = "interface {}"
+                            }
+                            add_err(mut ctx, st.line, "interrealm v3: cannot pass or assign read-only value of type " + st_str + " where " + dt_str + " (mut) is required")
+                        }
+                    }
+                }
+            }
+            if is_nil(vty) {
+                vty = rty
+            }
+            if is_nil(vty) {
+                vty = new_type_named("", "any")
+            }
+            if st.names[i] != "_" {
+                map_set(mut locals, st.names[i], vty)
+            }
+            i++
+        }
+    case 3:
+        var j i64 = 0
+        for j < len(st.rhs) {
+            check_expr(mut ctx, st.rhs[j], locals, fn_name, is_crossing)
+            j++
+        }
+        if st.op == ":=" {
+            var i i64 = 0
+            for i < len(st.lhs) {
+                lh := st.lhs[i]
+                if lh.kind == 1 && lh.name != "_" {
+                    var rty Ref[GnoType] = new_type_named("", "any")
+                    if i < len(st.rhs) {
+                        rty = infer_expr_type(st.rhs[i], locals, ctx)
+                    }
+                    map_set(mut locals, lh.name, rty)
+                }
+                i++
+            }
+        } else {
+            var i i64 = 0
+            for i < len(st.lhs) {
+                lh := st.lhs[i]
+                check_expr(mut ctx, lh, locals, fn_name, is_crossing)
+                check_write_target(mut ctx, lh, locals, fn_name, is_crossing)
+                // Also check scoped escape into package global or heap field
+                if ctx.is_v3 == 1 && i < len(st.rhs) {
+                    rh := st.rhs[i]
+                    if !is_nil(rh) && rh.kind == 1 && map_has(locals, rh.name) == 1 {
+                        rt := map_get(locals, rh.name)
+                        if type_has_scoped(rt) == 1 {
+                            rtarget := root_expr_ident(lh)
+                            if is_indirect_write(lh) == 1 || (map_has(locals, rtarget) == 0 && map_has(ctx.pkg_var_names, rtarget) == 1) {
+                                if v3_scoped_escape_allowed(1, 1) == 0 {
+                                    var td str = type_to_str(rt)
+                                    if rt.kind == 0 && rt.name == "realm" {
+                                        td = ".uverse.realm"
+                                    } else if str_find(td, "scoped ") == 0 {
+                                        td = str_slice(td, 7, len(td))
+                                    }
+                                    add_err(mut ctx, rh.line, "interrealm v3 (R2/R4): scoped value of type " + td + " cannot escape its lexical call frame (assignment to heap, global, or outer variable)")
+                                }
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+        }
+    case 4:
+        check_expr(mut ctx, st.expr, locals, fn_name, is_crossing)
+    case 5:
+        // return exprs — check scoped escape!
+        var i i64 = 0
+        for i < len(st.rhs) {
+            re := st.rhs[i]
+            check_expr(mut ctx, re, locals, fn_name, is_crossing)
+            if ctx.is_v3 == 1 && !is_nil(re) && re.kind == 1 && map_has(locals, re.name) == 1 {
+                rt := map_get(locals, re.name)
+                if type_has_scoped(rt) == 1 {
+                    add_err(mut ctx, re.line, "interrealm v3: scoped value " + re.name + " cannot escape its lexical call frame via return")
+                }
+            }
+            i++
+        }
+    case 6:
+        if !is_nil(st.init_stmt) {
+            check_stmt(mut ctx, st.init_stmt, mut locals, fn_name, is_crossing)
+        }
+        check_expr(mut ctx, st.cond, locals, fn_name, is_crossing)
+        var i i64 = 0
+        for i < len(st.body) {
+            check_stmt(mut ctx, st.body[i], mut locals, fn_name, is_crossing)
+            i++
+        }
+        if !is_nil(st.else_stmt) {
+            check_stmt(mut ctx, st.else_stmt, mut locals, fn_name, is_crossing)
+        }
+    case 7:
+        if !is_nil(st.init_stmt) {
+            check_stmt(mut ctx, st.init_stmt, mut locals, fn_name, is_crossing)
+        }
+        check_expr(mut ctx, st.cond, locals, fn_name, is_crossing)
+        if !is_nil(st.post_stmt) {
+            check_stmt(mut ctx, st.post_stmt, mut locals, fn_name, is_crossing)
+        }
+        var i i64 = 0
+        for i < len(st.body) {
+            check_stmt(mut ctx, st.body[i], mut locals, fn_name, is_crossing)
+            i++
+        }
+    case 8:
+        check_expr(mut ctx, st.expr, locals, fn_name, is_crossing)
+        var i i64 = 0
+        for i < len(st.names) {
+            if st.names[i] != "_" {
+                map_set(mut locals, st.names[i], new_type_named("", "any"))
+            }
+            i++
+        }
+        var j i64 = 0
+        for j < len(st.body) {
+            check_stmt(mut ctx, st.body[j], mut locals, fn_name, is_crossing)
+            j++
+        }
+    case 9:
+        if !is_nil(st.init_stmt) {
+            check_stmt(mut ctx, st.init_stmt, mut locals, fn_name, is_crossing)
+        }
+        check_expr(mut ctx, st.cond, locals, fn_name, is_crossing)
+        if len(st.name) > 0 && st.name != "_" {
+            map_set(mut locals, st.name, new_type_named("", "any"))
+        }
+        var c i64 = 0
+        for c < len(st.cases) {
+            cc := st.cases[c]
+            var k i64 = 0
+            for k < len(cc.lhs) {
+                check_expr(mut ctx, cc.lhs[k], locals, fn_name, is_crossing)
+                k++
+            }
+            var b i64 = 0
+            for b < len(cc.body) {
+                check_stmt(mut ctx, cc.body[b], mut locals, fn_name, is_crossing)
+                b++
+            }
+            c++
+        }
+    case 11:
+        check_expr(mut ctx, st.expr, locals, fn_name, is_crossing)
+        if ctx.is_v3 == 1 && !is_nil(st.expr) {
+            var idents Map[str, i64] = make(Map[str, i64])
+            collect_expr_idents(st.expr, mut idents)
+            ks := map_keys(idents)
+            var ki i64 = 0
+            for ki < len(ks) {
+                kn := ks[ki]
+                if map_has(locals, kn) == 1 {
+                    kt := map_get(locals, kn)
+                    if type_has_scoped(kt) == 1 {
+                        if v3_scoped_escape_allowed(1, 1) == 0 {
+                            var td str = type_to_str(kt)
+                            if kt.kind == 0 && kt.name == "realm" {
+                                td = ".uverse.realm"
+                            } else if str_find(td, "scoped ") == 0 {
+                                td = str_slice(td, 7, len(td))
+                            }
+                            add_err(mut ctx, st.line, "interrealm v3 (R2/R4): scoped value of type " + td + " cannot escape its lexical call frame (defer statement)")
+                        }
+                    }
+                }
+                ki++
+            }
+        }
+    case 12:
+        check_expr(mut ctx, st.expr, locals, fn_name, is_crossing)
+        check_write_target(mut ctx, st.expr, locals, fn_name, is_crossing)
+    case 14:
+        var ci i64 = 0
+        for ci < len(st.names) {
+            if len(st.names[ci]) > 0 && st.names[ci] != "_" {
+                var cty Ref[GnoType] = st.ty
+                if is_nil(cty) { cty = new_type_named("", "any") }
+                map_set(mut locals, st.names[ci], cty)
+            }
+            ci++
+        }
+        var ri i64 = 0
+        for ri < len(st.rhs) {
+            check_expr(mut ctx, st.rhs[ri], locals, fn_name, is_crossing)
+            ri++
+        }
+    case 15:
+        if len(st.name) > 0 && st.name != "_" {
+            var tty Ref[GnoType] = st.ty
+            if is_nil(tty) { tty = new_type_named("", st.name) }
+            map_set(mut locals, st.name, tty)
+        }
+    case 16:
+        if !is_nil(st.init_stmt) {
+            check_stmt(mut ctx, st.init_stmt, mut locals, fn_name, is_crossing)
+        }
+        if !is_nil(st.else_stmt) {
+            check_stmt(mut ctx, st.else_stmt, mut locals, fn_name, is_crossing)
+        }
+    default:
+        _ = 0
+    }
+    return 0
+}
+
+func check_v3_signatures(mut ctx Ref[CheckCtx]) i64 {
+    if ctx.is_v3 == 0 {
+        return 0
+    }
+    f := ctx.file
+    var fi i64 = 0
+    for fi < len(f.funcs) {
+        fn := f.funcs[fi]
+        if charge_node(mut ctx, 10) == 1 {
+            return 0
+        }
+        exp := is_exported_name(fn.name)
+        var is_boundary i64 = 0
+        if exp == 1 || fn.is_crossing == 1 {
+            is_boundary = 1
+        }
+        // Law B1 on exported non-crossing realm methods with mut receiver
+        if fn.has_recv == 1 {
+            var hm i64 = 0
+            if type_has_mut(fn.recv_ty) == 1 {
+                hm = 1
+            }
+            var ir i64 = 0
+            if ctx.is_realm == 1 {
+                ir = 1
+            }
+            var ex i64 = 0
+            if exp == 1 {
+                ex = 1
+            }
+            var ic i64 = 0
+            if fn.is_crossing == 1 {
+                ic = 1
+            }
+            if v3_b1_method_recv_allowed(ir, ex, ic, hm) == 0 {
+                var rdisp str = type_to_qual_str(fn.recv_ty, ctx.file.pkgpath, ctx)
+                if str_find(rdisp, "mut ") == 0 {
+                    rdisp = str_slice(rdisp, 4, len(rdisp))
+                }
+                add_err(mut ctx, fn.line, "interrealm v3 (Law B1): exported non-crossing realm method " + fn.name + " cannot have mut receiver " + rdisp + " (add cur realm to make it crossing)")
+            }
+        }
+
+        // Check parameters for Law B1 (no mut across boundary), Law B2 (no scoped across crossing/boundary), and R3 (no foreign realm value)
+        var pi i64 = 0
+        for pi < len(fn.params) {
+            pr := fn.params[pi]
+            if is_boundary == 1 && type_has_mut(pr.ty) == 1 {
+                if !is_nil(pr.ty) && pr.ty.kind == 8 {
+                    add_err(mut ctx, pr.line, "interrealm v3 (Law B1): exported realm function/crossing signature " + fn.name + " cannot take mut parameter " + pr.name + " of type ..." + type_to_str(pr.ty.elem))
+                } else {
+                    add_err(mut ctx, pr.line, "interrealm v3 (Law B1): exported function " + fn.name + " cannot accept mut type " + type_to_str(pr.ty))
+                }
+            }
+            if is_boundary == 1 && !is_nil(pr.ty) && !(pr.ty.kind == 0 && pr.ty.name == "realm") && type_has_scoped(pr.ty) == 1 {
+                add_err(mut ctx, pr.line, "interrealm v3 (Law B2): exported/crossing function " + fn.name + " cannot accept scoped type " + type_to_str(pr.ty))
+            }
+            if type_has_foreign_realm_val(pr.ty, ctx.realm_imports) == 1 {
+                add_err(mut ctx, pr.line, "interrealm v3 (R3): foreign realm type " + type_to_str(pr.ty) + " cannot be passed by value")
+            }
+            pi++
+        }
+
+        // Check returns for Law B1 (no mut return), Law B2 (no scoped return), and R3
+        var ri i64 = 0
+        for ri < len(fn.rets) {
+            rt := fn.rets[ri]
+            if is_boundary == 1 && type_has_mut(rt.ty) == 1 {
+                add_err(mut ctx, rt.line, "interrealm v3 (Law B1): exported function " + fn.name + " cannot return mut type " + type_to_str(rt.ty))
+            }
+            if is_boundary == 1 && type_has_scoped(rt.ty) == 1 {
+                add_err(mut ctx, rt.line, "interrealm v3 (Law B2): exported/crossing function " + fn.name + " cannot return scoped type " + type_to_str(rt.ty))
+            }
+            if type_has_foreign_realm_val(rt.ty, ctx.realm_imports) == 1 {
+                add_err(mut ctx, rt.line, "interrealm v3 (R3): foreign realm type " + type_to_str(rt.ty) + " cannot be returned by value")
+            }
+            ri++
+        }
+        fi++
+    }
+
+    // Check struct fields & package vars for R3 foreign realm value types
+    var si i64 = 0
+    for si < len(f.structs) {
+        sd := f.structs[si]
+        var k i64 = 0
+        for k < len(sd.fields) {
+            fld := sd.fields[k]
+            if type_has_foreign_realm_val(fld.ty, ctx.realm_imports) == 1 {
+                add_err(mut ctx, fld.line, "interrealm v3 (R3): struct " + sd.name + " cannot embed/hold foreign realm type " + type_to_str(fld.ty) + " by value")
+            }
+            k++
+        }
+        si++
+    }
+    return 0
+}
+
+func check_file(f Ref[GnoFile], gas_limit i64, realm_imports Map[str, i64]) Ref[CheckResult] {
+    return check_file_with_pkgs(f, gas_limit, realm_imports, make(Map[str, Ref[GnoPkg]]))
+}
+
+func check_file_with_pkgs(f Ref[GnoFile], gas_limit i64, realm_imports Map[str, i64], ext_pkgs Map[str, Ref[GnoPkg]]) Ref[CheckResult] {
+    var is_v3 i64 = 0
+    if f.gno_version == "0.10" {
+        is_v3 = 1
+    }
+    var is_realm i64 = 0
+    if str_find(f.pkgpath, "/r/") >= 0 {
+        is_realm = 1
+    }
+
+    var ctx Ref[CheckCtx] = new(CheckCtx{
+        file: f,
+        errs: make([]str, 0),
+        gas_used: 0,
+        gas_limit: gas_limit,
+        oog: 0,
+        is_v3: is_v3,
+        is_realm: is_realm,
+        realm_imports: realm_imports,
+        pkg_decls: make(Map[str, i64]),
+        pkg_vars: make(Map[str, Ref[GnoType]]),
+        pkg_var_names: make(Map[str, i64]),
+        pkg_funcs: make(Map[str, Ref[GnoFuncDecl]]),
+        pkg_methods: make(Map[str, Ref[GnoFuncDecl]]),
+        pkg_ifaces: make(Map[str, Ref[GnoIfaceDecl]]),
+        pkg_types: make(Map[str, Ref[GnoType]]),
+        imports_map: make(Map[str, str]),
+        struct_fields: make(Map[str, Ref[GnoStructDecl]]),
+        ext_pkgs: ext_pkgs,
+    })
+
+    // Register imports (and automatically classify gno.land/r/... imports as foreign realms)
+    var ii i64 = 0
+    for ii < len(f.imports) {
+        imp := f.imports[ii]
+        charge_node(mut ctx, 5)
+        var alias str = imp.alias
+        if len(alias) == 0 {
+            alias = import_default_alias(imp.path)
+        }
+        map_set(mut ctx.imports_map, alias, imp.path)
+        if str_find(imp.path, "/r/") >= 0 {
+            map_set(mut ctx.realm_imports, alias, 1)
+        }
+        ii++
+    }
+
+    // Pass 1: Register package-level types, structs, vars, funcs and detect duplicates (#6344)
+    var ti i64 = 0
+    for ti < len(f.types) {
+        td := f.types[ti]
+        charge_node(mut ctx, 10)
+        if td.name != "_" {
+            if map_has(ctx.pkg_decls, td.name) == 1 {
+                add_err(mut ctx, td.line, td.name + " redeclared in this block")
+            } else {
+                map_set(mut ctx.pkg_decls, td.name, td.line)
+                map_set(mut ctx.pkg_types, td.name, td.ty)
+            }
+        }
+        ti++
+    }
+
+    var si i64 = 0
+    for si < len(f.structs) {
+        sd := f.structs[si]
+        map_set(mut ctx.struct_fields, sd.name, sd)
+        si++
+    }
+    var ifi i64 = 0
+    for ifi < len(f.ifaces) {
+        ifd := f.ifaces[ifi]
+        map_set(mut ctx.pkg_ifaces, ifd.name, ifd)
+        ifi++
+    }
+
+    var var_lines Map[str, i64] = make(Map[str, i64])
+    var vi i64 = 0
+    for vi < len(f.vars) {
+        vd := f.vars[vi]
+        charge_node(mut ctx, 10)
+        var vnames []str = make([]str, 0)
+        if len(vd.multi_names) > 1 {
+            vnames = vd.multi_names
+        } else {
+            push(mut vnames, vd.name)
+        }
+        var vt Ref[GnoType] = vd.ty
+        if is_nil(vt) {
+            vt = infer_expr_type(vd.init, make(Map[str, Ref[GnoType]]), ctx)
+        }
+        var mni i64 = 0
+        for mni < len(vnames) {
+            vn := vnames[mni]
+            if vn != "_" {
+                if map_has(ctx.pkg_decls, vn) == 1 {
+                    add_err(mut ctx, vd.line, vn + " redeclared in this block")
+                } else {
+                    map_set(mut ctx.pkg_decls, vn, vd.line)
+                }
+                map_set(mut ctx.pkg_var_names, vn, 1)
+                map_set(mut var_lines, vn, vd.line)
+                map_set(mut ctx.pkg_vars, vn, vt)
+            }
+            mni++
+        }
+        vi++
+    }
+
+    var fi i64 = 0
+    for fi < len(f.funcs) {
+        fn := f.funcs[fi]
+        charge_node(mut ctx, 10)
+        if fn.has_recv == 1 && !is_nil(fn.recv_ty) {
+            var rname str = fn.recv_ty.name
+            if fn.recv_ty.kind == 1 && !is_nil(fn.recv_ty.elem) {
+                rname = fn.recv_ty.elem.name
+            }
+            map_set(mut ctx.pkg_methods, rname + "." + fn.name, fn)
+        } else if fn.has_recv == 0 && fn.name != "_" && fn.name != "init" {
+            if map_has(ctx.pkg_decls, fn.name) == 1 {
+                add_err(mut ctx, fn.line, fn.name + " redeclared in this block")
+            } else {
+                map_set(mut ctx.pkg_decls, fn.name, fn.line)
+                map_set(mut ctx.pkg_funcs, fn.name, fn)
+            }
+        }
+        fi++
+    }
+
+    // Pass 2: Package-level variable initialization cycle detection (#6347)
+    var deps Map[str, []str] = make(Map[str, []str])
+    var v2 i64 = 0
+    for v2 < len(f.vars) {
+        vd := f.vars[v2]
+        if !is_nil(vd.init) {
+            var idents Map[str, i64] = make(Map[str, i64])
+            collect_expr_idents(vd.init, mut idents)
+            ks := map_keys(idents)
+            var dl []str = make([]str, 0)
+            var k i64 = 0
+            for k < len(ks) {
+                if map_has(ctx.pkg_var_names, ks[k]) == 1 {
+                    push(mut dl, ks[k])
+                }
+                k++
+            }
+            map_set(mut deps, vd.name, dl)
+        }
+        v2++
+    }
+    var color Map[str, i64] = make(Map[str, i64])
+    var reported Map[str, i64] = make(Map[str, i64])
+    var v3 i64 = 0
+    for v3 < len(f.vars) {
+        vn := f.vars[v3].name
+        var st i64 = 0
+        if map_has(color, vn) == 1 {
+            st = map_get(color, vn)
+        }
+        if st == 0 && map_has(deps, vn) == 1 {
+            dfs_init_cycle(vn, deps, mut color, mut reported, var_lines, mut ctx)
+        }
+        v3++
+    }
+
+    // Pass 3: Check package-level var initializers for undefined names
+    var v4 i64 = 0
+    for v4 < len(f.vars) {
+        vd := f.vars[v4]
+        if !is_nil(vd.init) {
+            check_expr(mut ctx, vd.init, make(Map[str, Ref[GnoType]]), "<init>", 1)
+        }
+        v4++
+    }
+
+    // Pass 4: #6580 Interrealm v3 boundary signature checks (B1, B2, R3)
+    check_v3_signatures(mut ctx)
+
+    // Pass 5: Function bodies (accumulate-mode undefined names, arg counts, #6580 RO/mut/scoped/assert checks)
+    var f2 i64 = 0
+    for f2 < len(f.funcs) {
+        fn := f.funcs[f2]
+        if fn.has_body == 1 {
+            var locals Map[str, Ref[GnoType]] = make(Map[str, Ref[GnoType]])
+            if fn.has_recv == 1 && len(fn.recv_name) > 0 {
+                map_set(mut locals, fn.recv_name, fn.recv_ty)
+            }
+            var pi i64 = 0
+            for pi < len(fn.params) {
+                pr := fn.params[pi]
+                if len(pr.name) > 0 {
+                    map_set(mut locals, pr.name, pr.ty)
+                }
+                pi++
+            }
+            var ri i64 = 0
+            for ri < len(fn.rets) {
+                rt := fn.rets[ri]
+                if len(rt.name) > 0 {
+                    map_set(mut locals, rt.name, rt.ty)
+                }
+                ri++
+            }
+            var bi i64 = 0
+            for bi < len(fn.body) {
+                check_stmt(mut ctx, fn.body[bi], mut locals, fn.name, fn.is_crossing)
+                bi++
+            }
+        }
+        f2++
+    }
+
+    return new(CheckResult{
+        errs: ctx.errs,
+        gas_used: ctx.gas_used,
+        gas_limit: ctx.gas_limit,
+        oog: ctx.oog,
+        pkg_mode: ctx.is_v3,
+    })
+}
+
+// =========================================================================
+// Pre-run Gno Spec Validator (channels, dot imports, internal/, iota, _, func assign, branch labels, neg const idx)
+// =========================================================================
+
+func vgr_check_type(t Ref[GnoType]) str {
+    if is_nil(t) {
+        return ""
+    }
+    if t.kind == 0 && t.name == "chan" {
+        return "channels are not permitted"
+    }
+    if t.kind == 0 && t.name == "_" {
+        return "cannot use _ as value or type"
+    }
+    e1 := vgr_check_type(t.elem)
+    if len(e1) > 0 { return e1 }
+    e2 := vgr_check_type(t.key_ty)
+    if len(e2) > 0 { return e2 }
+    var i i64 = 0
+    for i < len(t.params) {
+        ep := vgr_check_type(t.params[i])
+        if len(ep) > 0 { return ep }
+        i++
+    }
+    var j i64 = 0
+    for j < len(t.rets) {
+        er := vgr_check_type(t.rets[j])
+        if len(er) > 0 { return er }
+        j++
+    }
+    var k i64 = 0
+    for k < len(t.fields) {
+        ef := vgr_check_type(t.fields[k].ty)
+        if len(ef) > 0 { return ef }
+        k++
+    }
+    return ""
+}
+
+func vgr_neg_int_lit(e Ref[GnoExpr]) i64 {
+    if !is_nil(e) && e.kind == 7 && e.op == "-" && !is_nil(e.x) && e.x.kind == 2 && e.x.ival > 0 {
+        return -e.x.ival
+    }
+    return 0
+}
+
+func vgr_collect_labels(stmts []Ref[GnoStmt], mut all_lbls Map[str, i64]) i64 {
+    var i i64 = 0
+    for i < len(stmts) {
+        st := stmts[i]
+        if is_nil(st) {
+            i++
+            continue
+        }
+        if st.kind == 16 && len(st.name) > 0 && st.name != "_" {
+            map_set(mut all_lbls, st.name, 1)
+            if !is_nil(st.init_stmt) {
+                var tmp []Ref[GnoStmt] = make([]Ref[GnoStmt], 1)
+                tmp[0] = st.init_stmt
+                vgr_collect_labels(tmp, mut all_lbls)
+            }
+        }
+        vgr_collect_labels(st.body, mut all_lbls)
+        if !is_nil(st.else_stmt) {
+            var et []Ref[GnoStmt] = make([]Ref[GnoStmt], 1)
+            et[0] = st.else_stmt
+            vgr_collect_labels(et, mut all_lbls)
+        }
+        var ci i64 = 0
+        for ci < len(st.cases) {
+            vgr_collect_labels(st.cases[ci].body, mut all_lbls)
+            ci++
+        }
+        i++
+    }
+    return 0
+}
+
+func vgr_check_expr(e Ref[GnoExpr], in_const i64, pkg_funcs Map[str, i64], locals Map[str, i64], map_vars Map[str, i64]) str {
+    if is_nil(e) {
+        return ""
+    }
+    if e.kind == 1 {
+        if e.name == "_" {
+            return "cannot use _ as value or type"
+        }
+        if e.name == "iota" && in_const == 0 {
+            return "cannot use iota outside constant declaration"
+        }
+        return ""
+    }
+    if e.kind == 16 {
+        return vgr_check_type(e.ty)
+    }
+    if e.kind == 15 {
+        et := vgr_check_type(e.ty)
+        if len(et) > 0 { return et }
+        return vgr_check_expr(e.x, in_const, pkg_funcs, locals, map_vars)
+    }
+    if e.kind == 11 {
+        // Index `x[y]`: reject literal negative index on non-map operands
+        var is_map_x i64 = 0
+        if !is_nil(e.x) && e.x.kind == 1 && map_has(map_vars, e.x.name) == 1 {
+            is_map_x = 1
+        } else if !is_nil(e.x) && e.x.kind == 13 && !is_nil(e.x.ty) && e.x.ty.kind == 4 {
+            is_map_x = 1
+        }
+        if is_map_x == 0 {
+            nv := vgr_neg_int_lit(e.y)
+            if nv < 0 {
+                return "invalid argument: index must not be negative: (" + i64_to_str(nv) + " <untyped> bigint)"
+            }
+        }
+    }
+    if e.kind == 12 {
+        // Slice `x[lo:hi[:max]]`: reject literal negative indices
+        n1 := vgr_neg_int_lit(e.y)
+        if n1 < 0 {
+            return "invalid argument: index must not be negative: (" + i64_to_str(n1) + " <untyped> bigint)"
+        }
+        n2 := vgr_neg_int_lit(e.z)
+        if n2 < 0 {
+            return "invalid argument: index must not be negative: (" + i64_to_str(n2) + " <untyped> bigint)"
+        }
+        if len(e.args) >= 1 {
+            n3 := vgr_neg_int_lit(e.args[0])
+            if n3 < 0 {
+                return "invalid argument: index must not be negative: (" + i64_to_str(n3) + " <untyped> bigint)"
+            }
+        }
+    }
+    if e.kind == 9 && !is_nil(e.x) && e.x.kind == 1 && e.x.name == "make" {
+        if len(e.args) >= 1 && !is_nil(e.args[0]) && e.args[0].kind == 16 {
+            et := vgr_check_type(e.args[0].ty)
+            if len(et) > 0 { return et }
+        }
+        if len(e.args) >= 2 {
+            n1 := vgr_neg_int_lit(e.args[1])
+            if n1 < 0 {
+                return "invalid argument: index (" + i64_to_str(n1) + " <untyped> bigint) must not be negative"
+            }
+            if len(e.args) >= 3 {
+                n2 := vgr_neg_int_lit(e.args[2])
+                if n2 < 0 {
+                    return "invalid argument: index (" + i64_to_str(n2) + " <untyped> bigint) must not be negative"
+                }
+                if !is_nil(e.args[1]) && e.args[1].kind == 2 && !is_nil(e.args[2]) && e.args[2].kind == 2 && e.args[1].ival > e.args[2].ival {
+                    var tstr str = "[]int"
+                    if len(e.args) >= 1 && !is_nil(e.args[0]) && !is_nil(e.args[0].ty) {
+                        tstr = type_to_str(e.args[0].ty)
+                    }
+                    return "invalid argument: len larger than cap in make(" + tstr + ")"
+                }
+            }
+        }
+    }
+    if e.kind == 13 {
+        et := vgr_check_type(e.ty)
+        if len(et) > 0 { return et }
+    }
+    if e.kind == 14 {
+        var sub_loc Map[str, i64] = make(Map[str, i64])
+        ks := map_keys(locals)
+        var ki i64 = 0
+        for ki < len(ks) {
+            map_set(mut sub_loc, ks[ki], 1)
+            ki++
+        }
+        var pi i64 = 0
+        for pi < len(e.fn_params) {
+            if e.fn_params[pi].name == "iota" {
+                return "builtin identifiers cannot be shadowed: iota"
+            }
+            et := vgr_check_type(e.fn_params[pi].ty)
+            if len(et) > 0 { return et }
+            if len(e.fn_params[pi].name) > 0 && e.fn_params[pi].name != "_" {
+                map_set(mut sub_loc, e.fn_params[pi].name, 1)
+            }
+            pi++
+        }
+        var ri i64 = 0
+        for ri < len(e.fn_rets) {
+            if e.fn_rets[ri].name == "iota" {
+                return "builtin identifiers cannot be shadowed: iota"
+            }
+            et := vgr_check_type(e.fn_rets[ri].ty)
+            if len(et) > 0 { return et }
+            if len(e.fn_rets[ri].name) > 0 && e.fn_rets[ri].name != "_" {
+                map_set(mut sub_loc, e.fn_rets[ri].name, 1)
+            }
+            ri++
+        }
+        var fl Map[str, i64] = make(Map[str, i64])
+        vgr_collect_labels(e.body, mut fl)
+        var act Map[str, i64] = make(Map[str, i64])
+        var sub_maps Map[str, i64] = vgr_clone_map(map_vars)
+        return vgr_check_stmts(e.body, pkg_funcs, mut sub_loc, mut sub_maps, fl, act, "")
+    }
+    e1 := vgr_check_expr(e.x, in_const, pkg_funcs, locals, map_vars)
+    if len(e1) > 0 { return e1 }
+    e2 := vgr_check_expr(e.y, in_const, pkg_funcs, locals, map_vars)
+    if len(e2) > 0 { return e2 }
+    e3 := vgr_check_expr(e.z, in_const, pkg_funcs, locals, map_vars)
+    if len(e3) > 0 { return e3 }
+    var ai i64 = 0
+    for ai < len(e.args) {
+        ea := vgr_check_expr(e.args[ai], in_const, pkg_funcs, locals, map_vars)
+        if len(ea) > 0 { return ea }
+        ai++
+    }
+    return ""
+}
+
+func vgr_expr_is_map(e Ref[GnoExpr]) i64 {
+    if is_nil(e) {
+        return 0
+    }
+    if e.kind == 13 && !is_nil(e.ty) && e.ty.kind == 4 {
+        return 1
+    }
+    if e.kind == 9 && !is_nil(e.x) && e.x.kind == 1 && e.x.name == "make" && len(e.args) >= 1 && !is_nil(e.args[0]) && !is_nil(e.args[0].ty) && e.args[0].ty.kind == 4 {
+        return 1
+    }
+    return 0
+}
+
+func vgr_clone_map(m Map[str, i64]) Map[str, i64] {
+    var out Map[str, i64] = make(Map[str, i64])
+    ks := map_keys(m)
+    var i i64 = 0
+    for i < len(ks) {
+        map_set(mut out, ks[i], map_get(m, ks[i]))
+        i++
+    }
+    return out
+}
+
+func vgr_check_stmt(st Ref[GnoStmt], pkg_funcs Map[str, i64], mut locals Map[str, i64], mut map_vars Map[str, i64], all_lbls Map[str, i64], active_lbls Map[str, i64], pending_lbl str) str {
+    if is_nil(st) {
+        return ""
+    }
+    switch st.kind {
+    case 1:
+        if st.op == "decl_group" || st.op == "const_group" {
+            return vgr_check_stmts(st.body, pkg_funcs, mut locals, mut map_vars, all_lbls, active_lbls, "")
+        }
+        var bl Map[str, i64] = vgr_clone_map(locals)
+        var bm Map[str, i64] = vgr_clone_map(map_vars)
+        return vgr_check_stmts(st.body, pkg_funcs, mut bl, mut bm, all_lbls, active_lbls, "")
+    case 2:
+        et := vgr_check_type(st.ty)
+        if len(et) > 0 { return et }
+        var ri i64 = 0
+        for ri < len(st.rhs) {
+            er := vgr_check_expr(st.rhs[ri], 0, pkg_funcs, locals, map_vars)
+            if len(er) > 0 { return er }
+            ri++
+        }
+        var ni i64 = 0
+        for ni < len(st.names) {
+            if st.names[ni] == "iota" {
+                return "builtin identifiers cannot be shadowed: iota"
+            }
+            if len(st.names[ni]) > 0 && st.names[ni] != "_" {
+                map_set(mut locals, st.names[ni], 1)
+                if (!is_nil(st.ty) && st.ty.kind == 4) || (ni < len(st.rhs) && vgr_expr_is_map(st.rhs[ni]) == 1) {
+                    map_set(mut map_vars, st.names[ni], 1)
+                }
+            }
+            ni++
+        }
+    case 14:
+        et := vgr_check_type(st.ty)
+        if len(et) > 0 { return et }
+        var ri i64 = 0
+        for ri < len(st.rhs) {
+            er := vgr_check_expr(st.rhs[ri], 1, pkg_funcs, locals, map_vars)
+            if len(er) > 0 { return er }
+            ri++
+        }
+        var ni i64 = 0
+        for ni < len(st.names) {
+            if st.names[ni] == "iota" {
+                return "builtin identifiers cannot be shadowed: iota"
+            }
+            if len(st.names[ni]) > 0 && st.names[ni] != "_" {
+                map_set(mut locals, st.names[ni], 1)
+            }
+            ni++
+        }
+    case 3:
+        if st.op != "=" && st.op != ":=" && (len(st.lhs) != 1 || len(st.rhs) != 1) {
+            return "assignment operator " + st.op + " requires only one expression on lhs and rhs"
+        }
+        var ri i64 = 0
+        for ri < len(st.rhs) {
+            er := vgr_check_expr(st.rhs[ri], 0, pkg_funcs, locals, map_vars)
+            if len(er) > 0 { return er }
+            ri++
+        }
+        var li i64 = 0
+        for li < len(st.lhs) {
+            le := st.lhs[li]
+            if !is_nil(le) {
+                if st.op == ":=" {
+                    if le.kind == 1 && le.name == "iota" {
+                        return "builtin identifiers cannot be shadowed: iota"
+                    }
+                    if le.kind == 1 && len(le.name) > 0 && le.name != "_" {
+                        map_set(mut locals, le.name, 1)
+                        if li < len(st.rhs) && vgr_expr_is_map(st.rhs[li]) == 1 {
+                            map_set(mut map_vars, le.name, 1)
+                        }
+                    }
+                } else {
+                    if le.kind == 1 && le.name != "_" {
+                        if map_has(locals, le.name) == 0 && map_has(pkg_funcs, le.name) == 1 {
+                            return "cannot assign to func " + le.name
+                        }
+                    } else if le.kind != 1 {
+                        el := vgr_check_expr(le, 0, pkg_funcs, locals, map_vars)
+                        if len(el) > 0 { return el }
+                    }
+                }
+            }
+            li++
+        }
+    case 4:
+        return vgr_check_expr(st.expr, 0, pkg_funcs, locals, map_vars)
+    case 5:
+        var ri i64 = 0
+        for ri < len(st.rhs) {
+            er := vgr_check_expr(st.rhs[ri], 0, pkg_funcs, locals, map_vars)
+            if len(er) > 0 { return er }
+            ri++
+        }
+    case 6:
+        var il Map[str, i64] = vgr_clone_map(locals)
+        var im Map[str, i64] = vgr_clone_map(map_vars)
+        if !is_nil(st.init_stmt) {
+            ei := vgr_check_stmt(st.init_stmt, pkg_funcs, mut il, mut im, all_lbls, active_lbls, "")
+            if len(ei) > 0 { return ei }
+        }
+        ec := vgr_check_expr(st.cond, 0, pkg_funcs, il, im)
+        if len(ec) > 0 { return ec }
+        var bl Map[str, i64] = vgr_clone_map(il)
+        var bm Map[str, i64] = vgr_clone_map(im)
+        eb := vgr_check_stmts(st.body, pkg_funcs, mut bl, mut bm, all_lbls, active_lbls, "")
+        if len(eb) > 0 { return eb }
+        if !is_nil(st.else_stmt) {
+            var el_l Map[str, i64] = vgr_clone_map(il)
+            var el_m Map[str, i64] = vgr_clone_map(im)
+            return vgr_check_stmt(st.else_stmt, pkg_funcs, mut el_l, mut el_m, all_lbls, active_lbls, "")
+        }
+    case 7:
+        var fl Map[str, i64] = vgr_clone_map(locals)
+        var fm Map[str, i64] = vgr_clone_map(map_vars)
+        var act Map[str, i64] = vgr_clone_map(active_lbls)
+        if len(pending_lbl) > 0 {
+            map_set(mut act, pending_lbl, 2)
+        }
+        if !is_nil(st.init_stmt) {
+            ei := vgr_check_stmt(st.init_stmt, pkg_funcs, mut fl, mut fm, all_lbls, act, "")
+            if len(ei) > 0 { return ei }
+        }
+        ec := vgr_check_expr(st.cond, 0, pkg_funcs, fl, fm)
+        if len(ec) > 0 { return ec }
+        if !is_nil(st.post_stmt) {
+            ep := vgr_check_stmt(st.post_stmt, pkg_funcs, mut fl, mut fm, all_lbls, act, "")
+            if len(ep) > 0 { return ep }
+        }
+        var bl Map[str, i64] = vgr_clone_map(fl)
+        var bm Map[str, i64] = vgr_clone_map(fm)
+        return vgr_check_stmts(st.body, pkg_funcs, mut bl, mut bm, all_lbls, act, "")
+    case 8:
+        ex := vgr_check_expr(st.expr, 0, pkg_funcs, locals, map_vars)
+        if len(ex) > 0 { return ex }
+        var rl Map[str, i64] = vgr_clone_map(locals)
+        var rm Map[str, i64] = vgr_clone_map(map_vars)
+        var act Map[str, i64] = vgr_clone_map(active_lbls)
+        if len(pending_lbl) > 0 {
+            map_set(mut act, pending_lbl, 2)
+        }
+        var ni i64 = 0
+        for ni < len(st.names) {
+            nm := st.names[ni]
+            if st.op == ":=" {
+                if nm == "iota" {
+                    return "builtin identifiers cannot be shadowed: iota"
+                }
+                if len(nm) > 0 && nm != "_" {
+                    map_set(mut rl, nm, 1)
+                }
+            } else if len(nm) > 0 && nm != "_" {
+                if map_has(locals, nm) == 0 && map_has(pkg_funcs, nm) == 1 {
+                    return "cannot assign to func " + nm
+                }
+            }
+            ni++
+        }
+        return vgr_check_stmts(st.body, pkg_funcs, mut rl, mut rm, all_lbls, act, "")
+    case 9:
+        var sl Map[str, i64] = vgr_clone_map(locals)
+        var sm Map[str, i64] = vgr_clone_map(map_vars)
+        var act Map[str, i64] = vgr_clone_map(active_lbls)
+        if len(pending_lbl) > 0 {
+            map_set(mut act, pending_lbl, 1)
+        }
+        if !is_nil(st.init_stmt) {
+            ei := vgr_check_stmt(st.init_stmt, pkg_funcs, mut sl, mut sm, all_lbls, act, "")
+            if len(ei) > 0 { return ei }
+        }
+        if st.name == "iota" {
+            return "builtin identifiers cannot be shadowed: iota"
+        }
+        if len(st.name) > 0 && st.name != "_" {
+            map_set(mut sl, st.name, 1)
+        }
+        ec := vgr_check_expr(st.cond, 0, pkg_funcs, sl, sm)
+        if len(ec) > 0 { return ec }
+        var ci i64 = 0
+        for ci < len(st.cases) {
+            var cl Map[str, i64] = vgr_clone_map(sl)
+            var cm Map[str, i64] = vgr_clone_map(sm)
+            cb := vgr_check_stmts(st.cases[ci].body, pkg_funcs, mut cl, mut cm, all_lbls, act, "")
+            if len(cb) > 0 { return cb }
+            ci++
+        }
+    case 11:
+        return vgr_check_expr(st.expr, 0, pkg_funcs, locals, map_vars)
+    case 12:
+        return vgr_check_expr(st.expr, 0, pkg_funcs, locals, map_vars)
+    case 13:
+        if len(st.name) > 0 && (st.op == "break" || st.op == "continue") {
+            if map_has(all_lbls, st.name) == 0 {
+                return "label " + st.name + " undefined"
+            }
+            if map_has(active_lbls, st.name) == 0 {
+                return "cannot find branch label \"" + st.name + "\""
+            }
+            if st.op == "continue" && map_get(active_lbls, st.name) < 2 {
+                return "cannot find branch label \"" + st.name + "\""
+            }
+        }
+    case 15:
+        et := vgr_check_type(st.ty)
+        if len(et) > 0 { return et }
+    case 16:
+        if !is_nil(st.init_stmt) {
+            return vgr_check_stmt(st.init_stmt, pkg_funcs, mut locals, mut map_vars, all_lbls, active_lbls, st.name)
+        }
+    }
+    return ""
+}
+
+func vgr_check_stmts(stmts []Ref[GnoStmt], pkg_funcs Map[str, i64], mut locals Map[str, i64], mut map_vars Map[str, i64], all_lbls Map[str, i64], active_lbls Map[str, i64], pending_lbl str) str {
+    var i i64 = 0
+    for i < len(stmts) {
+        err := vgr_check_stmt(stmts[i], pkg_funcs, mut locals, mut map_vars, all_lbls, active_lbls, pending_lbl)
+        if len(err) > 0 {
+            return err
+        }
+        i++
+    }
+    return ""
+}
+
+func validate_gno_run_file(f Ref[GnoFile], ppath str) str {
+    if is_nil(f) {
+        return ""
+    }
+    var cur_path str = ppath
+    if len(cur_path) == 0 {
+        cur_path = f.pkgpath
+    }
+    // 1. Imports: reject dot imports and illegal internal/ imports
+    var ii i64 = 0
+    for ii < len(f.imports) {
+        imp := f.imports[ii]
+        if imp.alias == "." {
+            return "dot imports not allowed in gno"
+        }
+        ip := imp.path
+        pos := str_find(ip, "/internal/")
+        if pos >= 0 {
+            parent := str_slice(ip, 0, pos)
+            if cur_path != parent && str_find(cur_path, parent + "/") != 0 {
+                return "internal/ packages can only be imported by packages rooted at the parent of \"internal\""
+            }
+        } else if len(ip) >= 9 && str_slice(ip, len(ip) - 9, len(ip)) == "/internal" {
+            parent := str_slice(ip, 0, len(ip) - 9)
+            if cur_path != parent && str_find(cur_path, parent + "/") != 0 {
+                return "internal/ packages can only be imported by packages rooted at the parent of \"internal\""
+            }
+        }
+        ii++
+    }
+    // 2. Collect package-level function names and map vars
+    var pkg_funcs Map[str, i64] = make(Map[str, i64])
+    var pkg_maps Map[str, i64] = make(Map[str, i64])
+    var fi0 i64 = 0
+    for fi0 < len(f.funcs) {
+        if f.funcs[fi0].has_recv == 0 && len(f.funcs[fi0].name) > 0 && f.funcs[fi0].name != "_" {
+            map_set(mut pkg_funcs, f.funcs[fi0].name, 1)
+        }
+        fi0++
+    }
+    // 3. Check top-level types, structs, vars
+    var ti i64 = 0
+    for ti < len(f.types) {
+        et := vgr_check_type(f.types[ti].ty)
+        if len(et) > 0 { return et }
+        ti++
+    }
+    var si i64 = 0
+    for si < len(f.structs) {
+        var sfi i64 = 0
+        for sfi < len(f.structs[si].fields) {
+            et := vgr_check_type(f.structs[si].fields[sfi].ty)
+            if len(et) > 0 { return et }
+            sfi++
+        }
+        si++
+    }
+    var empty_loc Map[str, i64] = make(Map[str, i64])
+    var vi i64 = 0
+    for vi < len(f.vars) {
+        vd := f.vars[vi]
+        et := vgr_check_type(vd.ty)
+        if len(et) > 0 { return et }
+        if (!is_nil(vd.ty) && vd.ty.kind == 4) || vgr_expr_is_map(vd.init) == 1 {
+            map_set(mut pkg_maps, vd.name, 1)
+        }
+        if !is_nil(vd.init) {
+            ee := vgr_check_expr(vd.init, vd.is_const, pkg_funcs, empty_loc, pkg_maps)
+            if len(ee) > 0 { return ee }
+        }
+        vi++
+    }
+    // 4. Check functions
+    var fi i64 = 0
+    for fi < len(f.funcs) {
+        fn := f.funcs[fi]
+        var locals Map[str, i64] = make(Map[str, i64])
+        var map_vars Map[str, i64] = vgr_clone_map(pkg_maps)
+        if fn.has_recv == 1 {
+            if fn.recv_name == "iota" {
+                return "builtin identifiers cannot be shadowed: iota"
+            }
+            et := vgr_check_type(fn.recv_ty)
+            if len(et) > 0 { return et }
+            if len(fn.recv_name) > 0 && fn.recv_name != "_" {
+                map_set(mut locals, fn.recv_name, 1)
+                if !is_nil(fn.recv_ty) && fn.recv_ty.kind == 4 {
+                    map_set(mut map_vars, fn.recv_name, 1)
+                }
+            }
+        }
+        var pi i64 = 0
+        for pi < len(fn.params) {
+            if fn.params[pi].name == "iota" {
+                return "builtin identifiers cannot be shadowed: iota"
+            }
+            et := vgr_check_type(fn.params[pi].ty)
+            if len(et) > 0 { return et }
+            if len(fn.params[pi].name) > 0 && fn.params[pi].name != "_" {
+                map_set(mut locals, fn.params[pi].name, 1)
+                if !is_nil(fn.params[pi].ty) && fn.params[pi].ty.kind == 4 {
+                    map_set(mut map_vars, fn.params[pi].name, 1)
+                }
+            }
+            pi++
+        }
+        var ri i64 = 0
+        for ri < len(fn.rets) {
+            if fn.rets[ri].name == "iota" {
+                return "builtin identifiers cannot be shadowed: iota"
+            }
+            et := vgr_check_type(fn.rets[ri].ty)
+            if len(et) > 0 { return et }
+            if len(fn.rets[ri].name) > 0 && fn.rets[ri].name != "_" {
+                map_set(mut locals, fn.rets[ri].name, 1)
+                if !is_nil(fn.rets[ri].ty) && fn.rets[ri].ty.kind == 4 {
+                    map_set(mut map_vars, fn.rets[ri].name, 1)
+                }
+            }
+            ri++
+        }
+        if fn.has_body == 1 {
+            var all_lbls Map[str, i64] = make(Map[str, i64])
+            vgr_collect_labels(fn.body, mut all_lbls)
+            var active_lbls Map[str, i64] = make(Map[str, i64])
+            eb := vgr_check_stmts(fn.body, pkg_funcs, mut locals, mut map_vars, all_lbls, active_lbls, "")
+            if len(eb) > 0 { return eb }
+        }
+        fi++
+    }
+    return ""
+}
+
+// ============================================================
+// M59: Deploy-Gate Typechecker Checks (PR #6580 R3 value-hold & 0.10 qualifier names)
+// Called ONLY by `--check-only` so runtime files keep exact runtime messages.
+// ============================================================
+
+func dg_qualify_type(t Ref[GnoType], ipath str, epkg Ref[GnoPkg]) Ref[GnoType] {
+    if is_nil(t) {
+        return nil
+    }
+    if t.kind == 0 {
+        if len(t.pkg) > 0 {
+            if !is_nil(epkg) && map_has(epkg.imports, t.pkg) == 1 {
+                return new_type_named(map_get(epkg.imports, t.pkg), t.name)
+            }
+            return t
+        }
+        if !is_nil(epkg) && (map_has(epkg.structs, t.name) == 1 || map_has(epkg.types, t.name) == 1 || map_has(epkg.ifaces, t.name) == 1) {
+            return new_type_named(ipath, t.name)
+        }
+        return t
+    }
+    if t.kind == 1 {
+        return new(GnoType{kind: 1, is_mut: t.is_mut, is_scoped: t.is_scoped, elem: dg_qualify_type(t.elem, ipath, epkg)})
+    }
+    if t.kind == 2 || t.kind == 3 {
+        return new(GnoType{kind: t.kind, is_mut: t.is_mut, arr_len: t.arr_len, elem: dg_qualify_type(t.elem, ipath, epkg)})
+    }
+    if t.kind == 4 {
+        return new(GnoType{kind: 4, is_mut: t.is_mut, key_ty: dg_qualify_type(t.key_ty, ipath, epkg), elem: dg_qualify_type(t.elem, ipath, epkg)})
+    }
+    if t.kind == 6 {
+        var qfs []Ref[GnoField] = make([]Ref[GnoField], 0)
+        var fi i64 = 0
+        for fi < len(t.fields) {
+            fld := t.fields[fi]
+            push(mut qfs, new(GnoField{
+                name: fld.name,
+                ty: dg_qualify_type(fld.ty, ipath, epkg),
+                is_embedded: fld.is_embedded,
+                line: fld.line,
+            }))
+            fi++
+        }
+        return new(GnoType{kind: 6, pkg: ipath, fields: qfs})
+    }
+    return t
+}
+
+func dg_format_inline_struct(t Ref[GnoType]) str {
+    var out str = "struct{"
+    var i i64 = 0
+    for i < len(t.fields) {
+        if i > 0 {
+            out = out + "; "
+        }
+        fld := t.fields[i]
+        if len(fld.name) > 0 {
+            out = out + fld.name + " "
+        }
+        out = out + type_to_str(fld.ty)
+        i++
+    }
+    return out + "}"
+}
+
+func dg_qualify_imports(t Ref[GnoType], imports_map Map[str, str], depth i64) Ref[GnoType] {
+    if is_nil(t) || depth > 8 {
+        return t
+    }
+    if t.kind == 0 && len(t.pkg) > 0 && map_has(imports_map, t.pkg) == 1 {
+        return new_type_named(map_get(imports_map, t.pkg), t.name)
+    }
+    if t.kind == 3 && !is_nil(t.elem) {
+        return new(GnoType{
+            kind: 3, arr_len: t.arr_len,
+            elem: dg_qualify_imports(t.elem, imports_map, depth + 1),
+            fields: make([]Ref[GnoField], 0),
+        })
+    }
+    if t.kind == 2 && !is_nil(t.elem) {
+        return new(GnoType{
+            kind: 2,
+            elem: dg_qualify_imports(t.elem, imports_map, depth + 1),
+            fields: make([]Ref[GnoField], 0),
+        })
+    }
+    if t.kind == 6 {
+        var nfs []Ref[GnoField] = make([]Ref[GnoField], 0)
+        var i i64 = 0
+        for i < len(t.fields) {
+            fld := t.fields[i]
+            push(mut nfs, new(GnoField{
+                name: fld.name,
+                ty: dg_qualify_imports(fld.ty, imports_map, depth + 1),
+                is_embedded: fld.is_embedded,
+                line: fld.line,
+            }))
+            i++
+        }
+        return new(GnoType{kind: 6, pkg: t.pkg, name: t.name, fields: nfs})
+    }
+    return t
+}
+
+func dg_foreign_val_desc(t Ref[GnoType], cur_pkg str, ext_pkgs Map[str, Ref[GnoPkg]]) str {
+    if is_nil(t) {
+        return ""
+    }
+    if t.kind == 6 {
+        if len(t.pkg) > 0 && t.pkg != cur_pkg && str_find(t.pkg, "/r/") >= 0 {
+            var has_unexp i64 = 0
+            var i i64 = 0
+            for i < len(t.fields) {
+                fn := t.fields[i].name
+                if len(fn) > 0 && is_exported_name(fn) == 0 {
+                    has_unexp = 1
+                }
+                i++
+            }
+            if has_unexp == 1 {
+                return dg_format_inline_struct(t)
+            }
+        }
+        var fi6 i64 = 0
+        for fi6 < len(t.fields) {
+            fd6 := dg_foreign_val_desc(t.fields[fi6].ty, cur_pkg, ext_pkgs)
+            if len(fd6) > 0 { return fd6 }
+            fi6++
+        }
+        return ""
+    }
+    if t.kind == 3 && !is_nil(t.elem) {
+        return dg_foreign_val_desc(t.elem, cur_pkg, ext_pkgs)
+    }
+    if t.kind == 0 && len(t.pkg) > 0 && t.pkg != cur_pkg && str_find(t.pkg, "/r/") >= 0 {
+        if map_has(ext_pkgs, t.pkg) == 1 {
+            ep := map_get(ext_pkgs, t.pkg)
+            if map_has(ep.ifaces, t.name) == 1 {
+                return ""
+            }
+            if map_has(ep.structs, t.name) == 1 {
+                return t.pkg + "." + t.name
+            }
+            if map_has(ep.types, t.name) == 1 {
+                ut := map_get(ep.types, t.name)
+                if !is_nil(ut) && (ut.kind == 3 || ut.kind == 6) {
+                    return t.pkg + "." + t.name
+                }
+                return ""
+            }
+        }
+        return t.pkg + "." + t.name
+    }
+    return ""
+}
+
+func dg_infer_type(
+    e Ref[GnoExpr],
+    locals Map[str, Ref[GnoType]],
+    imports_map Map[str, str],
+    ext_pkgs Map[str, Ref[GnoPkg]],
+    local_funcs Map[str, Ref[GnoFuncDecl]],
+    local_structs Map[str, Ref[GnoStructDecl]]
+) Ref[GnoType] {
+    if is_nil(e) {
+        return nil
+    }
+    switch e.kind {
+    case 1:
+        if map_has(locals, e.name) == 1 {
+            return map_get(locals, e.name)
+        }
+        return nil
+    case 7:
+        if e.op == "*" {
+            sub := dg_infer_type(e.x, locals, imports_map, ext_pkgs, local_funcs, local_structs)
+            if !is_nil(sub) && sub.kind == 1 && !is_nil(sub.elem) {
+                return sub.elem
+            }
+        }
+        if e.op == "&" {
+            sub := dg_infer_type(e.x, locals, imports_map, ext_pkgs, local_funcs, local_structs)
+            if !is_nil(sub) {
+                return new(GnoType{kind: 1, elem: sub})
+            }
+        }
+        return nil
+    case 9:
+        if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 && map_has(imports_map, e.x.x.name) == 1 {
+            ipath := map_get(imports_map, e.x.x.name)
+            if map_has(ext_pkgs, ipath) == 1 {
+                ep := map_get(ext_pkgs, ipath)
+                if map_has(ep.funcs, e.x.name) == 1 {
+                    efd := map_get(ep.funcs, e.x.name)
+                    if len(efd.rets) >= 1 && !is_nil(efd.rets[0].ty) {
+                        return dg_qualify_type(efd.rets[0].ty, ipath, ep)
+                    }
+                }
+                if map_has(ep.structs, e.x.name) == 1 || map_has(ep.types, e.x.name) == 1 {
+                    return new_type_named(ipath, e.x.name)
+                }
+            }
+        }
+        if !is_nil(e.x) && e.x.kind == 1 && map_has(local_funcs, e.x.name) == 1 {
+            lfd := map_get(local_funcs, e.x.name)
+            if len(lfd.rets) >= 1 {
+                return dg_qualify_imports(lfd.rets[0].ty, imports_map, 0)
+            }
+        }
+        return nil
+    case 10:
+        if !is_nil(e.x) && e.x.kind == 1 && map_has(imports_map, e.x.name) == 1 {
+            ipath := map_get(imports_map, e.x.name)
+            if map_has(ext_pkgs, ipath) == 1 {
+                ep := map_get(ext_pkgs, ipath)
+                if !is_nil(ep.file) {
+                    var vi i64 = 0
+                    for vi < len(ep.file.vars) {
+                        vd := ep.file.vars[vi]
+                        if vd.name == e.name {
+                            if !is_nil(vd.ty) {
+                                return dg_qualify_type(vd.ty, ipath, ep)
+                            }
+                            if !is_nil(vd.init) && vd.init.kind == 13 && !is_nil(vd.init.ty) {
+                                return dg_qualify_type(vd.init.ty, ipath, ep)
+                            }
+                        }
+                        vi++
+                    }
+                }
+            }
+            return nil
+        }
+        if !is_nil(e.x) {
+            var bt Ref[GnoType] = dg_infer_type(e.x, locals, imports_map, ext_pkgs, local_funcs, local_structs)
+            if !is_nil(bt) && bt.kind == 1 && !is_nil(bt.elem) {
+                bt = bt.elem
+            }
+            if !is_nil(bt) && bt.kind == 0 && len(bt.pkg) > 0 {
+                var rp str = bt.pkg
+                if map_has(imports_map, rp) == 1 { rp = map_get(imports_map, rp) }
+                if map_has(ext_pkgs, rp) == 1 {
+                    ep := map_get(ext_pkgs, rp)
+                    if map_has(ep.structs, bt.name) == 1 {
+                        sd := map_get(ep.structs, bt.name)
+                        var fi i64 = 0
+                        for fi < len(sd.fields) {
+                            if sd.fields[fi].name == e.name {
+                                return dg_qualify_type(sd.fields[fi].ty, rp, ep)
+                            }
+                            fi++
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    case 11:
+        bt11 := dg_infer_type(e.x, locals, imports_map, ext_pkgs, local_funcs, local_structs)
+        if !is_nil(bt11) && (bt11.kind == 2 || bt11.kind == 3 || bt11.kind == 4) {
+            return bt11.elem
+        }
+        return nil
+    case 12:
+        return dg_infer_type(e.x, locals, imports_map, ext_pkgs, local_funcs, local_structs)
+    case 13:
+        return dg_qualify_imports(e.ty, imports_map, 0)
+    case 15:
+        return dg_qualify_imports(e.ty, imports_map, 0)
+    default:
+        return nil
+    }
+}
+
+func dg_find_foreign_val_method(
+    recv_ty Ref[GnoType],
+    mname str,
+    cur_pkg str,
+    imports_map Map[str, str],
+    ext_pkgs Map[str, Ref[GnoPkg]],
+    local_structs Map[str, Ref[GnoStructDecl]]
+) str {
+    if is_nil(recv_ty) {
+        return ""
+    }
+    var base Ref[GnoType] = recv_ty
+    if base.kind == 1 && !is_nil(base.elem) {
+        base = base.elem
+    }
+    if base.kind == 0 && len(base.pkg) > 0 {
+        var rpath str = base.pkg
+        if map_has(imports_map, rpath) == 1 {
+            rpath = map_get(imports_map, rpath)
+        }
+        if rpath != cur_pkg && str_find(rpath, "/r/") >= 0 && map_has(ext_pkgs, rpath) == 1 {
+            ep := map_get(ext_pkgs, rpath)
+            key := base.name + "." + mname
+            if map_has(ep.methods, key) == 1 {
+                md := map_get(ep.methods, key)
+                if !is_nil(md.recv_ty) && md.recv_ty.kind != 1 {
+                    return rpath + "." + base.name
+                }
+            }
+        }
+    }
+    // Check embedded fields in local structs (e.g. `type W struct{ *fvx.T }`)
+    if base.kind == 0 && len(base.pkg) == 0 && map_has(local_structs, base.name) == 1 {
+        sd := map_get(local_structs, base.name)
+        var fi i64 = 0
+        for fi < len(sd.fields) {
+            fld := sd.fields[fi]
+            if (fld.is_embedded == 1 || len(fld.name) == 0) && !is_nil(fld.ty) {
+                found := dg_find_foreign_val_method(fld.ty, mname, cur_pkg, imports_map, ext_pkgs, local_structs)
+                if len(found) > 0 {
+                    return found
+                }
+            }
+            fi++
+        }
+    }
+    return ""
+}
+
+func dg_check_expr_val(
+    e Ref[GnoExpr],
+    cur_pkg str,
+    locals Map[str, Ref[GnoType]],
+    imports_map Map[str, str],
+    ext_pkgs Map[str, Ref[GnoPkg]],
+    local_funcs Map[str, Ref[GnoFuncDecl]],
+    local_structs Map[str, Ref[GnoStructDecl]],
+    mut errs []str
+) i64 {
+    if is_nil(e) {
+        return 0
+    }
+    // Method value expression `recv.M` used as a value (NOT immediately called)
+    if e.kind == 10 && !is_nil(e.x) && !(e.x.kind == 1 && map_has(imports_map, e.x.name) == 1) {
+        rt := dg_infer_type(e.x, locals, imports_map, ext_pkgs, local_funcs, local_structs)
+        ft := dg_find_foreign_val_method(rt, e.name, cur_pkg, imports_map, ext_pkgs, local_structs)
+        if len(ft) > 0 {
+            push(mut errs, "line " + i64_to_str(e.line) + ": cannot hold a value of " + ft + " outside its realm: method " + e.name + " keeps a copy of its receiver until called (call it directly, or inside a func literal)")
+            return 0
+        }
+    }
+    // Value-hold check (e.g. `v := fvx.Hidden()`, `cp := *s3uprobe.Last()`, `println(v)`)
+    et := dg_infer_type(e, locals, imports_map, ext_pkgs, local_funcs, local_structs)
+    fdesc := dg_foreign_val_desc(et, cur_pkg, ext_pkgs)
+    if len(fdesc) > 0 {
+        push(mut errs, "line " + i64_to_str(e.line) + ": cannot hold a value of " + fdesc + " outside its realm (use a pointer)")
+    }
+    // Recurse into call args (NOT CallExpr.x selector, since `recv.M()` calls directly!)
+    if e.kind == 9 {
+        // Pointer conversion to foreign realm type: `(*fvx.T)(&struct{...}{})`
+        if !is_nil(e.x) && e.x.kind == 7 && e.x.op == "*" && !is_nil(e.x.x) && e.x.x.kind == 10 && !is_nil(e.x.x.x) && e.x.x.x.kind == 1 && map_has(imports_map, e.x.x.x.name) == 1 && len(e.args) == 1 && !is_nil(e.args[0]) && e.args[0].kind != 6 && !(e.args[0].kind == 1 && e.args[0].name == "nil") {
+            pt_f := new_type_named(map_get(imports_map, e.x.x.x.name), e.x.x.name)
+            fd_pt := dg_foreign_val_desc(pt_f, cur_pkg, ext_pkgs)
+            if len(fd_pt) > 0 {
+                push(mut errs, "line " + i64_to_str(e.line) + ": cannot hold a value of " + fd_pt + " outside its realm (use a pointer)")
+            }
+        }
+        // Pointer type-pun conversion FROM a foreign realm pointer to a local pointer: `(*LocalImm)(rImm)`
+        if !is_nil(e.x) && e.x.kind == 7 && e.x.op == "*" && !is_nil(e.x.x) && e.x.x.kind == 1 && len(e.args) == 1 && !is_nil(e.args[0]) {
+            arg_pt := dg_infer_type(e.args[0], locals, imports_map, ext_pkgs, local_funcs, local_structs)
+            if !is_nil(arg_pt) && arg_pt.kind == 1 && !is_nil(arg_pt.elem) {
+                fd_tp := dg_foreign_val_desc(arg_pt.elem, cur_pkg, ext_pkgs)
+                if len(fd_tp) > 0 {
+                    push(mut errs, "line " + i64_to_str(e.line) + ": cannot hold a value of " + fd_tp + " outside its realm (use a pointer)")
+                }
+            }
+        }
+        // Multi-line conversion to inline struct from foreign value: `(struct{...})(*tests.MyFoo)`
+        if !is_nil(e.x) && e.x.kind == 16 && !is_nil(e.x.ty) && len(e.args) == 1 && !is_nil(e.args[0]) && e.line != e.args[0].line {
+            arg_ct := dg_infer_type(e.args[0], locals, imports_map, ext_pkgs, local_funcs, local_structs)
+            fd_ct := dg_foreign_val_desc(arg_ct, cur_pkg, ext_pkgs)
+            if len(fd_ct) > 0 {
+                push(mut errs, "line " + i64_to_str(e.line) + ": cannot hold a value of " + fd_ct + " outside its realm (use a pointer)")
+            }
+        }
+        if !is_nil(e.x) && e.x.kind == 1 {
+            if e.x.name == "new" && len(e.args) == 1 && !is_nil(e.args[0]) && !is_nil(e.args[0].ty) {
+                nt := dg_qualify_imports(e.args[0].ty, imports_map, 0)
+                fd_n := dg_foreign_val_desc(nt, cur_pkg, ext_pkgs)
+                if len(fd_n) > 0 {
+                    push(mut errs, "line " + i64_to_str(e.line) + ": cannot hold a value of " + fd_n + " outside its realm (use a pointer)")
+                }
+            } else if e.x.name == "make" && len(e.args) >= 2 && !is_nil(e.args[0]) && !is_nil(e.args[0].ty) {
+                mt := dg_qualify_imports(e.args[0].ty, imports_map, 0)
+                if mt.kind == 2 && !is_nil(mt.elem) {
+                    fd_m := dg_foreign_val_desc(mt.elem, cur_pkg, ext_pkgs)
+                    if len(fd_m) > 0 {
+                        push(mut errs, "line " + i64_to_str(e.line) + ": cannot hold a value of " + fd_m + " outside its realm (use a pointer)")
+                    }
+                }
+            } else if (e.x.name == "copy" || e.x.name == "append") && len(e.args) >= 1 {
+                st0 := dg_infer_type(e.args[0], locals, imports_map, ext_pkgs, local_funcs, local_structs)
+                if !is_nil(st0) && st0.kind == 2 && !is_nil(st0.elem) {
+                    fd_c := dg_foreign_val_desc(st0.elem, cur_pkg, ext_pkgs)
+                    if len(fd_c) > 0 {
+                        push(mut errs, "line " + i64_to_str(e.line) + ": cannot hold a value of " + fd_c + " outside its realm (use a pointer)")
+                    }
+                }
+            }
+        }
+        var i i64 = 0
+        for i < len(e.args) {
+            dg_check_expr_val(e.args[i], cur_pkg, locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+            i++
+        }
+        return 0
+    }
+    if e.kind == 13 {
+        var i i64 = 0
+        for i < len(e.args) {
+            dg_check_expr_val(e.args[i], cur_pkg, locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+            i++
+        }
+    }
+    if e.kind == 14 {
+        var sub_locals Map[str, Ref[GnoType]] = make(Map[str, Ref[GnoType]])
+        ks := map_keys(locals)
+        var k i64 = 0
+        for k < len(ks) {
+            map_set(mut sub_locals, ks[k], map_get(locals, ks[k]))
+            k++
+        }
+        var p i64 = 0
+        for p < len(e.fn_params) {
+            fp := e.fn_params[p]
+            if len(fp.name) > 0 {
+                map_set(mut sub_locals, fp.name, dg_qualify_imports(fp.ty, imports_map, 0))
+            }
+            p++
+        }
+        dg_check_stmts(e.body, cur_pkg, 0, mut sub_locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+    }
+    return 0
+}
+
+func dg_check_stmts(
+    stmts []Ref[GnoStmt],
+    cur_pkg str,
+    is_v3 i64,
+    mut locals Map[str, Ref[GnoType]],
+    imports_map Map[str, str],
+    ext_pkgs Map[str, Ref[GnoPkg]],
+    local_funcs Map[str, Ref[GnoFuncDecl]],
+    local_structs Map[str, Ref[GnoStructDecl]],
+    mut errs []str
+) i64 {
+    var i i64 = 0
+    for i < len(stmts) {
+        st := stmts[i]
+        if is_nil(st) {
+            i++
+            continue
+        }
+        switch st.kind {
+        case 1:
+            dg_check_stmts(st.body, cur_pkg, is_v3, mut locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+        case 2, 14:
+            if !is_nil(st.ty) {
+                qlt := dg_qualify_imports(st.ty, imports_map, 0)
+                fd_lv := dg_foreign_val_desc(qlt, cur_pkg, ext_pkgs)
+                if len(fd_lv) > 0 {
+                    push(mut errs, "line " + i64_to_str(st.line) + ": cannot hold a value of " + fd_lv + " outside its realm (use a pointer)")
+                }
+            }
+            var k i64 = 0
+            for k < len(st.names) {
+                if is_v3 == 1 && st.names[k] == "scoped" {
+                    push(mut errs, "line " + i64_to_str(st.line) + ": `scoped` is a gno 0.10 type qualifier: it cannot be used as a name")
+                }
+                var vt Ref[GnoType] = nil
+                if !is_nil(st.ty) {
+                    vt = dg_qualify_imports(st.ty, imports_map, 0)
+                }
+                if k < len(st.rhs) {
+                    dg_check_expr_val(st.rhs[k], cur_pkg, locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+                    if is_nil(vt) {
+                        vt = dg_infer_type(st.rhs[k], locals, imports_map, ext_pkgs, local_funcs, local_structs)
+                    }
+                }
+                if !is_nil(vt) && st.names[k] != "_" {
+                    map_set(mut locals, st.names[k], vt)
+                }
+                k++
+            }
+        case 3:
+            var k i64 = 0
+            for k < len(st.rhs) {
+                dg_check_expr_val(st.rhs[k], cur_pkg, locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+                k++
+            }
+            if st.op == ":=" {
+                var j i64 = 0
+                for j < len(st.lhs) {
+                    lh := st.lhs[j]
+                    if !is_nil(lh) && lh.kind == 1 {
+                        if is_v3 == 1 && lh.name == "scoped" {
+                            push(mut errs, "line " + i64_to_str(lh.line) + ": `scoped` is a gno 0.10 type qualifier: it cannot be used as a name")
+                        }
+                        if lh.name != "_" && j < len(st.rhs) {
+                            rt := dg_infer_type(st.rhs[j], locals, imports_map, ext_pkgs, local_funcs, local_structs)
+                            if !is_nil(rt) {
+                                map_set(mut locals, lh.name, rt)
+                                if rt.kind == 2 && !is_nil(rt.elem) {
+                                    fd_sl := dg_foreign_val_desc(rt.elem, cur_pkg, ext_pkgs)
+                                    if len(fd_sl) > 0 {
+                                        push(mut errs, "line " + i64_to_str(lh.line) + ": cannot hold a value of " + fd_sl + " outside its realm (use a pointer)")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    j++
+                }
+            } else if st.op == "=" {
+                var j i64 = 0
+                for j < len(st.lhs) {
+                    lh := st.lhs[j]
+                    if !is_nil(lh) && lh.kind == 1 && lh.name != "_" {
+                        dg_check_expr_val(lh, cur_pkg, locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+                    }
+                    j++
+                }
+            }
+        case 4:
+            dg_check_expr_val(st.expr, cur_pkg, locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+        case 5:
+            var k i64 = 0
+            for k < len(st.rhs) {
+                dg_check_expr_val(st.rhs[k], cur_pkg, locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+                k++
+            }
+        case 6:
+            if !is_nil(st.init_stmt) {
+                var sl []Ref[GnoStmt] = make([]Ref[GnoStmt], 0)
+                push(mut sl, st.init_stmt)
+                dg_check_stmts(sl, cur_pkg, is_v3, mut locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+            }
+            dg_check_stmts(st.body, cur_pkg, is_v3, mut locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+            if !is_nil(st.else_stmt) {
+                var el []Ref[GnoStmt] = make([]Ref[GnoStmt], 0)
+                push(mut el, st.else_stmt)
+                dg_check_stmts(el, cur_pkg, is_v3, mut locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+            }
+        case 7:
+            dg_check_stmts(st.body, cur_pkg, is_v3, mut locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+        case 8:
+            // `for _, v = range fvx.Sl` copies each element if value var is present and != `_`
+            rt := dg_infer_type(st.expr, locals, imports_map, ext_pkgs, local_funcs, local_structs)
+            var has_val_var i64 = 0
+            if len(st.names) >= 2 && st.names[1] != "_" {
+                has_val_var = 1
+            } else if len(st.lhs) >= 2 && !is_nil(st.lhs[1]) && !(st.lhs[1].kind == 1 && st.lhs[1].name == "_") {
+                has_val_var = 1
+            }
+            if has_val_var == 1 && !is_nil(rt) && (rt.kind == 2 || rt.kind == 3 || rt.kind == 4) && !is_nil(rt.elem) {
+                fdesc := dg_foreign_val_desc(rt.elem, cur_pkg, ext_pkgs)
+                if len(fdesc) > 0 {
+                    push(mut errs, "line " + i64_to_str(st.line) + ": cannot hold a value of " + fdesc + " outside its realm (use a pointer)")
+                }
+            }
+            dg_check_stmts(st.body, cur_pkg, is_v3, mut locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+        case 9:
+            var ci9 i64 = 0
+            for ci9 < len(st.cases) {
+                cc := st.cases[ci9]
+                if len(st.name) > 0 {
+                    var li9 i64 = 0
+                    for li9 < len(cc.lhs) {
+                        ce := cc.lhs[li9]
+                        if !is_nil(ce) {
+                            var cty Ref[GnoType] = nil
+                            if ce.kind == 16 && !is_nil(ce.ty) {
+                                cty = dg_qualify_imports(ce.ty, imports_map, 0)
+                            } else if ce.kind == 10 && !is_nil(ce.x) && ce.x.kind == 1 && map_has(imports_map, ce.x.name) == 1 {
+                                cty = new_type_named(map_get(imports_map, ce.x.name), ce.name)
+                            }
+                            fd_sw := dg_foreign_val_desc(cty, cur_pkg, ext_pkgs)
+                            if len(fd_sw) > 0 {
+                                push(mut errs, "line " + i64_to_str(ce.line) + ": cannot hold a value of " + fd_sw + " outside its realm (use a pointer)")
+                            }
+                        }
+                        li9++
+                    }
+                }
+                dg_check_stmts(cc.body, cur_pkg, is_v3, mut locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+                ci9++
+            }
+        default:
+            _ = 0
+        }
+        i++
+    }
+    return 0
+}
+
+func check_v3_deploy_gate(f Ref[GnoFile], ext_pkgs Map[str, Ref[GnoPkg]]) []str {
+    var errs []str = make([]str, 0)
+    if is_nil(f) {
+        return errs
+    }
+    var is_v3 i64 = 0
+    if f.gno_version == "0.10" {
+        is_v3 = 1
+    }
+    var cur_pkg str = f.pkgpath
+    if len(cur_pkg) == 0 {
+        cur_pkg = f.pkg_name
+    }
+    var imports_map Map[str, str] = make(Map[str, str])
+    var ii i64 = 0
+    for ii < len(f.imports) {
+        imp := f.imports[ii]
+        var alias str = imp.alias
+        if len(alias) == 0 {
+            alias = import_default_alias(imp.path)
+        }
+        map_set(mut imports_map, alias, imp.path)
+        ii++
+    }
+    var local_funcs Map[str, Ref[GnoFuncDecl]] = make(Map[str, Ref[GnoFuncDecl]])
+    var local_structs Map[str, Ref[GnoStructDecl]] = make(Map[str, Ref[GnoStructDecl]])
+    var si i64 = 0
+    for si < len(f.structs) {
+        sd := f.structs[si]
+        map_set(mut local_structs, sd.name, sd)
+        if is_v3 == 1 {
+            if sd.name == "scoped" {
+                push(mut errs, "line " + i64_to_str(sd.line) + ": `scoped` is a gno 0.10 type qualifier: it cannot be used as a name")
+            }
+            var fi i64 = 0
+            for fi < len(sd.fields) {
+                if sd.fields[fi].name == "scoped" {
+                    var fln i64 = sd.fields[fi].line
+                    if fln == 0 { fln = sd.line + 1 }
+                    push(mut errs, "line " + i64_to_str(fln) + ": `scoped` is a gno 0.10 type qualifier: it cannot be used as a name")
+                }
+                fi++
+            }
+        }
+        var fi_dg i64 = 0
+        for fi_dg < len(sd.fields) {
+            fld := sd.fields[fi_dg]
+            if !is_nil(fld.ty) {
+                var qft Ref[GnoType] = fld.ty
+                if fld.ty.kind == 0 && len(fld.ty.pkg) > 0 && map_has(imports_map, fld.ty.pkg) == 1 {
+                    qft = new_type_named(map_get(imports_map, fld.ty.pkg), fld.ty.name)
+                } else if (fld.ty.kind == 2 || fld.ty.kind == 3) && !is_nil(fld.ty.elem) && fld.ty.elem.kind == 0 && len(fld.ty.elem.pkg) > 0 && map_has(imports_map, fld.ty.elem.pkg) == 1 {
+                    qft = new_type_named(map_get(imports_map, fld.ty.elem.pkg), fld.ty.elem.name)
+                }
+                fd_sf := dg_foreign_val_desc(qft, cur_pkg, ext_pkgs)
+                if len(fd_sf) > 0 {
+                    var fln2 i64 = fld.line
+                    if fln2 <= 0 { fln2 = sd.line + 1 }
+                    push(mut errs, "line " + i64_to_str(fln2) + ": cannot hold a value of " + fd_sf + " outside its realm (use a pointer)")
+                }
+            }
+            fi_dg++
+        }
+        si++
+    }
+    var pkg_var_locals Map[str, Ref[GnoType]] = make(Map[str, Ref[GnoType]])
+    var vi_dg i64 = 0
+    for vi_dg < len(f.vars) {
+        vdg := f.vars[vi_dg]
+        if !is_nil(vdg.ty) {
+            var qvt Ref[GnoType] = vdg.ty
+            if vdg.ty.kind == 0 && len(vdg.ty.pkg) > 0 && map_has(imports_map, vdg.ty.pkg) == 1 {
+                qvt = new_type_named(map_get(imports_map, vdg.ty.pkg), vdg.ty.name)
+            } else if (vdg.ty.kind == 2 || vdg.ty.kind == 3) && !is_nil(vdg.ty.elem) && vdg.ty.elem.kind == 0 && len(vdg.ty.elem.pkg) > 0 && map_has(imports_map, vdg.ty.elem.pkg) == 1 {
+                qvt = new_type_named(map_get(imports_map, vdg.ty.elem.pkg), vdg.ty.elem.name)
+            }
+            fd_vf := dg_foreign_val_desc(qvt, cur_pkg, ext_pkgs)
+            if len(fd_vf) > 0 {
+                push(mut errs, "line " + i64_to_str(vdg.line) + ": cannot hold a value of " + fd_vf + " outside its realm (use a pointer)")
+            }
+            map_set(mut pkg_var_locals, vdg.name, dg_qualify_imports(vdg.ty, imports_map, 0))
+        }
+        if !is_nil(vdg.init) {
+            dg_check_expr_val(vdg.init, cur_pkg, pkg_var_locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+        }
+        vi_dg++
+    }
+    var ti_dg i64 = 0
+    for ti_dg < len(f.types) {
+        tdg := f.types[ti_dg]
+        if tdg.is_alias == 0 && !is_nil(tdg.ty) {
+            qtt := dg_qualify_imports(tdg.ty, imports_map, 0)
+            fd_tf := dg_foreign_val_desc(qtt, cur_pkg, ext_pkgs)
+            if len(fd_tf) > 0 {
+                push(mut errs, "line " + i64_to_str(tdg.line) + ": cannot hold a value of " + fd_tf + " outside its realm (use a pointer)")
+            }
+        }
+        ti_dg++
+    }
+    if is_v3 == 1 {
+        var ti i64 = 0
+        for ti < len(f.types) {
+            if f.types[ti].name == "scoped" {
+                push(mut errs, "line " + i64_to_str(f.types[ti].line) + ": `scoped` is a gno 0.10 type qualifier: it cannot be used as a name")
+            }
+            ti++
+        }
+        var vi i64 = 0
+        for vi < len(f.vars) {
+            if f.vars[vi].name == "scoped" {
+                push(mut errs, "line " + i64_to_str(f.vars[vi].line) + ": `scoped` is a gno 0.10 type qualifier: it cannot be used as a name")
+            }
+            vi++
+        }
+    }
+    var fi i64 = 0
+    for fi < len(f.funcs) {
+        fn := f.funcs[fi]
+        if fn.has_recv == 0 {
+            map_set(mut local_funcs, fn.name, fn)
+        }
+        if is_v3 == 1 && fn.name == "scoped" {
+            push(mut errs, "line " + i64_to_str(fn.line) + ": `scoped` is a gno 0.10 type qualifier: it cannot be used as a name")
+        }
+        var fpi_dg i64 = 0
+        for fpi_dg < len(fn.params) {
+            qpt := dg_qualify_imports(fn.params[fpi_dg].ty, imports_map, 0)
+            fd_fp := dg_foreign_val_desc(qpt, cur_pkg, ext_pkgs)
+            if len(fd_fp) > 0 {
+                push(mut errs, "line " + i64_to_str(fn.params[fpi_dg].line) + ": cannot hold a value of " + fd_fp + " outside its realm (use a pointer)")
+            }
+            fpi_dg++
+        }
+        var fri_dg i64 = 0
+        for fri_dg < len(fn.rets) {
+            qrt := dg_qualify_imports(fn.rets[fri_dg].ty, imports_map, 0)
+            fd_fr := dg_foreign_val_desc(qrt, cur_pkg, ext_pkgs)
+            if len(fd_fr) > 0 {
+                var rln i64 = fn.rets[fri_dg].line
+                if rln <= 0 { rln = fn.line }
+                push(mut errs, "line " + i64_to_str(rln) + ": cannot hold a value of " + fd_fr + " outside its realm (use a pointer)")
+            }
+            fri_dg++
+        }
+        fi++
+    }
+    var f2 i64 = 0
+    for f2 < len(f.funcs) {
+        fn := f.funcs[f2]
+        if fn.has_body == 1 {
+            var locals Map[str, Ref[GnoType]] = make(Map[str, Ref[GnoType]])
+            var pi i64 = 0
+            for pi < len(fn.params) {
+                pr := fn.params[pi]
+                if is_v3 == 1 && pr.name == "scoped" {
+                    push(mut errs, "line " + i64_to_str(pr.line) + ": `scoped` is a gno 0.10 type qualifier: it cannot be used as a name")
+                }
+                if len(pr.name) > 0 {
+                    map_set(mut locals, pr.name, pr.ty)
+                }
+                pi++
+            }
+            dg_check_stmts(fn.body, cur_pkg, is_v3, mut locals, imports_map, ext_pkgs, local_funcs, local_structs, mut errs)
+        }
+        f2++
+    }
+    dg_check_cur_realm_rules(f, mut errs)
+    return errs
+}
+
+func dg_type_holds_realm(f Ref[GnoFile], ty Ref[GnoType], depth i64) i64 {
+    if is_nil(ty) || depth > 12 { return 0 }
+    if ty.kind == 0 {
+        if len(ty.pkg) == 0 && ty.name == "realm" { return 1 }
+        if len(ty.pkg) == 0 {
+            var i i64 = 0
+            for i < len(f.types) {
+                if f.types[i].name == ty.name {
+                    return dg_type_holds_realm(f, f.types[i].ty, depth + 1)
+                }
+                i++
+            }
+            var j i64 = 0
+            for j < len(f.structs) {
+                if f.structs[j].name == ty.name {
+                    var fk i64 = 0
+                    for fk < len(f.structs[j].fields) {
+                        if dg_type_holds_realm(f, f.structs[j].fields[fk].ty, depth + 1) == 1 { return 1 }
+                        fk++
+                    }
+                    return 0
+                }
+                j++
+            }
+        }
+        return 0
+    }
+    if ty.kind == 1 || ty.kind == 2 || ty.kind == 3 || ty.kind == 8 {
+        return dg_type_holds_realm(f, ty.elem, depth + 1)
+    }
+    if ty.kind == 4 {
+        if dg_type_holds_realm(f, ty.key_ty, depth + 1) == 1 { return 1 }
+        return dg_type_holds_realm(f, ty.elem, depth + 1)
+    }
+    if ty.kind == 6 || ty.kind == 7 {
+        var i i64 = 0
+        for i < len(ty.fields) {
+            if dg_type_holds_realm(f, ty.fields[i].ty, depth + 1) == 1 { return 1 }
+            i++
+        }
+    }
+    return 0
+}
+
+func dg_is_realm_type(f Ref[GnoFile], ty Ref[GnoType], depth i64) i64 {
+    if is_nil(ty) || depth > 8 { return 0 }
+    if ty.kind == 0 && len(ty.pkg) == 0 {
+        if ty.name == "realm" { return 1 }
+        if !is_nil(f) {
+            var ti i64 = 0
+            for ti < len(f.types) {
+                if f.types[ti].name == ty.name && f.types[ti].is_alias == 1 {
+                    return dg_is_realm_type(f, f.types[ti].ty, depth + 1)
+                }
+                ti++
+            }
+        }
+    }
+    return 0
+}
+
+func dg_fmt_realm_ty(f Ref[GnoFile], ty Ref[GnoType], depth i64) str {
+    if is_nil(ty) || depth > 8 { return ".uverse.realm" }
+    if ty.kind == 0 {
+        if len(ty.pkg) == 0 && ty.name == "realm" {
+            return ".uverse.realm"
+        }
+        if len(ty.pkg) > 0 {
+            return ty.pkg + "." + ty.name
+        }
+        if !is_nil(f) {
+            var ti i64 = 0
+            for ti < len(f.types) {
+                if f.types[ti].name == ty.name && f.types[ti].is_alias == 1 {
+                    return dg_fmt_realm_ty(f, f.types[ti].ty, depth + 1)
+                }
+                ti++
+            }
+            var pp str = f.pkgpath
+            if len(pp) == 0 { pp = f.pkg_name }
+            if len(pp) > 0 && ty.name != "int" && ty.name != "string" && ty.name != "bool" && ty.name != "byte" && ty.name != "rune" && ty.name != "error" && ty.name != "any" {
+                return pp + "." + ty.name
+            }
+        }
+        return ty.name
+    }
+    if ty.kind == 1 { return "*" + dg_fmt_realm_ty(f, ty.elem, depth + 1) }
+    if ty.kind == 2 { return "[]" + dg_fmt_realm_ty(f, ty.elem, depth + 1) }
+    if ty.kind == 3 { return "[" + i64_to_str(ty.arr_len) + "]" + dg_fmt_realm_ty(f, ty.elem, depth + 1) }
+    if ty.kind == 4 { return "map[" + dg_fmt_realm_ty(f, ty.key_ty, depth + 1) + "]" + dg_fmt_realm_ty(f, ty.elem, depth + 1) }
+    if ty.kind == 6 {
+        var s str = "struct{"
+        var fi i64 = 0
+        for fi < len(ty.fields) {
+            if fi > 0 { s = s + ";" }
+            if len(ty.fields[fi].name) > 0 {
+                s = s + ty.fields[fi].name + " " + dg_fmt_realm_ty(f, ty.fields[fi].ty, depth + 1)
+            } else {
+                s = s + dg_fmt_realm_ty(f, ty.fields[fi].ty, depth + 1)
+            }
+            fi++
+        }
+        return s + "}"
+    }
+    return type_to_str(ty)
+}
+
+func dg_check_cur_realm_params(f Ref[GnoFile], params []Ref[GnoParam], line i64, mut errs []str) i64 {
+    if len(params) > 0 && dg_is_realm_type(f, params[0].ty, 0) == 1 {
+        if len(params[0].name) > 0 && params[0].name != "cur" && params[0].name != "_" {
+            push(mut errs, "line " + i64_to_str(line) + ": a crossing function's first realm argument must have name `cur`")
+        }
+    }
+    var pi i64 = 1
+    for pi < len(params) {
+        if params[pi].name == "cur" && dg_is_realm_type(f, params[pi].ty, 0) == 1 {
+            var pln i64 = params[pi].line
+            if pln <= 0 { pln = line }
+            push(mut errs, "line " + i64_to_str(pln) + ": only the first realm type argument of a crossing function may have name `cur`")
+        }
+        pi++
+    }
+    return 0
+}
+
+func dg_check_cur_realm_type(f Ref[GnoFile], ty Ref[GnoType], line i64, mut errs []str) i64 {
+    if is_nil(ty) { return 0 }
+    if ty.kind == 5 {
+        dg_check_cur_realm_params(f, ty.fn_params, line, mut errs)
+    }
+    return 0
+}
+
+func dg_check_cur_realm_expr(f Ref[GnoFile], e Ref[GnoExpr], crossing_fns Map[str, i64], all_local_fns Map[str, i64], cur_shadowed i64, allow_cross i64, mut errs []str) i64 {
+    if is_nil(e) { return 0 }
+    if e.kind == 14 {
+        dg_check_cur_realm_params(f, e.fn_params, e.line, mut errs)
+        var ri i64 = 0
+        for ri < len(e.fn_rets) {
+            if dg_type_holds_realm(f, e.fn_rets[ri].ty, 0) == 1 {
+                push(mut errs, "line " + i64_to_str(e.line) + ": a function literal's result cannot hold a realm value: " + dg_fmt_realm_ty(f, e.fn_rets[ri].ty, 0))
+                break
+            }
+            ri++
+        }
+        var inner_shad i64 = cur_shadowed
+        var inner_cross i64 = 0
+        if len(e.fn_params) > 0 && e.fn_params[0].name == "cur" && dg_is_realm_type(f, e.fn_params[0].ty, 0) == 1 {
+            inner_shad = 0
+            inner_cross = 1
+        }
+        dg_check_cur_realm_stmts(f, e.body, crossing_fns, all_local_fns, inner_shad, inner_cross, mut errs)
+        return 0
+    }
+    if e.kind == 17 {
+        if allow_cross == 0 {
+            push(mut errs, "line " + i64_to_str(e.line) + ": cross(rlm) can only be used as the first argument to a crossing-function call")
+        } else if !is_nil(e.x) && e.x.kind != 1 {
+            push(mut errs, "line " + i64_to_str(e.line) + ": cross argument must be a bare realm-typed identifier (a name, not an expression)")
+        } else if cur_shadowed == 1 && !is_nil(e.x) && e.x.kind == 1 && e.x.name == "cur" {
+            push(mut errs, "line " + i64_to_str(e.line) + ": only the `cur` argument of a containing crossing function maybe passed by cross-call")
+        }
+        dg_check_cur_realm_expr(f, e.x, crossing_fns, all_local_fns, cur_shadowed, 0, mut errs)
+        return 0
+    }
+    if e.kind == 9 {
+        if cur_shadowed == 1 && len(e.args) > 0 && !is_nil(e.args[0]) {
+            var is_cur_arg i64 = 0
+            if e.args[0].kind == 1 && e.args[0].name == "cur" { is_cur_arg = 1 }
+            if e.args[0].kind == 17 && !is_nil(e.args[0].x) && e.args[0].x.kind == 1 && e.args[0].x.name == "cur" { is_cur_arg = 1 }
+            if is_cur_arg == 1 && !is_nil(e.x) && e.x.kind == 1 && map_has(crossing_fns, e.x.name) == 1 {
+                push(mut errs, "line " + i64_to_str(e.line) + ": only the `cur` argument of a containing crossing function maybe passed by cross-call")
+            }
+        }
+        dg_check_cur_realm_expr(f, e.x, crossing_fns, all_local_fns, cur_shadowed, 0, mut errs)
+        var arg0_allow i64 = 1
+        if !is_nil(e.x) && e.x.kind == 1 && map_has(all_local_fns, e.x.name) == 1 && map_has(crossing_fns, e.x.name) == 0 {
+            arg0_allow = 0
+        }
+        var ai9 i64 = 0
+        for ai9 < len(e.args) {
+            var ac9 i64 = 0
+            if ai9 == 0 { ac9 = arg0_allow }
+            dg_check_cur_realm_expr(f, e.args[ai9], crossing_fns, all_local_fns, cur_shadowed, ac9, mut errs)
+            ai9++
+        }
+        return 0
+    }
+    dg_check_cur_realm_expr(f, e.x, crossing_fns, all_local_fns, cur_shadowed, 0, mut errs)
+    dg_check_cur_realm_expr(f, e.y, crossing_fns, all_local_fns, cur_shadowed, 0, mut errs)
+    dg_check_cur_realm_expr(f, e.z, crossing_fns, all_local_fns, cur_shadowed, 0, mut errs)
+    var i i64 = 0
+    for i < len(e.args) {
+        dg_check_cur_realm_expr(f, e.args[i], crossing_fns, all_local_fns, cur_shadowed, 0, mut errs)
+        i++
+    }
+    var k i64 = 0
+    for k < len(e.key_exprs) {
+        dg_check_cur_realm_expr(f, e.key_exprs[k], crossing_fns, all_local_fns, cur_shadowed, 0, mut errs)
+        k++
+    }
+    return 0
+}
+
+func dg_check_cur_realm_stmts(f Ref[GnoFile], stmts []Ref[GnoStmt], crossing_fns Map[str, i64], all_local_fns Map[str, i64], cur_shadowed_in i64, in_crossing_fn i64, mut errs []str) i64 {
+    var cur_shad i64 = cur_shadowed_in
+    var i i64 = 0
+    for i < len(stmts) {
+        st := stmts[i]
+        if is_nil(st) {
+            i++
+            continue
+        }
+        if st.kind == 11 && !is_nil(st.expr) && st.expr.kind == 9 && len(st.expr.args) > 0 && !is_nil(st.expr.args[0]) && st.expr.args[0].kind == 17 {
+            push(mut errs, "line " + i64_to_str(st.line) + ": crossing call `cross(rlm)` cannot be deferred directly — the deferred-call dispatch path doesn't mint a fresh cur. Wrap in a closure: `defer func() { fn(cross(rlm), args...) }()`")
+        }
+        if st.kind == 2 && !is_nil(st.ty) {
+            dg_check_cur_realm_type(f, st.ty, st.line, mut errs)
+        }
+        dg_check_cur_realm_expr(f, st.expr, crossing_fns, all_local_fns, cur_shad, 0, mut errs)
+        dg_check_cur_realm_expr(f, st.cond, crossing_fns, all_local_fns, cur_shad, 0, mut errs)
+        var ri i64 = 0
+        for ri < len(st.rhs) {
+            dg_check_cur_realm_expr(f, st.rhs[ri], crossing_fns, all_local_fns, cur_shad, 0, mut errs)
+            ri++
+        }
+        var li i64 = 0
+        for li < len(st.lhs) {
+            dg_check_cur_realm_expr(f, st.lhs[li], crossing_fns, all_local_fns, cur_shad, 0, mut errs)
+            li++
+        }
+        if st.kind == 1 || st.kind == 2 {
+            var ni i64 = 0
+            for ni < len(st.names) {
+                if st.names[ni] == "cur" { cur_shad = 1 }
+                ni++
+            }
+        } else if st.kind == 3 && st.op == ":=" {
+            var lj i64 = 0
+            for lj < len(st.lhs) {
+                if !is_nil(st.lhs[lj]) && st.lhs[lj].kind == 1 && st.lhs[lj].name == "cur" { cur_shad = 1 }
+                lj++
+            }
+        }
+        if st.kind == 6 || st.kind == 7 {
+            var block_shad i64 = cur_shad
+            if !is_nil(st.init_stmt) {
+                var sl []Ref[GnoStmt] = make([]Ref[GnoStmt], 1)
+                sl[0] = st.init_stmt
+                dg_check_cur_realm_stmts(f, sl, crossing_fns, all_local_fns, block_shad, in_crossing_fn, mut errs)
+                if st.init_stmt.kind == 3 && st.init_stmt.op == ":=" {
+                    var il i64 = 0
+                    for il < len(st.init_stmt.lhs) {
+                        if !is_nil(st.init_stmt.lhs[il]) && st.init_stmt.lhs[il].kind == 1 && st.init_stmt.lhs[il].name == "cur" { block_shad = 1 }
+                        il++
+                    }
+                }
+            }
+            dg_check_cur_realm_stmts(f, st.body, crossing_fns, all_local_fns, block_shad, in_crossing_fn, mut errs)
+            if !is_nil(st.else_stmt) {
+                var el []Ref[GnoStmt] = make([]Ref[GnoStmt], 1)
+                el[0] = st.else_stmt
+                dg_check_cur_realm_stmts(f, el, crossing_fns, all_local_fns, block_shad, in_crossing_fn, mut errs)
+            }
+            if !is_nil(st.post_stmt) {
+                var pl []Ref[GnoStmt] = make([]Ref[GnoStmt], 1)
+                pl[0] = st.post_stmt
+                dg_check_cur_realm_stmts(f, pl, crossing_fns, all_local_fns, block_shad, in_crossing_fn, mut errs)
+            }
+        } else if st.kind == 8 {
+            var r_shad i64 = cur_shad
+            if st.op == ":=" {
+                var rni i64 = 0
+                for rni < len(st.names) {
+                    if st.names[rni] == "cur" { r_shad = 1 }
+                    rni++
+                }
+                var rli i64 = 0
+                for rli < len(st.lhs) {
+                    if !is_nil(st.lhs[rli]) && st.lhs[rli].kind == 1 && st.lhs[rli].name == "cur" { r_shad = 1 }
+                    rli++
+                }
+            } else if st.op == "=" && in_crossing_fn == 1 && cur_shad == 0 {
+                var r_assign_cur i64 = 0
+                var rni2 i64 = 0
+                for rni2 < len(st.names) {
+                    if st.names[rni2] == "cur" { r_assign_cur = 1 }
+                    rni2++
+                }
+                var rli2 i64 = 0
+                for rli2 < len(st.lhs) {
+                    if !is_nil(st.lhs[rli2]) && st.lhs[rli2].kind == 1 && st.lhs[rli2].name == "cur" { r_assign_cur = 1 }
+                    rli2++
+                }
+                if r_assign_cur == 1 {
+                    push(mut errs, "line " + i64_to_str(st.line) + ": cannot assign to a realm-typed `cur` in a range clause: it names the realm this frame is executing as, and that binding is fixed for the life of the frame")
+                }
+            }
+            dg_check_cur_realm_stmts(f, st.body, crossing_fns, all_local_fns, r_shad, in_crossing_fn, mut errs)
+        } else {
+            if len(st.body) > 0 {
+                dg_check_cur_realm_stmts(f, st.body, crossing_fns, all_local_fns, cur_shad, in_crossing_fn, mut errs)
+            }
+            if len(st.cases) > 0 {
+                dg_check_cur_realm_stmts(f, st.cases, crossing_fns, all_local_fns, cur_shad, in_crossing_fn, mut errs)
+            }
+        }
+        i++
+    }
+    return 0
+}
+
+func dg_check_cur_realm_rules(f Ref[GnoFile], mut errs []str) i64 {
+    var crossing_fns Map[str, i64] = make(Map[str, i64])
+    var all_local_fns Map[str, i64] = make(Map[str, i64])
+    var fi0 i64 = 0
+    for fi0 < len(f.funcs) {
+        fn0 := f.funcs[fi0]
+        if fn0.has_recv == 0 && len(fn0.name) > 0 {
+            map_set(mut all_local_fns, fn0.name, 1)
+        }
+        if fn0.has_recv == 0 && len(fn0.params) > 0 && fn0.params[0].name == "cur" && dg_is_realm_type(f, fn0.params[0].ty, 0) == 1 {
+            map_set(mut crossing_fns, fn0.name, 1)
+        }
+        dg_check_cur_realm_params(f, fn0.params, fn0.line, mut errs)
+        fi0++
+    }
+    var vi i64 = 0
+    for vi < len(f.vars) {
+        if !is_nil(f.vars[vi].ty) {
+            dg_check_cur_realm_type(f, f.vars[vi].ty, f.vars[vi].line, mut errs)
+        }
+        if !is_nil(f.vars[vi].init) {
+            dg_check_cur_realm_expr(f, f.vars[vi].init, crossing_fns, all_local_fns, 0, 0, mut errs)
+        }
+        vi++
+    }
+    var ti i64 = 0
+    for ti < len(f.types) {
+        if !is_nil(f.types[ti].ty) {
+            dg_check_cur_realm_type(f, f.types[ti].ty, f.types[ti].line, mut errs)
+        }
+        ti++
+    }
+    var fi i64 = 0
+    for fi < len(f.funcs) {
+        if f.funcs[fi].has_body == 1 {
+            var is_cf i64 = 0
+            if len(f.funcs[fi].params) > 0 && f.funcs[fi].params[0].name == "cur" && dg_is_realm_type(f, f.funcs[fi].params[0].ty, 0) == 1 {
+                is_cf = 1
+            }
+            dg_check_cur_realm_stmts(f, f.funcs[fi].body, crossing_fns, all_local_fns, 0, is_cf, mut errs)
+        }
+        fi++
+    }
+    return 0
+}

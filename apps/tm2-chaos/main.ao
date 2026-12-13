@@ -1,0 +1,780 @@
+package main
+
+import "../../packages/tm2/pkg/amino"
+import "../../packages/tm2/pkg/crypto"
+import "../../packages/tm2/pkg/crypto/merkle"
+import "../../packages/tm2/pkg/bft/abci"
+import "../../packages/tm2/pkg/bft/blockchain"
+import "../../packages/tm2/pkg/bft/blockstore"
+import "../../packages/tm2/pkg/bft/consensus"
+import "../../packages/tm2/pkg/bft/privval"
+import "../../packages/tm2/pkg/bft/state"
+import "../../packages/tm2/pkg/bft/types"
+import "../../packages/tm2/pkg/bft/wal"
+
+// Chaos test for the Aion tm2 consensus (packages/tm2/pkg/bft/consensus) under `aionc sim`.
+// 4 validators in one fiber; every message crosses the simulated network (drops, delays).
+// Checks: agreement (no two honest validators commit different blocks at one height),
+// and liveness (every honest validator reaches --heights before --max-ms virtual time).
+// Usage: aionc sim --seeds 1..200 --drop-bps 2000 apps/tm2-chaos/main.ao -- [--byz F] [--heights H] [--max-ms T] [--debug]
+
+const NV i64 = 4
+const MSG_PROPOSAL i64 = 1
+const MSG_VOTE i64 = 2
+const MSG_CATCHUP i64 = 3
+const CHAIN_ID str = "aion-chaos-1"
+const TO_PROPOSE i64 = 300
+const TO_DELTA i64 = 100
+const TO_PREVOTE i64 = 150
+const TO_PRECOMMIT i64 = 150
+const RESEND_MS i64 = 250
+
+type Node struct {
+    id           i64
+    byz          bool
+    cs           Ref[ConsensusState]
+    lfd          i64
+    hstep        i64
+    step_start   i64
+    wait_start   i64
+    own          []str
+    own_mask     []i64
+    blocks       []Block
+    pend         []str
+    voted        []str
+    last_resend  i64
+    catchup_sent []i64
+}
+
+type Msg struct {
+    kind   i64
+    from   i64
+    height i64
+    p1     []u8
+    p2     []u8
+}
+
+type World struct {
+    ports     []i64
+    committed []str
+    n_byz     i64
+    violation str
+    commits   i64
+    rounds    i64
+    nodes     []Ref[Node]
+    debug     bool
+    log       []str
+}
+
+func bool_s(b bool) str {
+    if b { return "true" }
+    return "false"
+}
+
+// ---------- wire format ----------
+
+func enc_msg(kind i64, from i64, height i64, p1 []u8, p2 []u8) str {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, kind)
+    _ = amino.encode_field_key(mut buf, 2, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, from)
+    _ = amino.encode_field_key(mut buf, 3, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, height)
+    _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, p1)
+    _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, p2)
+    return bytes_to_str(buf)
+}
+
+func dec_msg(raw str) (Msg, str) {
+    buf := str_to_bytes(raw)
+    var m Msg = Msg{kind: 0, from: -1, height: 0, p1: make([]u8, 0), p2: make([]u8, 0)}
+    var off i64 = 0
+    for off < len(buf) {
+        fnum, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return m, err }
+        off = off + hl
+        if tp == amino.TYP3_VARINT {
+            x, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return m, e }
+            off = off + n
+            if fnum == 1 { m.kind = x }
+            if fnum == 2 { m.from = x }
+            if fnum == 3 { m.height = x }
+        } else if tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return m, e }
+            off = off + n
+            if fnum == 4 { m.p1 = bs }
+            if fnum == 5 { m.p2 = bs }
+        } else {
+            return m, "bad field type"
+        }
+    }
+    return m, ""
+}
+
+func enc_proposal(p Proposal) []u8 {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, p.height)
+    _ = amino.encode_field_key(mut buf, 2, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, p.round)
+    _ = amino.encode_field_key(mut buf, 3, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, p.pol_round)
+    _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, blockchain.encode_block_id(p.block_id))
+    _ = amino.encode_field_key(mut buf, 5, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, p.timestamp_sec)
+    _ = amino.encode_field_key(mut buf, 6, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, p.signature)
+    return buf
+}
+
+func dec_proposal(buf []u8) (Proposal, str) {
+    var p Proposal = Proposal{height: 0, round: 0, pol_round: -1, block_id: types.zero_block_id(), timestamp_sec: 0, signature: make([]u8, 0)}
+    var off i64 = 0
+    for off < len(buf) {
+        fnum, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return p, err }
+        off = off + hl
+        if tp == amino.TYP3_VARINT {
+            x, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return p, e }
+            off = off + n
+            if fnum == 1 { p.height = x }
+            if fnum == 2 { p.round = x }
+            if fnum == 3 { p.pol_round = x }
+            if fnum == 5 { p.timestamp_sec = x }
+        } else if tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return p, e }
+            off = off + n
+            if fnum == 4 {
+                bid, be := blockchain.decode_block_id(bs)
+                if be != "" { return p, be }
+                p.block_id = bid
+            }
+            if fnum == 6 { p.signature = bs }
+        } else {
+            return p, "bad proposal field"
+        }
+    }
+    return p, ""
+}
+
+func short_hex(b []u8) str {
+    digits := "0123456789abcdef"
+    var out str = ""
+    var i i64 = 0
+    for i < len(b) && i < 6 {
+        x := i64(b[i])
+        out = out + str_slice(digits, x / 16, x / 16 + 1) + str_slice(digits, x % 16, x % 16 + 1)
+        i++
+    }
+    return out
+}
+
+// ---------- network ----------
+
+func send_to(net Net, mut w Ref[World], to i64, msg str) bool {
+    fd := net.connect("127.0.0.1", w.ports[to])
+    if fd >= 0 {
+        _ = net.write(fd, msg)
+        _ = net.close(fd)
+    }
+    return true
+}
+
+const ALL i64 = 15
+
+func has_bit(mask i64, j i64) bool {
+    var m i64 = mask
+    var k i64 = 0
+    for k < j {
+        m = m / 2
+        k++
+    }
+    return m % 2 == 1
+}
+
+// Recipients of cheater group k (0 = got block A, 1 = got block B): that half of the honest validators plus all cheaters.
+func group_mask(mut w Ref[World], k i64) i64 {
+    var mask i64 = 0
+    var bitv i64 = 1
+    var hidx i64 = 0
+    var j i64 = 0
+    for j < NV {
+        if j >= NV - w.n_byz {
+            mask = mask + bitv
+        } else {
+            if hidx % 2 == k { mask = mask + bitv }
+            hidx++
+        }
+        bitv = bitv * 2
+        j++
+    }
+    return mask
+}
+
+func broadcast(net Net, mut w Ref[World], from i64, msg str) bool {
+    return send_mask(net, mut w, from, msg, ALL)
+}
+
+func send_mask(net Net, mut w Ref[World], from i64, msg str, mask i64) bool {
+    var j i64 = 0
+    for j < NV {
+        if j != from && has_bit(mask, j) {
+            _ = send_to(net, mut w, j, msg)
+        }
+        j++
+    }
+    return true
+}
+
+func remember_own(mut nd Ref[Node], msg str, mask i64) bool {
+    var o []str = nd.own
+    push(mut o, msg)
+    nd.own = o
+    var om []i64 = nd.own_mask
+    push(mut om, mask)
+    nd.own_mask = om
+    return true
+}
+
+// ---------- consensus driving ----------
+
+func block_time(h i64, r i64) i64 {
+    return 1700000000 + h * 1000 + r
+}
+
+func make_txs(h i64, tag str) []Bytes {
+    var txs []Bytes = make([]Bytes, 0)
+    push(mut txs, merkle.bytes_str("tx-h" + i64_to_str(h) + tag))
+    return txs
+}
+
+func cache_block(mut nd Ref[Node], blk Block) bool {
+    bh := types.block_hash(blk)
+    var i i64 = 0
+    for i < len(nd.blocks) {
+        if crypto.bytes_eq_ct(types.block_hash(nd.blocks[i]), bh) {
+            return false
+        }
+        i++
+    }
+    var bs []Block = nd.blocks
+    push(mut bs, blk)
+    nd.blocks = bs
+    return true
+}
+
+func find_block(mut nd Ref[Node], hash []u8) (Block, bool) {
+    var i i64 = 0
+    for i < len(nd.blocks) {
+        if crypto.bytes_eq_ct(types.block_hash(nd.blocks[i]), hash) {
+            return nd.blocks[i], true
+        }
+        i++
+    }
+    return consensus.empty_block_val(), false
+}
+
+func raw_sign_vote(mut nd Ref[Node], v Vote) Vote {
+    sb, _ := types.vote_sign_bytes(CHAIN_ID, v)
+    sig, _ := crypto.ed25519_privkey_sign(nd.cs.priv_val.priv_key, sb)
+    var out Vote = v
+    out.signature = sig
+    return out
+}
+
+func raw_sign_proposal(mut nd Ref[Node], p Proposal) Proposal {
+    sb, _ := types.proposal_sign_bytes(CHAIN_ID, p)
+    sig, _ := crypto.ed25519_privkey_sign(nd.cs.priv_val.priv_key, sb)
+    var out Proposal = p
+    out.signature = sig
+    return out
+}
+
+// Byzantine: sign prevote + precommit for `bid` (once per block id per round), bypassing privval.
+func byz_vote_for(net Net, mut w Ref[World], mut nd Ref[Node], bid BlockID, h i64, r i64, mask i64) bool {
+    key := i64_to_str(r) + ":" + bytes_to_str(bid.hash)
+    var i i64 = 0
+    for i < len(nd.voted) {
+        if nd.voted[i] == key { return false }
+        i++
+    }
+    var vk []str = nd.voted
+    push(mut vk, key)
+    nd.voted = vk
+    vidx, _, _ := types.valset_get_by_address(nd.cs.state.validators, nd.cs.priv_val.address)
+    var t i64 = 0
+    for t < 2 {
+        var vt i64 = types.PREVOTE_TYPE
+        if t == 1 { vt = types.PRECOMMIT_TYPE }
+        raw := Vote{vote_type: vt, height: h, round: r, block_id: bid, timestamp_sec: block_time(h, r),
+            validator_address: nd.cs.priv_val.address, validator_index: vidx, signature: make([]u8, 0)}
+        sv := raw_sign_vote(mut nd, raw)
+        var cs Ref[ConsensusState] = nd.cs
+        _, _, _ = consensus.cs_add_vote(mut cs, sv)
+        msg := enc_msg(MSG_VOTE, nd.id, h, blockchain.encode_vote(sv), make([]u8, 0))
+        _ = send_mask(net, mut w, nd.id, msg, mask)
+        _ = remember_own(mut nd, msg, mask)
+        t++
+    }
+    return true
+}
+
+func start_round(net Net, mut w Ref[World], mut nd Ref[Node], r i64, now i64) bool {
+    var cs Ref[ConsensusState] = nd.cs
+    err := consensus.cs_enter_new_round(mut cs, r)
+    if err != "" { return false }
+    if r > 0 { w.rounds = w.rounds + 1 }
+    nd.hstep = 0
+    nd.step_start = now
+    nd.wait_start = -1
+    h := cs.height
+    if !nd.byz {
+        p, b, _, is_p, perr := consensus.cs_enter_propose(mut cs, r, make_txs(h, ""), block_time(h, r))
+        if perr == "" && is_p {
+            _ = cache_block(mut nd, b)
+            msg := enc_msg(MSG_PROPOSAL, nd.id, h, enc_proposal(p), blockchain.encode_block(b))
+            _ = broadcast(net, mut w, nd.id, msg)
+            _ = remember_own(mut nd, msg, ALL)
+        }
+    } else if consensus.cs_is_proposer(cs, r) {
+        // Equivocate: block A to half the honest validators, block B to the rest; both to byzantine peers.
+        var k i64 = 0
+        for k < 2 {
+            var tag str = "-A"
+            if k == 1 { tag = "-B" }
+            blk := state.state_make_block(cs.state, h, make_txs(h, tag), cs.last_commit, cs.priv_val.address, block_time(h, r))
+            ps := types.new_part_set_from_data(types.block_hash(blk), types.BLOCK_PART_SIZE_BYTES)
+            bid := BlockID{hash: types.block_hash(blk), parts_header: types.part_set_header(ps)}
+            raw := Proposal{height: h, round: r, pol_round: -1, block_id: bid, timestamp_sec: block_time(h, r), signature: make([]u8, 0)}
+            sp := raw_sign_proposal(mut nd, raw)
+            _ = cache_block(mut nd, blk)
+            msg := enc_msg(MSG_PROPOSAL, nd.id, h, enc_proposal(sp), blockchain.encode_block(blk))
+            gm := group_mask(mut w, k)
+            _ = send_mask(net, mut w, nd.id, msg, gm)
+            _ = remember_own(mut nd, msg, gm)
+            // Cheaters collude: each one votes for block k only towards group k.
+            var b i64 = NV - w.n_byz
+            for b < NV {
+                if b == nd.id {
+                    _ = byz_vote_for(net, mut w, mut nd, bid, h, r, gm)
+                } else {
+                    var o Ref[Node] = w.nodes[b]
+                    _ = byz_vote_for(net, mut w, mut o, bid, h, r, gm)
+                }
+                b++
+            }
+            k++
+        }
+    }
+    // Apply proposals that arrived early for this round.
+    var keep []str = make([]str, 0)
+    var pend []str = nd.pend
+    nd.pend = make([]str, 0)
+    var i i64 = 0
+    for i < len(pend) {
+        m, merr := dec_msg(pend[i])
+        if merr == "" {
+            p, _ := dec_proposal(m.p1)
+            if p.round == r {
+                _ = on_message(net, mut w, mut nd, pend[i], now)
+            } else if p.round > r {
+                push(mut keep, pend[i])
+            }
+        }
+        i++
+    }
+    var np []str = nd.pend
+    var q i64 = 0
+    for q < len(keep) {
+        push(mut np, keep[q])
+        q++
+    }
+    nd.pend = np
+    return true
+}
+
+func record_commit(mut w Ref[World], mut nd Ref[Node], h i64, blk Block) bool {
+    if nd.byz { return false }
+    key := bytes_to_str(types.block_hash(blk))
+    var c []str = w.committed
+    for len(c) <= h {
+        push(mut c, "")
+    }
+    if c[h] == "" {
+        c[h] = key
+    } else if c[h] != key && w.violation == "" {
+        w.violation = "AGREEMENT VIOLATION at height " + i64_to_str(h) + ": validator " + i64_to_str(nd.id) +
+            " committed " + short_hex(types.block_hash(blk)) + " but another honest validator committed " + short_hex(str_to_bytes(c[h]))
+    }
+    w.committed = c
+    w.commits = w.commits + 1
+    return true
+}
+
+func try_commit(net Net, mut w Ref[World], mut nd Ref[Node], r i64, now i64) bool {
+    var cs Ref[ConsensusState] = nd.cs
+    var hvs Ref[HeightVoteSet] = cs.votes
+    pc := consensus.hvs_precommits(mut hvs, r)
+    maj, ok := types.vote_set_two_thirds_majority(pc)
+    if !ok || types.block_id_is_zero(maj) { return false }
+    blk, found := find_block(mut nd, maj.hash)
+    if !found { return false }
+    cs.has_proposal_block = true
+    cs.proposal_block = blk
+    cs.proposal_parts = types.new_part_set_from_data(types.block_hash(blk), types.BLOCK_PART_SIZE_BYTES)
+    h := cs.height
+    _, cb, err := consensus.cs_finalize_commit(mut cs, r, make([]ResponseDeliverTx, 0), make([]ValidatorUpdate, 0), str_to_bytes("app-" + i64_to_str(h)))
+    if err != "" { return false }
+    _ = record_commit(mut w, mut nd, h, cb)
+    nd.own = make([]str, 0)
+    nd.own_mask = make([]i64, 0)
+    nd.blocks = make([]Block, 0)
+    nd.pend = make([]str, 0)
+    nd.voted = make([]str, 0)
+    _ = start_round(net, mut w, mut nd, 0, now)
+    return true
+}
+
+func send_catchup(net Net, mut w Ref[World], mut nd Ref[Node], to i64, h i64, now i64) bool {
+    if to < 0 || to >= NV || to == nd.id { return false }
+    if now - nd.catchup_sent[to] < RESEND_MS { return false }
+    blk, ok1 := blockstore.bs_load_block(nd.cs.block_store, h)
+    cm, ok2 := blockstore.bs_load_seen_commit(nd.cs.block_store, h)
+    if !ok1 || !ok2 { return false }
+    var cst []i64 = nd.catchup_sent
+    cst[to] = now
+    nd.catchup_sent = cst
+    _ = send_to(net, mut w, to, enc_msg(MSG_CATCHUP, nd.id, h, blockchain.encode_block(blk), blockchain.encode_commit(cm)))
+    return true
+}
+
+func on_message(net Net, mut w Ref[World], mut nd Ref[Node], raw str, now i64) bool {
+    m, err := dec_msg(raw)
+    if err != "" { return false }
+    var cs Ref[ConsensusState] = nd.cs
+    if m.height < cs.height {
+        _ = send_catchup(net, mut w, mut nd, m.from, m.height, now)
+        return false
+    }
+    if m.height > cs.height { return false }
+    if m.kind == MSG_PROPOSAL {
+        p, perr := dec_proposal(m.p1)
+        if perr != "" { return false }
+        blk, berr := blockchain.decode_block(m.p2)
+        if berr != "" { return false }
+        if p.round > cs.round {
+            var pd []str = nd.pend
+            push(mut pd, raw)
+            nd.pend = pd
+            return false
+        }
+        if p.round < cs.round {
+            _ = cache_block(mut nd, blk)
+            return false
+        }
+        ps := types.new_part_set_from_data(types.block_hash(blk), types.BLOCK_PART_SIZE_BYTES)
+        if !cs.has_proposal {
+            if consensus.cs_receive_proposal(mut cs, p, blk, ps) == "" {
+                _ = cache_block(mut nd, blk)
+                if nd.byz { byz_vote_for(net, mut w, mut nd, p.block_id, p.height, p.round, ALL) }
+            }
+        } else if nd.byz {
+            _ = cache_block(mut nd, blk)
+            _ = byz_vote_for(net, mut w, mut nd, p.block_id, p.height, p.round, ALL)
+        }
+        return false
+    }
+    if m.kind == MSG_VOTE {
+        v, verr := blockchain.decode_vote(m.p1)
+        if verr != "" { return false }
+        _, _, _ = consensus.cs_add_vote(mut cs, v)
+        return false
+    }
+    if m.kind == MSG_CATCHUP {
+        blk, berr := blockchain.decode_block(m.p1)
+        cm, cerr := blockchain.decode_commit(m.p2)
+        if berr != "" || cerr != "" { return false }
+        _ = cache_block(mut nd, blk)
+        // Like tm2 block-sync: trust only the signed commit, so drop votes a cheater
+        // sent us earlier (they would block the commit's votes as conflicts).
+        cs.votes = consensus.new_height_vote_set(cs.state.chain_id, cs.height, cs.state.validators)
+        var cr i64 = -1
+        var i i64 = 0
+        for i < len(cm.precommits) {
+            if i < len(cm.has_vote) && cm.has_vote[i] == 1 {
+                _, _, _ = consensus.cs_add_vote(mut cs, cm.precommits[i])
+                cr = cm.precommits[i].round
+            }
+            i++
+        }
+        if cr >= 0 {
+            okc := try_commit(net, mut w, mut nd, cr, now)
+            if w.debug {
+                var lg []str = w.log
+                push(mut lg, "catchup v" + i64_to_str(nd.id) + " h=" + i64_to_str(m.height) + " cr=" + i64_to_str(cr) + " ok=" + bool_s(okc))
+                w.log = lg
+            }
+        }
+    }
+    return true
+}
+
+func do_prevote(net Net, mut nd Ref[Node]) bool {
+    var cs Ref[ConsensusState] = nd.cs
+    w0 := nd.id
+    v, ok, err := consensus.cs_enter_prevote(mut cs, cs.round, block_time(cs.height, cs.round))
+    nd.hstep = 1
+    nd.wait_start = -1
+    if ok && err == "" {
+        msg := enc_msg(MSG_VOTE, w0, cs.height, blockchain.encode_vote(v), make([]u8, 0))
+        _ = remember_own(mut nd, msg, ALL)
+    }
+    return true
+}
+
+func do_precommit(net Net, mut nd Ref[Node]) bool {
+    var cs Ref[ConsensusState] = nd.cs
+    v, ok, err := consensus.cs_enter_precommit(mut cs, cs.round, block_time(cs.height, cs.round))
+    nd.hstep = 2
+    nd.wait_start = -1
+    if ok && err == "" {
+        msg := enc_msg(MSG_VOTE, nd.id, cs.height, blockchain.encode_vote(v), make([]u8, 0))
+        _ = remember_own(mut nd, msg, ALL)
+    }
+    return true
+}
+
+func last_own(mut nd Ref[Node]) str {
+    if len(nd.own) == 0 { return "" }
+    return nd.own[len(nd.own) - 1]
+}
+
+func tick(net Net, mut w Ref[World], mut nd Ref[Node], now i64) bool {
+    var cs Ref[ConsensusState] = nd.cs
+    // 1. Commit on +2/3 precommits for a block in any round of this height.
+    var i i64 = 0
+    for i < len(cs.votes.rounds) {
+        rr := cs.votes.rounds[i].round
+        if try_commit(net, mut w, mut nd, rr, now) { return false }
+        i++
+    }
+    // 2. Round skip: +2/3 of any votes in a higher round.
+    var best i64 = -1
+    i = 0
+    for i < len(cs.votes.rounds) {
+        rp := cs.votes.rounds[i]
+        if rp.round > cs.round && rp.round > best {
+            if types.vote_set_has_two_thirds_any(rp.prevotes) || types.vote_set_has_two_thirds_any(rp.precommits) {
+                best = rp.round
+            }
+        }
+        i++
+    }
+    if best > cs.round {
+        _ = start_round(net, mut w, mut nd, best, now)
+        cs = nd.cs
+    }
+    // 3. Step machine (honest only).
+    if !nd.byz {
+        r := cs.round
+        var hvs Ref[HeightVoteSet] = cs.votes
+        if nd.hstep == 0 {
+            if cs.has_proposal_block || now - nd.step_start >= TO_PROPOSE + r * TO_DELTA {
+                _ = do_prevote(net, mut nd)
+                lo := last_own(mut nd)
+                if lo != "" { broadcast(net, mut w, nd.id, lo) }
+            }
+        } else if nd.hstep == 1 {
+            pv := consensus.hvs_prevotes(mut hvs, r)
+            _, has_maj := types.vote_set_two_thirds_majority(pv)
+            var go_pc bool = has_maj
+            if !go_pc && types.vote_set_has_two_thirds_any(pv) {
+                if nd.wait_start < 0 {
+                    nd.wait_start = now
+                } else if now - nd.wait_start >= TO_PREVOTE + r * TO_DELTA {
+                    go_pc = true
+                }
+            }
+            if go_pc {
+                _ = do_precommit(net, mut nd)
+                lo := last_own(mut nd)
+                if lo != "" { broadcast(net, mut w, nd.id, lo) }
+            }
+        } else if nd.hstep == 2 {
+            pc := consensus.hvs_precommits(mut hvs, r)
+            maj, has_maj := types.vote_set_two_thirds_majority(pc)
+            if has_maj && types.block_id_is_zero(maj) {
+                _ = start_round(net, mut w, mut nd, r + 1, now)
+            } else if !has_maj && types.vote_set_has_two_thirds_any(pc) {
+                if nd.wait_start < 0 {
+                    nd.wait_start = now
+                } else if now - nd.wait_start >= TO_PRECOMMIT + r * TO_DELTA {
+                    _ = start_round(net, mut w, mut nd, r + 1, now)
+                }
+            }
+        }
+    }
+    // 4. Gossip: periodically resend everything this validator said at this height.
+    if now - nd.last_resend >= RESEND_MS {
+        nd.last_resend = now
+        var j i64 = 0
+        var own []str = nd.own
+        var om []i64 = nd.own_mask
+        for j < len(own) {
+            _ = send_mask(net, mut w, nd.id, own[j], om[j])
+            j++
+        }
+    }
+    return true
+}
+
+func main(os OS) i64 {
+    io := os.io()
+    net := os.net()
+    clk := os.clock()
+
+    var n_byz i64 = 0
+    var dbg_on bool = false
+    var heights i64 = 6
+    var max_ms i64 = 120000
+    var ai i64 = 1
+    for ai < io.args_len() {
+        a := io.args_get(ai)
+        if a == "--debug" { dbg_on = true }
+        if ai + 1 < io.args_len() {
+            if a == "--byz" { n_byz = str_to_i64(io.args_get(ai + 1)) }
+            if a == "--heights" { heights = str_to_i64(io.args_get(ai + 1)) }
+            if a == "--max-ms" { max_ms = str_to_i64(io.args_get(ai + 1)) }
+        }
+        ai++
+    }
+
+    var pvs []Ref[FilePV] = make([]Ref[FilePV], 0)
+    var vals []Validator = make([]Validator, 0)
+    var i i64 = 0
+    for i < NV {
+        pv := privval.new_file_pv_from_secret(str_to_bytes("chaos-val-" + i64_to_str(i)))
+        push(mut pvs, pv)
+        push(mut vals, types.new_validator(pv.pub_key, 10))
+        i++
+    }
+    gen := GenesisDoc{
+        genesis_time_sec: 1700000000,
+        chain_id: CHAIN_ID,
+        initial_height: 1,
+        consensus_params: abci.default_consensus_params(),
+        validators: vals,
+        app_hash: make([]u8, 0),
+        app_state_json: "{}",
+    }
+
+    var w Ref[World] = new(World{ports: make([]i64, NV), committed: make([]str, 0), n_byz: n_byz, violation: "", commits: 0, rounds: 0, nodes: make([]Ref[Node], 0), debug: false, log: make([]str, 0)})
+    var nodes []Ref[Node] = make([]Ref[Node], 0)
+    i = 0
+    for i < NV {
+        st, _ := state.make_genesis_state(gen)
+        cs := consensus.new_consensus_state(st, pvs[i], blockstore.new_block_store(), wal.new_wal())
+        lfd := net.listen(0)
+        var ports []i64 = w.ports
+        ports[i] = net.port(lfd)
+        w.ports = ports
+        push(mut nodes, new(Node{id: i, byz: i >= NV - n_byz, cs: cs, lfd: lfd, hstep: 0, step_start: 0, wait_start: -1,
+            own: make([]str, 0), own_mask: make([]i64, 0), blocks: make([]Block, 0), pend: make([]str, 0), voted: make([]str, 0),
+            last_resend: 0, catchup_sent: make([]i64, NV)}))
+        i++
+    }
+    w.nodes = nodes
+    w.debug = dbg_on
+    var next_dump i64 = 0
+    i = 0
+    for i < NV {
+        var nd Ref[Node] = nodes[i]
+        var cst []i64 = nd.catchup_sent
+        var k i64 = 0
+        for k < NV {
+            cst[k] = -1000000
+            k++
+        }
+        nd.catchup_sent = cst
+        _ = start_round(net, mut w, mut nd, 0, clk.now_ms())
+        i++
+    }
+
+    var done bool = false
+    for !done && w.violation == "" && clk.now_ms() < max_ms {
+        i = 0
+        for i < NV {
+            var nd Ref[Node] = nodes[i]
+            var drained bool = false
+            var budget i64 = 0
+            for !drained && budget < 256 {
+                fd := net.accept_timeout(nd.lfd, 1)
+                if fd < 0 {
+                    drained = true
+                } else {
+                    raw := net.read(fd, 1048576)
+                    _ = net.close(fd)
+                    if len(raw) > 0 {
+                        _ = on_message(net, mut w, mut nd, raw, clk.now_ms())
+                    }
+                }
+                budget++
+            }
+            i++
+        }
+        if dbg_on && clk.now_ms() >= next_dump {
+            next_dump = clk.now_ms() + 5000
+            var line str = "t=" + i64_to_str(clk.now_ms())
+            var q i64 = 0
+            for q < NV {
+                line = line + " v" + i64_to_str(q) + "[h" + i64_to_str(nodes[q].cs.height) + " r" + i64_to_str(nodes[q].cs.round) + " s" + i64_to_str(nodes[q].hstep) + "]"
+                q++
+            }
+            io.println(line)
+            q = 0
+            for q < len(w.log) {
+                io.println("  " + w.log[q])
+                q++
+            }
+            w.log = make([]str, 0)
+        }
+        i = 0
+        for i < NV {
+            var nd Ref[Node] = nodes[i]
+            _ = tick(net, mut w, mut nd, clk.now_ms())
+            i++
+        }
+        done = true
+        i = 0
+        for i < NV - n_byz {
+            if nodes[i].cs.height <= heights { done = false }
+            i++
+        }
+    }
+
+    var hs str = ""
+    i = 0
+    for i < NV {
+        hs = hs + " v" + i64_to_str(i) + "=" + i64_to_str(nodes[i].cs.height - 1)
+        i++
+    }
+    if w.violation != "" {
+        io.println(w.violation)
+        io.println("heights:" + hs + " t=" + i64_to_str(clk.now_ms()) + "ms")
+        return 1
+    }
+    if !done {
+        io.println("LIVENESS VIOLATION: honest validators did not reach height " + i64_to_str(heights) + " by t=" + i64_to_str(max_ms) + "ms; committed heights:" + hs)
+        return 2
+    }
+    io.println("TM2_CHAOS_OK heights:" + hs + " byz=" + i64_to_str(n_byz) + " extra_rounds=" + i64_to_str(w.rounds) + " t=" + i64_to_str(clk.now_ms()) + "ms")
+    return 0
+}

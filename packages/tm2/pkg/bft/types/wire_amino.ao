@@ -1,0 +1,1141 @@
+package types
+
+import "../../amino"
+import "../../bitarray"
+import "../../crypto"
+import "../../crypto/merkle"
+
+// 1:1 upstream gnolang/gno/tm2/pkg/bft/types & consensus Proto3/Amino wire codecs.
+// Every type URL, field number, ZigZag sint64, packed BitArray, Bech32 address,
+// RFC 6962 PartSet (over amino.MarshalSized(block)), and Amino Any envelope matches
+// upstream Go TM2 byte-for-byte.
+
+const TYPE_URL_PROPOSAL_MSG      str = "/tm.ProposalMessage"
+const TYPE_URL_BLOCK_PART_MSG    str = "/tm.BlockPartMessage"
+const TYPE_URL_VOTE_MSG          str = "/tm.VoteMessage"
+const TYPE_URL_VOTE_SET_MAJ23    str = "/tm.VoteSetMaj23Message"
+const TYPE_URL_VOTE_SET_BITS     str = "/tm.VoteSetBitsMessage"
+const TYPE_URL_NEW_VALID_BLOCK   str = "/tm.NewValidBlockMessage"
+const TYPE_URL_PROPOSAL_POL      str = "/tm.ProposalPOLMessage"
+
+// =========================================================================
+// 1. Core Submessages: PartSetHeader, BlockID, SimpleProof, Part, BitArray
+// =========================================================================
+
+func encode_part_set_header_amino(psh PartSetHeader) []u8 {
+    var buf []u8 = make([]u8, 0)
+    if psh.total != 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, psh.total)
+    }
+    if len(psh.hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, psh.hash)
+    }
+    return buf
+}
+
+func decode_part_set_header_amino(buf []u8) (PartSetHeader, str) {
+    empty := PartSetHeader{total: 0, hash: make([]u8, 0)}
+    var psh PartSetHeader = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" {
+            return empty, err
+        }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" {
+                return empty, e
+            }
+            psh.total = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" {
+                return empty, e
+            }
+            psh.hash = bs
+            off = off + n
+        } else {
+            return empty, "unexpected field in PartSetHeader"
+        }
+    }
+    return psh, ""
+}
+
+func encode_block_id_amino(bid BlockID) []u8 {
+    var buf []u8 = make([]u8, 0)
+    if len(bid.hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, bid.hash)
+    }
+    psh_bz := encode_part_set_header_amino(bid.parts_header)
+    if len(psh_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, psh_bz)
+    }
+    return buf
+}
+
+func decode_block_id_amino(buf []u8) (BlockID, str) {
+    empty := zero_block_id()
+    var bid BlockID = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" {
+            return empty, err
+        }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" {
+                return empty, e
+            }
+            bid.hash = bs
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" {
+                return empty, e
+            }
+            psh, pe := decode_part_set_header_amino(bs)
+            if pe != "" {
+                return empty, pe
+            }
+            bid.parts_header = psh
+            off = off + n
+        } else {
+            return empty, "unexpected field in BlockID"
+        }
+    }
+    return bid, ""
+}
+
+func encode_simple_proof_amino(p SimpleProof) []u8 {
+    var buf []u8 = make([]u8, 0)
+    if p.total != 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, p.total)
+    }
+    if p.index != 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, p.index)
+    }
+    if len(p.leaf_hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 3, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, p.leaf_hash)
+    }
+    var i i64 = 0
+    for i < len(p.aunts) {
+        _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, p.aunts[i].data)
+        i++
+    }
+    return buf
+}
+
+func decode_simple_proof_amino(buf []u8) (SimpleProof, str) {
+    empty := SimpleProof{total: 0, index: 0, leaf_hash: make([]u8, 0), aunts: make([]Bytes, 0)}
+    var p SimpleProof = empty
+    var aunts []Bytes = make([]Bytes, 0)
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" {
+            return empty, err
+        }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            p.total = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            p.index = v
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            p.leaf_hash = bs
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            push(mut aunts, merkle.bytes_of(bs))
+            off = off + n
+        } else {
+            return empty, "unexpected field in SimpleProof"
+        }
+    }
+    p.aunts = aunts
+    return p, ""
+}
+
+func encode_part_amino(part Part) []u8 {
+    var buf []u8 = make([]u8, 0)
+    if part.index != 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, part.index)
+    }
+    if len(part.bytes) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, part.bytes)
+    }
+    pf_bz := encode_simple_proof_amino(part.proof)
+    if len(pf_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 3, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, pf_bz)
+    }
+    return buf
+}
+
+func decode_part_amino(buf []u8) (Part, str) {
+    empty := empty_part()
+    var part Part = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            part.index = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            part.bytes = bs
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            pf, pe := decode_simple_proof_amino(bs)
+            if pe != "" { return empty, pe }
+            part.proof = pf
+            off = off + n
+        } else {
+            return empty, "unexpected field in Part"
+        }
+    }
+    return part, ""
+}
+
+func encode_bit_array_amino(ba Ref[BitArray]) []u8 {
+    var buf []u8 = make([]u8, 0)
+    if is_nil(ba) {
+        return buf
+    }
+    if ba.bits != 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, ba.bits)
+    }
+    if len(ba.elems) > 0 {
+        var packed []u8 = make([]u8, 0)
+        var i i64 = 0
+        for i < len(ba.elems) {
+            amino.encode_uvarint(mut packed, u64(ba.elems[i]))
+            i++
+        }
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, packed)
+    }
+    return buf
+}
+
+func decode_bit_array_amino(buf []u8) (Ref[BitArray], str) {
+    var bits i64 = 0
+    var elems []i64 = make([]i64, 0)
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return nil, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return nil, e }
+            bits = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            packed, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return nil, e }
+            var po i64 = 0
+            for po < len(packed) {
+                u, un, ue := amino.decode_uvarint_at(packed, po)
+                if ue != "" { return nil, ue }
+                push(mut elems, i64(u))
+                po = po + un
+            }
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            u, un, ue := amino.decode_uvarint_at(buf, off)
+            if ue != "" { return nil, ue }
+            push(mut elems, i64(u))
+            off = off + un
+        } else {
+            return nil, "unexpected field in BitArray"
+        }
+    }
+    if bits < 0 || !bitarray.validate_elem_count(bits, len(elems)) {
+        return nil, "invalid BitArray bits/elems count"
+    }
+    return new(BitArray{bits: bits, elems: elems}), ""
+}
+
+// =========================================================================
+// 2. Core TM2 Types: Vote/CommitSig, Proposal, Header, Data, Commit, Block
+// =========================================================================
+
+func encode_vote_amino(v Vote) []u8 {
+    var buf []u8 = make([]u8, 0)
+    if v.vote_type != 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut buf, u64(v.vote_type))
+    }
+    if v.height != 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, v.height)
+    }
+    if v.round != 0 {
+        _ = amino.encode_field_key(mut buf, 3, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, v.round)
+    }
+    bid_bz := encode_block_id_amino(v.block_id)
+    if len(bid_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, bid_bz)
+    }
+    var ts_bz []u8 = make([]u8, 0)
+    if v.timestamp_sec != 0 {
+        _ = amino.encode_time_value(mut ts_bz, v.timestamp_sec, 0)
+    }
+    if len(ts_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, ts_bz)
+    }
+    if !crypto.address_is_zero(v.validator_address) {
+        _ = amino.encode_field_key(mut buf, 6, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, crypto.address_to_bech32(v.validator_address))
+    }
+    if v.validator_index != 0 {
+        _ = amino.encode_field_key(mut buf, 7, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, v.validator_index)
+    }
+    if len(v.signature) > 0 {
+        _ = amino.encode_field_key(mut buf, 8, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, v.signature)
+    }
+    return buf
+}
+
+func decode_vote_amino(buf []u8) (Vote, str) {
+    empty := empty_vote()
+    var v Vote = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            u, n, e := amino.decode_uvarint_at(buf, off)
+            if e != "" { return empty, e }
+            v.vote_type = i64(u)
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            x, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            v.height = x
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_VARINT {
+            x, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            v.round = x
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            bid, be := decode_block_id_amino(bs)
+            if be != "" { return empty, be }
+            v.block_id = bid
+            off = off + n
+        } else if fn == 5 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            ts, te := amino.decode_time_value(bs)
+            if te != "" { return empty, te }
+            v.timestamp_sec = ts.seconds
+            off = off + n
+        } else if fn == 6 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            if len(s) > 0 {
+                addr, ae := crypto.address_from_bech32(s)
+                if ae != "" { return empty, ae }
+                v.validator_address = addr
+            }
+            off = off + n
+        } else if fn == 7 && tp == amino.TYP3_VARINT {
+            x, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            v.validator_index = x
+            off = off + n
+        } else if fn == 8 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            v.signature = bs
+            off = off + n
+        } else {
+            return empty, "unexpected field in Vote"
+        }
+    }
+    return v, ""
+}
+
+func encode_proposal_amino(p Proposal) []u8 {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+    amino.encode_uvarint(mut buf, u64(PROPOSAL_TYPE))
+    if p.height != 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, p.height)
+    }
+    if p.round != 0 {
+        _ = amino.encode_field_key(mut buf, 3, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, p.round)
+    }
+    if p.pol_round != 0 {
+        _ = amino.encode_field_key(mut buf, 4, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, p.pol_round)
+    }
+    bid_bz := encode_block_id_amino(p.block_id)
+    if len(bid_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, bid_bz)
+    }
+    var ts_bz []u8 = make([]u8, 0)
+    if p.timestamp_sec != 0 {
+        _ = amino.encode_time_value(mut ts_bz, p.timestamp_sec, 0)
+    }
+    if len(ts_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 6, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, ts_bz)
+    }
+    if len(p.signature) > 0 {
+        _ = amino.encode_field_key(mut buf, 7, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, p.signature)
+    }
+    return buf
+}
+
+func decode_proposal_amino(buf []u8) (Proposal, str) {
+    empty := Proposal{
+        height: 0, round: 0, pol_round: 0,
+        block_id: zero_block_id(), timestamp_sec: 0, signature: make([]u8, 0),
+    }
+    var p Proposal = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            _, n, e := amino.decode_uvarint_at(buf, off)
+            if e != "" { return empty, e }
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            x, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            p.height = x
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_VARINT {
+            x, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            p.round = x
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_VARINT {
+            x, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            p.pol_round = x
+            off = off + n
+        } else if fn == 5 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            bid, be := decode_block_id_amino(bs)
+            if be != "" { return empty, be }
+            p.block_id = bid
+            off = off + n
+        } else if fn == 6 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            ts, te := amino.decode_time_value(bs)
+            if te != "" { return empty, te }
+            p.timestamp_sec = ts.seconds
+            off = off + n
+        } else if fn == 7 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            p.signature = bs
+            off = off + n
+        } else {
+            return empty, "unexpected field in Proposal"
+        }
+    }
+    return p, ""
+}
+
+func encode_header_amino(h Header) []u8 {
+    var buf []u8 = make([]u8, 0)
+    if len(h.version) > 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, h.version)
+    }
+    if len(h.chain_id) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, h.chain_id)
+    }
+    if h.height != 0 {
+        _ = amino.encode_field_key(mut buf, 3, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, h.height)
+    }
+    var ts_bz []u8 = make([]u8, 0)
+    if h.time_sec != 0 {
+        _ = amino.encode_time_value(mut ts_bz, h.time_sec, 0)
+    }
+    if len(ts_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, ts_bz)
+    }
+    if h.num_txs != 0 {
+        _ = amino.encode_field_key(mut buf, 5, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, h.num_txs)
+    }
+    if h.total_txs != 0 {
+        _ = amino.encode_field_key(mut buf, 6, amino.TYP3_VARINT)
+        amino.encode_varint(mut buf, h.total_txs)
+    }
+    if len(h.app_version) > 0 {
+        _ = amino.encode_field_key(mut buf, 7, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, h.app_version)
+    }
+    lbid_bz := encode_block_id_amino(h.last_block_id)
+    if len(lbid_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 8, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, lbid_bz)
+    }
+    if len(h.last_commit_hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 9, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, h.last_commit_hash)
+    }
+    if len(h.data_hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 10, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, h.data_hash)
+    }
+    if len(h.validators_hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 11, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, h.validators_hash)
+    }
+    if len(h.next_validators_hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 12, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, h.next_validators_hash)
+    }
+    if len(h.consensus_hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 13, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, h.consensus_hash)
+    }
+    if len(h.app_hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 14, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, h.app_hash)
+    }
+    if len(h.last_results_hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 15, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, h.last_results_hash)
+    }
+    if !crypto.address_is_zero(h.proposer_address) {
+        _ = amino.encode_field_key(mut buf, 16, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, crypto.address_to_bech32(h.proposer_address))
+    }
+    return buf
+}
+
+func empty_header() Header {
+    return Header{
+        version: "", chain_id: "", height: 0, time_sec: 0, num_txs: 0, total_txs: 0,
+        app_version: "", last_block_id: zero_block_id(), last_commit_hash: make([]u8, 0),
+        data_hash: make([]u8, 0), validators_hash: make([]u8, 0),
+        next_validators_hash: make([]u8, 0), consensus_hash: make([]u8, 0),
+        app_hash: make([]u8, 0), last_results_hash: make([]u8, 0),
+        proposer_address: crypto.zero_address(),
+    }
+}
+
+func decode_header_amino(buf []u8) (Header, str) {
+    empty := empty_header()
+    var h Header = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            h.version = s
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            h.chain_id = s
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            h.height = v
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            ts, te := amino.decode_time_value(bs)
+            if te != "" { return empty, te }
+            h.time_sec = ts.seconds
+            off = off + n
+        } else if fn == 5 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            h.num_txs = v
+            off = off + n
+        } else if fn == 6 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            h.total_txs = v
+            off = off + n
+        } else if fn == 7 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            h.app_version = s
+            off = off + n
+        } else if fn == 8 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            bid, be := decode_block_id_amino(bs)
+            if be != "" { return empty, be }
+            h.last_block_id = bid
+            off = off + n
+        } else if fn == 9 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            h.last_commit_hash = bs
+            off = off + n
+        } else if fn == 10 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            h.data_hash = bs
+            off = off + n
+        } else if fn == 11 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            h.validators_hash = bs
+            off = off + n
+        } else if fn == 12 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            h.next_validators_hash = bs
+            off = off + n
+        } else if fn == 13 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            h.consensus_hash = bs
+            off = off + n
+        } else if fn == 14 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            h.app_hash = bs
+            off = off + n
+        } else if fn == 15 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            h.last_results_hash = bs
+            off = off + n
+        } else if fn == 16 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            if len(s) > 0 {
+                addr, ae := crypto.address_from_bech32(s)
+                if ae != "" { return empty, ae }
+                h.proposer_address = addr
+            }
+            off = off + n
+        } else {
+            return empty, "unexpected field in Header"
+        }
+    }
+    return h, ""
+}
+
+func encode_data_amino(txs []Bytes) []u8 {
+    var buf []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(txs) {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, txs[i].data)
+        i++
+    }
+    return buf
+}
+
+func decode_data_amino(buf []u8) ([]Bytes, str) {
+    var txs []Bytes = make([]Bytes, 0)
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return make([]Bytes, 0), err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return make([]Bytes, 0), e }
+            push(mut txs, merkle.bytes_of(bs))
+            off = off + n
+        } else {
+            return make([]Bytes, 0), "unexpected field in Data"
+        }
+    }
+    return txs, ""
+}
+
+func encode_commit_amino(c Commit) []u8 {
+    var buf []u8 = make([]u8, 0)
+    bid_bz := encode_block_id_amino(c.block_id)
+    if len(bid_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, bid_bz)
+    }
+    var i i64 = 0
+    for i < len(c.precommits) {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        if i < len(c.has_vote) && c.has_vote[i] == 1 {
+            amino.encode_byte_slice(mut buf, encode_vote_amino(c.precommits[i]))
+        } else {
+            amino.encode_byte_slice(mut buf, make([]u8, 0))
+        }
+        i++
+    }
+    return buf
+}
+
+func decode_commit_amino(buf []u8) (Commit, str) {
+    empty := empty_commit()
+    var bid BlockID = zero_block_id()
+    var precommits []Vote = make([]Vote, 0)
+    var has_vote []i64 = make([]i64, 0)
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            b, be := decode_block_id_amino(bs)
+            if be != "" { return empty, be }
+            bid = b
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            if len(bs) == 0 {
+                push(mut precommits, empty_vote())
+                push(mut has_vote, 0)
+            } else {
+                v, ve := decode_vote_amino(bs)
+                if ve != "" { return empty, ve }
+                push(mut precommits, v)
+                push(mut has_vote, 1)
+            }
+            off = off + n
+        } else {
+            return empty, "unexpected field in Commit"
+        }
+    }
+    return Commit{block_id: bid, precommits: precommits, has_vote: has_vote}, ""
+}
+
+func encode_block_amino(blk Block) []u8 {
+    var buf []u8 = make([]u8, 0)
+    hdr_bz := encode_header_amino(blk.header)
+    if len(hdr_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, hdr_bz)
+    }
+    data_bz := encode_data_amino(blk.txs)
+    if len(data_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, data_bz)
+    }
+    // Upstream Go &types.Block{LastCommit: &types.Commit{}} always encodes field 3
+    // (as `1a 00` when LastCommit is an empty Commit pointer).
+    cm_bz := encode_commit_amino(blk.last_commit)
+    _ = amino.encode_field_key(mut buf, 3, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, cm_bz)
+    return buf
+}
+
+func decode_block_amino(buf []u8) (Block, str) {
+    empty := Block{header: empty_header(), txs: make([]Bytes, 0), last_commit: empty_commit()}
+    var blk Block = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fn, tp, hl, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            h, he := decode_header_amino(bs)
+            if he != "" { return empty, he }
+            blk.header = h
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            txs, te := decode_data_amino(bs)
+            if te != "" { return empty, te }
+            blk.txs = txs
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            cm, ce := decode_commit_amino(bs)
+            if ce != "" { return empty, ce }
+            blk.last_commit = cm
+            off = off + n
+        } else {
+            return empty, "unexpected field in Block"
+        }
+    }
+    return blk, ""
+}
+
+// 1:1 upstream `block.MakePartSet(partSize)`: encodes `amino.MarshalSized(block)` and splits into
+// `part_size`-byte (default 64 KiB) RFC 6962 Merkle-proved parts.
+func block_make_part_set(blk Block, part_size i64) Ref[PartSet] {
+    sized := amino.marshal_sized(encode_block_amino(blk))
+    return new_part_set_from_data(sized, part_size)
+}
+
+// Reassembles a complete PartSet produced by `block_make_part_set` (or upstream Go `block.MakePartSet`)
+// and decodes the exact `Block`.
+func block_from_part_set(ps Ref[PartSet]) (Block, str) {
+    empty := Block{header: empty_header(), txs: make([]Bytes, 0), last_commit: empty_commit()}
+    raw, err := part_set_reassemble(ps)
+    if err != "" {
+        return empty, err
+    }
+    blk_bz, serr := amino.unmarshal_sized(raw)
+    if serr != "" {
+        return empty, serr
+    }
+    return decode_block_amino(blk_bz)
+}
+
+// =========================================================================
+// 3. Upstream Consensus Reactor Amino Any Messages (1:1 Wire Parity)
+// =========================================================================
+
+// ProposalMessage (`/tm.ProposalMessage`)
+func encode_proposal_msg_any(p Proposal) []u8 {
+    var val []u8 = make([]u8, 0)
+    pbz := encode_proposal_amino(p)
+    _ = amino.encode_field_key(mut val, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut val, pbz)
+    return amino.marshal_any(TYPE_URL_PROPOSAL_MSG, val)
+}
+
+func decode_proposal_msg_value(val []u8) (Proposal, str) {
+    empty := Proposal{
+        height: 0, round: 0, pol_round: 0,
+        block_id: zero_block_id(), timestamp_sec: 0, signature: make([]u8, 0),
+    }
+    var off i64 = 0
+    for off < len(val) {
+        fn, tp, hl, err := amino.decode_field_key_at(val, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(val, off)
+            if e != "" { return empty, e }
+            p, pe := decode_proposal_amino(bs)
+            if pe != "" { return empty, pe }
+            return p, ""
+        } else {
+            return empty, "unexpected field in ProposalMessage"
+        }
+    }
+    return empty, "missing proposal in ProposalMessage"
+}
+
+func decode_proposal_msg_any(buf []u8) (Proposal, str) {
+    empty := Proposal{
+        height: 0, round: 0, pol_round: 0,
+        block_id: zero_block_id(), timestamp_sec: 0, signature: make([]u8, 0),
+    }
+    env, err := amino.unmarshal_any(buf, 0)
+    if err != "" { return empty, err }
+    if env.type_url != TYPE_URL_PROPOSAL_MSG {
+        return empty, "expected /tm.ProposalMessage"
+    }
+    return decode_proposal_msg_value(env.value)
+}
+
+// BlockPartMessage (`/tm.BlockPartMessage`)
+func encode_block_part_msg_any(height i64, round i64, part Part) []u8 {
+    var val []u8 = make([]u8, 0)
+    if height != 0 {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, height)
+    }
+    if round != 0 {
+        _ = amino.encode_field_key(mut val, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, round)
+    }
+    pbz := encode_part_amino(part)
+    _ = amino.encode_field_key(mut val, 3, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut val, pbz)
+    return amino.marshal_any(TYPE_URL_BLOCK_PART_MSG, val)
+}
+
+func decode_block_part_msg_value(val []u8) (i64, i64, Part, str) {
+    empty := empty_part()
+    var height i64 = 0
+    var round i64 = 0
+    var part Part = empty
+    var off i64 = 0
+    for off < len(val) {
+        fn, tp, hl, err := amino.decode_field_key_at(val, off)
+        if err != "" { return 0, 0, empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, empty, e }
+            height = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, empty, e }
+            round = v
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(val, off)
+            if e != "" { return 0, 0, empty, e }
+            pt, pe := decode_part_amino(bs)
+            if pe != "" { return 0, 0, empty, pe }
+            part = pt
+            off = off + n
+        } else {
+            return 0, 0, empty, "unexpected field in BlockPartMessage"
+        }
+    }
+    return height, round, part, ""
+}
+
+func decode_block_part_msg_any(buf []u8) (i64, i64, Part, str) {
+    empty := empty_part()
+    env, err := amino.unmarshal_any(buf, 0)
+    if err != "" { return 0, 0, empty, err }
+    if env.type_url != TYPE_URL_BLOCK_PART_MSG {
+        return 0, 0, empty, "expected /tm.BlockPartMessage"
+    }
+    return decode_block_part_msg_value(env.value)
+}
+
+// VoteMessage (`/tm.VoteMessage`)
+func encode_vote_msg_any(v Vote) []u8 {
+    var val []u8 = make([]u8, 0)
+    vbz := encode_vote_amino(v)
+    _ = amino.encode_field_key(mut val, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut val, vbz)
+    return amino.marshal_any(TYPE_URL_VOTE_MSG, val)
+}
+
+func decode_vote_msg_value(val []u8) (Vote, str) {
+    empty := empty_vote()
+    var off i64 = 0
+    for off < len(val) {
+        fn, tp, hl, err := amino.decode_field_key_at(val, off)
+        if err != "" { return empty, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(val, off)
+            if e != "" { return empty, e }
+            v, ve := decode_vote_amino(bs)
+            if ve != "" { return empty, ve }
+            return v, ""
+        } else {
+            return empty, "unexpected field in VoteMessage"
+        }
+    }
+    return empty, "missing vote in VoteMessage"
+}
+
+func decode_vote_msg_any(buf []u8) (Vote, str) {
+    empty := empty_vote()
+    env, err := amino.unmarshal_any(buf, 0)
+    if err != "" { return empty, err }
+    if env.type_url != TYPE_URL_VOTE_MSG {
+        return empty, "expected /tm.VoteMessage"
+    }
+    return decode_vote_msg_value(env.value)
+}
+
+// VoteSetMaj23Message (`/tm.VoteSetMaj23Message`)
+func encode_vote_set_maj23_any(height i64, round i64, vote_type i64, bid BlockID) []u8 {
+    var val []u8 = make([]u8, 0)
+    if height != 0 {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, height)
+    }
+    if round != 0 {
+        _ = amino.encode_field_key(mut val, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, round)
+    }
+    if vote_type != 0 {
+        _ = amino.encode_field_key(mut val, 3, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut val, u64(vote_type))
+    }
+    bid_bz := encode_block_id_amino(bid)
+    if len(bid_bz) > 0 {
+        _ = amino.encode_field_key(mut val, 4, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut val, bid_bz)
+    }
+    return amino.marshal_any(TYPE_URL_VOTE_SET_MAJ23, val)
+}
+
+func decode_vote_set_maj23_any(buf []u8) (i64, i64, i64, BlockID, str) {
+    empty := zero_block_id()
+    env, err := amino.unmarshal_any(buf, 0)
+    if err != "" { return 0, 0, 0, empty, err }
+    if env.type_url != TYPE_URL_VOTE_SET_MAJ23 {
+        return 0, 0, 0, empty, "expected /tm.VoteSetMaj23Message"
+    }
+    var height i64 = 0
+    var round i64 = 0
+    var vtype i64 = 0
+    var bid BlockID = empty
+    var off i64 = 0
+    for off < len(env.value) {
+        fn, tp, hl, ferr := amino.decode_field_key_at(env.value, off)
+        if ferr != "" { return 0, 0, 0, empty, ferr }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, e }
+            height = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, e }
+            round = v
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_VARINT {
+            u, n, e := amino.decode_uvarint_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, e }
+            vtype = i64(u)
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, e }
+            b, be := decode_block_id_amino(bs)
+            if be != "" { return 0, 0, 0, empty, be }
+            bid = b
+            off = off + n
+        } else {
+            return 0, 0, 0, empty, "unexpected field in VoteSetMaj23Message"
+        }
+    }
+    return height, round, vtype, bid, ""
+}
+
+// VoteSetBitsMessage (`/tm.VoteSetBitsMessage`)
+func encode_vote_set_bits_any(height i64, round i64, vote_type i64, bid BlockID, votes Ref[BitArray]) []u8 {
+    var val []u8 = make([]u8, 0)
+    if height != 0 {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, height)
+    }
+    if round != 0 {
+        _ = amino.encode_field_key(mut val, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, round)
+    }
+    if vote_type != 0 {
+        _ = amino.encode_field_key(mut val, 3, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut val, u64(vote_type))
+    }
+    bid_bz := encode_block_id_amino(bid)
+    if len(bid_bz) > 0 {
+        _ = amino.encode_field_key(mut val, 4, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut val, bid_bz)
+    }
+    ba_bz := encode_bit_array_amino(votes)
+    if len(ba_bz) > 0 {
+        _ = amino.encode_field_key(mut val, 5, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut val, ba_bz)
+    }
+    return amino.marshal_any(TYPE_URL_VOTE_SET_BITS, val)
+}
+
+func decode_vote_set_bits_any(buf []u8) (i64, i64, i64, BlockID, Ref[BitArray], str) {
+    empty := zero_block_id()
+    env, err := amino.unmarshal_any(buf, 0)
+    if err != "" { return 0, 0, 0, empty, nil, err }
+    if env.type_url != TYPE_URL_VOTE_SET_BITS {
+        return 0, 0, 0, empty, nil, "expected /tm.VoteSetBitsMessage"
+    }
+    var height i64 = 0
+    var round i64 = 0
+    var vtype i64 = 0
+    var bid BlockID = empty
+    var votes Ref[BitArray] = nil
+    var off i64 = 0
+    for off < len(env.value) {
+        fn, tp, hl, ferr := amino.decode_field_key_at(env.value, off)
+        if ferr != "" { return 0, 0, 0, empty, nil, ferr }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, nil, e }
+            height = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, nil, e }
+            round = v
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_VARINT {
+            u, n, e := amino.decode_uvarint_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, nil, e }
+            vtype = i64(u)
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, nil, e }
+            b, be := decode_block_id_amino(bs)
+            if be != "" { return 0, 0, 0, empty, nil, be }
+            bid = b
+            off = off + n
+        } else if fn == 5 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(env.value, off)
+            if e != "" { return 0, 0, 0, empty, nil, e }
+            ba, bae := decode_bit_array_amino(bs)
+            if bae != "" { return 0, 0, 0, empty, nil, bae }
+            votes = ba
+            off = off + n
+        } else {
+            return 0, 0, 0, empty, nil, "unexpected field in VoteSetBitsMessage"
+        }
+    }
+    return height, round, vtype, bid, votes, ""
+}

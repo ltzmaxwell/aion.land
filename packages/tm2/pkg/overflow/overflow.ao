@@ -1,0 +1,469 @@
+package overflow
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/overflow.
+// Provides overflow-checked integer arithmetic (Add, Sub, Mul, Div and panicking Addp, Subp, Mulp, Divp)
+// for all signed (i8, i16, i32, i64) and unsigned (u8, u16, u32, u64) integer widths.
+//
+// Essential-path formal verification:
+// Every signed and unsigned overflow guard is proven overflow-free (`nopanic`) so checked ops
+// never trap under Aion's trapping integer semantics, while returning the exact wrapped value
+// and boolean validity flag matching upstream tm2/pkg/overflow.
+
+const MIN_I8  i64 = -128
+const MAX_I8  i64 = 127
+const MIN_I16 i64 = -32768
+const MAX_I16 i64 = 32767
+const MIN_I32 i64 = -2147483648
+const MAX_I32 i64 = 2147483647
+const MAX_I64 i64 = 9223372036854775807
+const MIN_I64 i64 = -9223372036854775807 - 1
+
+const MAX_U8  i64 = 255
+const MAX_U16 i64 = 65535
+const MAX_U32 i64 = 4294967295
+
+// =========================================================================
+// 1. Formally Verified Core Overflow Guards (nopanic, Tier-1 + Tier-2 Viper)
+// =========================================================================
+
+// Proves whether a + b fits in [MIN_I64, MAX_I64] without executing a trapping add.
+func add_i64_will_fit(a i64, b i64) bool
+    nopanic
+    ensures (result && b > 0) ==> a <= 9223372036854775807 - b
+    ensures (result && b == -1) ==> a >= -9223372036854775807
+    ensures (result && b < -1) ==> a >= -9223372036854775806
+    ensures (b == 0) ==> result
+{
+    if b > 0 {
+        if a > 9223372036854775807 - b {
+            return false
+        }
+        return true
+    }
+    if b == -1 {
+        if a < -9223372036854775807 {
+            return false
+        }
+        return true
+    }
+    if b < -1 {
+        if a < -9223372036854775806 {
+            return false
+        }
+        bp := b + 1
+        if a < -9223372036854775807 - bp {
+            return false
+        }
+        return true
+    }
+    return true
+}
+
+// Proves whether a - b fits in [MIN_I64, MAX_I64] without executing a trapping sub.
+func sub_i64_will_fit(a i64, b i64) bool
+    nopanic
+    ensures (result && b == 1) ==> a >= -9223372036854775807
+    ensures (result && b > 1) ==> a >= -9223372036854775806
+    ensures (result && b < 0) ==> a <= 9223372036854775807 + b
+    ensures (b == 0) ==> result
+{
+    if b == 1 {
+        if a < -9223372036854775807 {
+            return false
+        }
+        return true
+    }
+    if b > 1 {
+        if a < -9223372036854775806 {
+            return false
+        }
+        bm := b - 1
+        if a < -9223372036854775807 + bm {
+            return false
+        }
+        return true
+    }
+    if b < 0 {
+        if a > 9223372036854775807 + b {
+            return false
+        }
+        return true
+    }
+    return true
+}
+
+// Proves whether a / b is defined and fits in [MIN_I64, MAX_I64] (no div-by-zero, no MIN_I64 / -1).
+func div_i64_will_fit(a i64, b i64) bool
+    nopanic
+    ensures (b == 0) ==> !result
+    ensures (b == -1 && a < -9223372036854775807) ==> !result
+    ensures (b == -1 && a >= -9223372036854775807) ==> result
+    ensures (b > 0) ==> result
+    ensures (b < -1) ==> result
+{
+    if b == 0 {
+        return false
+    }
+    if b == -1 {
+        if a < -9223372036854775807 {
+            return false
+        }
+        return true
+    }
+    return true
+}
+
+// Proves whether a * b fits in [MIN_I64, MAX_I64] without executing a trapping mul.
+func mul_i64_will_fit(a i64, b i64) bool
+    nopanic
+{
+    if a == 0 || b == 0 {
+        return true
+    }
+    lo := (-9223372036854775807) - 1
+    if a == -1 {
+        return b != lo
+    }
+    if b == -1 {
+        return a != lo
+    }
+    if a == lo || b == lo {
+        return a == 1 || b == 1
+    }
+    if a > 0 {
+        if b > 0 {
+            return a <= MAX_I64 / b
+        }
+        // a > 0, b < -1 (since b == -1 and b == 0 handled)
+        return b >= lo / a
+    }
+    // a < -1
+    if b > 0 {
+        return a >= lo / b
+    }
+    // a < -1, b < -1 -> product > 0; check (-a) <= MAX_I64 / (-b)
+    // Safe because a != MIN_I64 and b != MIN_I64
+    return (0 - a) <= MAX_I64 / (0 - b)
+}
+
+// Narrow signed range check: proves value lies strictly within [lo, hi].
+func signed_in_range(v i64, lo i64, hi i64) bool
+    nopanic
+    requires lo <= hi
+    ensures result ==> (v >= lo && v <= hi)
+    ensures (v < lo) ==> !result
+    ensures (v > hi) ==> !result
+{
+    if v < lo {
+        return false
+    }
+    if v > hi {
+        return false
+    }
+    return true
+}
+
+// Narrow unsigned range check: proves value lies strictly within [0, max_v].
+func unsigned_in_range(v i64, max_v i64) bool
+    nopanic
+    requires max_v >= 0
+    ensures result ==> (v >= 0 && v <= max_v)
+    ensures (v < 0) ==> !result
+    ensures (v > max_v) ==> !result
+{
+    if v < 0 {
+        return false
+    }
+    if v > max_v {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 2. Signed 64-bit Operations (i64 — default TM2 `int` / `int64`)
+// =========================================================================
+
+func add_i64(a i64, b i64) (i64, bool) {
+    c := wrap_add(a, b)
+    return c, add_i64_will_fit(a, b)
+}
+
+func sub_i64(a i64, b i64) (i64, bool) {
+    c := wrap_sub(a, b)
+    return c, sub_i64_will_fit(a, b)
+}
+
+func mul_i64(a i64, b i64) (i64, bool) {
+    if a == 0 || b == 0 {
+        return 0, true
+    }
+    c := wrap_mul(a, b)
+    return c, mul_i64_will_fit(a, b)
+}
+
+func div_i64(a i64, b i64) (i64, bool) {
+    if b == 0 {
+        return 0, false
+    }
+    if a == MIN_I64 && b == -1 {
+        return MIN_I64, false
+    }
+    return a / b, true
+}
+
+// Convenience aliases matching TM2 `overflow.Add` / `Sub` / `Mul` / `Div` on `int` (i64).
+func add(a i64, b i64) (i64, bool) {
+    return add_i64(a, b)
+}
+
+func sub(a i64, b i64) (i64, bool) {
+    return sub_i64(a, b)
+}
+
+func mul(a i64, b i64) (i64, bool) {
+    return mul_i64(a, b)
+}
+
+func div(a i64, b i64) (i64, bool) {
+    return div_i64(a, b)
+}
+
+func addp(a i64, b i64) i64 {
+    r, ok := add_i64(a, b)
+    if !ok {
+        assert(false, "addition overflow")
+    }
+    return r
+}
+
+func subp(a i64, b i64) i64 {
+    r, ok := sub_i64(a, b)
+    if !ok {
+        assert(false, "subtraction overflow")
+    }
+    return r
+}
+
+func mulp(a i64, b i64) i64 {
+    r, ok := mul_i64(a, b)
+    if !ok {
+        assert(false, "multiplication overflow")
+    }
+    return r
+}
+
+func divp(a i64, b i64) i64 {
+    r, ok := div_i64(a, b)
+    if !ok {
+        assert(false, "division failure")
+    }
+    return r
+}
+
+// =========================================================================
+// 3. Signed Narrow Widths (i8, i16, i32) — exact wrap + overflow status
+// =========================================================================
+
+func add_i8(a i8, b i8) (i8, bool) {
+    w := i64(a) + i64(b)
+    return i8(w), signed_in_range(w, MIN_I8, MAX_I8)
+}
+
+func sub_i8(a i8, b i8) (i8, bool) {
+    w := i64(a) - i64(b)
+    return i8(w), signed_in_range(w, MIN_I8, MAX_I8)
+}
+
+func mul_i8(a i8, b i8) (i8, bool) {
+    w := i64(a) * i64(b)
+    return i8(w), signed_in_range(w, MIN_I8, MAX_I8)
+}
+
+func div_i8(a i8, b i8) (i8, bool) {
+    if i64(b) == 0 {
+        return i8(0), false
+    }
+    w := i64(a) / i64(b)
+    return i8(w), signed_in_range(w, MIN_I8, MAX_I8)
+}
+
+func add_i16(a i16, b i16) (i16, bool) {
+    w := i64(a) + i64(b)
+    return i16(w), signed_in_range(w, MIN_I16, MAX_I16)
+}
+
+func sub_i16(a i16, b i16) (i16, bool) {
+    w := i64(a) - i64(b)
+    return i16(w), signed_in_range(w, MIN_I16, MAX_I16)
+}
+
+func mul_i16(a i16, b i16) (i16, bool) {
+    w := i64(a) * i64(b)
+    return i16(w), signed_in_range(w, MIN_I16, MAX_I16)
+}
+
+func div_i16(a i16, b i16) (i16, bool) {
+    if i64(b) == 0 {
+        return i16(0), false
+    }
+    w := i64(a) / i64(b)
+    return i16(w), signed_in_range(w, MIN_I16, MAX_I16)
+}
+
+func add_i32(a i32, b i32) (i32, bool) {
+    w := i64(a) + i64(b)
+    return i32(w), signed_in_range(w, MIN_I32, MAX_I32)
+}
+
+func sub_i32(a i32, b i32) (i32, bool) {
+    w := i64(a) - i64(b)
+    return i32(w), signed_in_range(w, MIN_I32, MAX_I32)
+}
+
+func mul_i32(a i32, b i32) (i32, bool) {
+    w := i64(a) * i64(b)
+    return i32(w), signed_in_range(w, MIN_I32, MAX_I32)
+}
+
+func div_i32(a i32, b i32) (i32, bool) {
+    if i64(b) == 0 {
+        return i32(0), false
+    }
+    w := i64(a) / i64(b)
+    return i32(w), signed_in_range(w, MIN_I32, MAX_I32)
+}
+
+// =========================================================================
+// 4. Unsigned Widths (u8, u16, u32, u64) — exact wrap + overflow status
+// =========================================================================
+
+func add_u8(a u8, b u8) (u8, bool) {
+    w := i64(a) + i64(b)
+    return u8(w & 255), unsigned_in_range(w, MAX_U8)
+}
+
+func sub_u8(a u8, b u8) (u8, bool) {
+    w := i64(a) - i64(b)
+    return u8(w & 255), unsigned_in_range(w, MAX_U8)
+}
+
+func mul_u8(a u8, b u8) (u8, bool) {
+    w := i64(a) * i64(b)
+    return u8(w & 255), unsigned_in_range(w, MAX_U8)
+}
+
+func div_u8(a u8, b u8) (u8, bool) {
+    if i64(b) == 0 {
+        return u8(0), false
+    }
+    return u8(i64(a) / i64(b)), true
+}
+
+func add_u16(a u16, b u16) (u16, bool) {
+    w := i64(a) + i64(b)
+    return u16(w & 65535), unsigned_in_range(w, MAX_U16)
+}
+
+func sub_u16(a u16, b u16) (u16, bool) {
+    w := i64(a) - i64(b)
+    return u16(w & 65535), unsigned_in_range(w, MAX_U16)
+}
+
+func mul_u16(a u16, b u16) (u16, bool) {
+    w := i64(a) * i64(b)
+    return u16(w & 65535), unsigned_in_range(w, MAX_U16)
+}
+
+func div_u16(a u16, b u16) (u16, bool) {
+    if i64(b) == 0 {
+        return u16(0), false
+    }
+    return u16(i64(a) / i64(b)), true
+}
+
+func add_u32(a u32, b u32) (u32, bool) {
+    w := i64(a) + i64(b)
+    return u32(w & MAX_U32), unsigned_in_range(w, MAX_U32)
+}
+
+func sub_u32(a u32, b u32) (u32, bool) {
+    w := i64(a) - i64(b)
+    return u32(w & MAX_U32), unsigned_in_range(w, MAX_U32)
+}
+
+func mul_u32(a u32, b u32) (u32, bool) {
+    // 0xFFFFFFFF * 0xFFFFFFFF = 0xFFFFFFFE00000001 which exceeds MAX_I64!
+    // Use 16-bit split in non-negative i64 so it never traps.
+    av := i64(a)
+    bv := i64(b)
+    alo := av & 65535
+    ahi := av >> 16
+    blo := bv & 65535
+    bhi := bv >> 16
+    p0 := alo * blo
+    p1 := ahi * blo
+    p2 := alo * bhi
+    p3 := ahi * bhi
+    mid := p1 + p2 + (p0 >> 16)
+    lo32 := (p0 & 65535) | ((mid & 65535) << 16)
+    hi32 := p3 + (mid >> 16)
+    return u32(lo32), hi32 == 0
+}
+
+func div_u32(a u32, b u32) (u32, bool) {
+    if i64(b) == 0 {
+        return u32(0), false
+    }
+    return u32(i64(a) / i64(b)), true
+}
+
+func add_u64(a u64, b u64) (u64, bool) {
+    c := u64(wrap_add(i64(a), i64(b)))
+    return c, c >= a
+}
+
+func sub_u64(a u64, b u64) (u64, bool) {
+    c := u64(wrap_sub(i64(a), i64(b)))
+    return c, a >= b
+}
+
+func mul_u64(a u64, b u64) (u64, bool) {
+    if a == u64(0) || b == u64(0) {
+        return u64(0), true
+    }
+    c := u64(wrap_mul(i64(a), i64(b)))
+    // Check overflow via 32-bit partial products (no trapping u64 mul)
+    mask32 := u64(4294967295)
+    alo := a & mask32
+    ahi := a >> u64(32)
+    blo := b & mask32
+    bhi := b >> u64(32)
+    if ahi != u64(0) && bhi != u64(0) {
+        return c, false
+    }
+    p0 := u64(wrap_mul(i64(alo), i64(blo)))
+    p1 := u64(wrap_mul(i64(ahi), i64(blo)))
+    p2 := u64(wrap_mul(i64(alo), i64(bhi)))
+    // High 32 bits of p1 or p2 overflow bit 64
+    if (p1 >> u64(32)) != u64(0) || (p2 >> u64(32)) != u64(0) {
+        return c, false
+    }
+    // Check carry from (p0 >> 32) + p1 + p2 into bit 32
+    s1 := u64(wrap_add(i64(p0 >> u64(32)), i64(p1)))
+    if s1 < (p0 >> u64(32)) {
+        return c, false
+    }
+    s2 := u64(wrap_add(i64(s1), i64(p2)))
+    if s2 < s1 {
+        return c, false
+    }
+    return c, (s2 >> u64(32)) == u64(0)
+}
+
+func div_u64(a u64, b u64) (u64, bool) {
+    if b == u64(0) {
+        return u64(0), false
+    }
+    return a / b, true
+}

@@ -1,0 +1,59 @@
+package keyscli
+
+import "../../../tm2/pkg/sdk"
+import "../gnoclient"
+import "../gnoland"
+import "../sdk/vm"
+
+func test_keyscli_keybase_maketx_and_cla() {
+    var kb Ref[KeyBase] = new_keybase()
+    alice, err1 := keybase_add_from_secret(mut kb, "alice", "keyscli-alice-secret")
+    assert(err1 == "" && alice.name == "alice")
+    bob, err2 := keybase_add_from_secret(mut kb, "bob", "keyscli-bob-secret")
+    assert(err2 == "" && bob.name == "bob")
+
+    // Duplicate add rejected
+    _, err_dup := keybase_add_from_secret(mut kb, "alice", "other")
+    assert(err_dup != "")
+    assert(len(keybase_list(kb)) == 2)
+
+    // Boot in-memory GnoLand node & broadcast signed MakeTx Send + AddPkg + Call
+    var gs GnoGenesisState = gnoland.default_genesis_state("gnoland-keyscli")
+    push(mut gs.balances, GenesisBalance{address: alice.address, amount: vm.ugnot_coins(50000000), lock_until_height: 0})
+    nd0, _, nerr := gnoland.new_inmemory_node("gnoland-keyscli", gs, gnoland.default_app_options("keys-node"))
+    assert(nerr == "")
+    var nd Ref[GnoLandNode] = nd0
+
+    tx_send, serr := keyscli_maketx_send(kb, "alice", "gnoland-keyscli", 0, 0, bob.bech32_g1, "100000ugnot", 200000, 1000, "pay bob")
+    assert(serr == "")
+    dec_tx, derr := sdk.decode_tx(tx_send)
+    assert(derr == "" && len(dec_tx.msgs) == 1)
+
+    bc1 := gnoland.gnoland_broadcast_tx_commit(mut nd, tx_send, 1700000100)
+    assert(bc1.err == "" && bc1.deliver_tx.base.code == 0)
+
+    var files []MemFile = make([]MemFile, 0)
+    push(mut files, MemFile{name: "echo.gno", body: "package echo\nfunc Render(p string) string { return \"echo:\" + p }\n"})
+    mp := MemPackage{name: "echo", path: "gno.land/r/u/echo", files: files}
+    tx_add, aerr := keyscli_maketx_addpkg(kb, "alice", "gnoland-keyscli", 0, 1, mp, "", "5000000ugnot", 2000000, 1000, "add echo")
+    assert(aerr == "")
+    bc2 := gnoland.gnoland_broadcast_tx_commit(mut nd, tx_add, 1700000101)
+    assert(bc2.err == "" && bc2.deliver_tx.base.code == 0)
+
+    cli0, cerr := keyscli_make_client(kb, "alice", "gnoland-keyscli", nd)
+    assert(cerr == "")
+    var cli Ref[GnoClient] = cli0
+    rendered, rerr := gnoclient.client_render(mut cli, "gno.land/r/u/echo", "ping")
+    assert(rerr == "" && rendered == "echo:ping")
+
+    // CLA sign & verify
+    cla_doc := "Gno.land Contributor License Agreement v1"
+    cla, cla_err := keyscli_sign_cla(kb, "alice", cla_doc)
+    assert(cla_err == "")
+    assert(keyscli_verify_cla(cla, cla_doc))
+    assert(!keyscli_verify_cla(cla, "tampered document"))
+
+    // Key delete
+    assert(keybase_delete(mut kb, "bob") == "")
+    assert(len(keybase_list(kb)) == 1)
+}

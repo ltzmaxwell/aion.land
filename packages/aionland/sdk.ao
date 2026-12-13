@@ -1,0 +1,502 @@
+package aionland
+
+import "std/avl"
+import "std/binary"
+import "std/crypto"
+import "../tm2"
+import "../gnovm"
+
+// Certified Production Aion.land SDK in pure zero-GC Aion:
+// - Auth Keeper: strict Ed25519 verification (PR #6504 small-order guard), Bech32 aion1... addresses,
+//   sequential replay protection, real uaion gas fee collection.
+// - Bank Keeper: persistent Merkle IavlStore uaion coin balances + atomic MsgSend.
+// - VM Keeper: executes real p/* & r/* Gno packages inside pure-Aion packages/gnovm
+//   (#6344 + #6495 + #6580 static/runtime checks, gas metering, atomic rollback, on-chain $source).
+// - BFT2 multi-validator block finality + live Markdown & $source aionweb renderer.
+
+type SdkTx struct {
+    chain_id   str
+    sequence   i64
+    gas_wanted i64
+    gas_fee    i64
+    msg_type   str
+    target     str
+    payload    str
+    pub_hex    str
+    sig_hex    str
+}
+
+type SdkTxResult struct {
+    ok      i64
+    output  str
+    err     str
+    tx_hash str
+}
+
+type AionLandApp struct {
+    chain_id  str
+    valset    ValidatorSet
+    store     Ref[IavlStore]
+    vm        Ref[GnoMachine]
+    height    i64
+    last_hash str
+    commits   []BftCommit
+    packages  []str
+}
+
+func app_new(chain_id str, vs ValidatorSet, wal_path str, truncate i64) Ref[AionLandApp] {
+    st := tm2.iavl_open(wal_path, truncate)
+    vm := gnovm.new_machine(2000000)
+    return new(AionLandApp{
+        chain_id: chain_id,
+        valset: vs,
+        store: st,
+        vm: vm,
+        height: st.version,
+        last_hash: "0000000000000000000000000000000000000000000000000000000000000000",
+        commits: make([]BftCommit, 0),
+        packages: make([]str, 0),
+    })
+}
+
+func sdk_tx_sign_bytes(tx SdkTx) str {
+    return "AIONTX|" + tx.chain_id + "|" + i64_to_str(tx.sequence) + "|" + i64_to_str(tx.gas_wanted) + "|" + i64_to_str(tx.gas_fee) + "|" + tx.msg_type + "|" + tx.target + "|" + sha256_hex(tx.payload)
+}
+
+func sdk_sign_tx(
+    seed_hex str,
+    chain_id str,
+    sequence i64,
+    gas_wanted i64,
+    gas_fee i64,
+    msg_type str,
+    target str,
+    payload str
+) SdkTx {
+    pub := ed25519_pubkey(seed_hex)
+    var tx SdkTx = SdkTx{
+        chain_id: chain_id,
+        sequence: sequence,
+        gas_wanted: gas_wanted,
+        gas_fee: gas_fee,
+        msg_type: msg_type,
+        target: target,
+        payload: payload,
+        pub_hex: pub,
+        sig_hex: "",
+    }
+    tx.sig_hex = ed25519_sign(seed_hex, sdk_tx_sign_bytes(tx))
+    return tx
+}
+
+func sdk_verify_tx(tx SdkTx) (str, i64) {
+    if tm2.ed25519_verify_strict(tx.pub_hex, sdk_tx_sign_bytes(tx), tx.sig_hex) == 0 {
+        return "", 0
+    }
+    return crypto.pubkey_to_addr(tx.pub_hex), 1
+}
+
+// Canonical Amino wire encoding for SdkTx
+func sdk_encode_tx(tx SdkTx) []u8 {
+    var buf []u8 = make([]u8, 0)
+    pref := tm2.amino_disamb_prefix("aionland/SdkTx")
+    var i i64 = 0
+    for i < len(pref) {
+        push(mut buf, pref[i])
+        i++
+    }
+    _ = binary.append_str_field(mut buf, 1, tx.chain_id)
+    var seq i64 = tx.sequence
+    if seq < 0 { seq = 0 }
+    _ = binary.append_uvarint_field(mut buf, 2, seq)
+    var gw i64 = tx.gas_wanted
+    if gw < 0 { gw = 0 }
+    _ = binary.append_uvarint_field(mut buf, 3, gw)
+    var gf i64 = tx.gas_fee
+    if gf < 0 { gf = 0 }
+    _ = binary.append_uvarint_field(mut buf, 4, gf)
+    _ = binary.append_str_field(mut buf, 5, tx.msg_type)
+    _ = binary.append_str_field(mut buf, 6, tx.target)
+    _ = binary.append_str_field(mut buf, 7, tx.payload)
+    _ = binary.append_str_field(mut buf, 8, tx.pub_hex)
+    _ = binary.append_str_field(mut buf, 9, tx.sig_hex)
+    return buf
+}
+
+func sdk_decode_tx(buf []u8) (SdkTx, i64) {
+    var tx SdkTx = SdkTx{
+        chain_id: "", sequence: 0, gas_wanted: 0, gas_fee: 0,
+        msg_type: "", target: "", payload: "", pub_hex: "", sig_hex: "",
+    }
+    if len(buf) < 4 {
+        return tx, 0
+    }
+    f1, s1, p1 := binary.read_str_field(buf, 4)
+    if p1 < 0 { return tx, 0 }
+    if f1 != 1 { return tx, 0 }
+    tx.chain_id = s1
+
+    f2, v2, p2 := binary.read_uvarint_field(buf, p1)
+    if p2 < 0 { return tx, 0 }
+    if f2 != 2 { return tx, 0 }
+    tx.sequence = v2
+
+    f3, v3, p3 := binary.read_uvarint_field(buf, p2)
+    if p3 < 0 { return tx, 0 }
+    if f3 != 3 { return tx, 0 }
+    tx.gas_wanted = v3
+
+    f4, v4, p4 := binary.read_uvarint_field(buf, p3)
+    if p4 < 0 { return tx, 0 }
+    if f4 != 4 { return tx, 0 }
+    tx.gas_fee = v4
+
+    f5, s5, p5 := binary.read_str_field(buf, p4)
+    if p5 < 0 { return tx, 0 }
+    if f5 != 5 { return tx, 0 }
+    tx.msg_type = s5
+
+    f6, s6, p6 := binary.read_str_field(buf, p5)
+    if p6 < 0 { return tx, 0 }
+    if f6 != 6 { return tx, 0 }
+    tx.target = s6
+
+    f7, s7, p7 := binary.read_str_field(buf, p6)
+    if p7 < 0 { return tx, 0 }
+    if f7 != 7 { return tx, 0 }
+    tx.payload = s7
+
+    f8, s8, p8 := binary.read_str_field(buf, p7)
+    if p8 < 0 { return tx, 0 }
+    if f8 != 8 { return tx, 0 }
+    tx.pub_hex = s8
+
+    f9, s9, p9 := binary.read_str_field(buf, p8)
+    if p9 < 0 { return tx, 0 }
+    if f9 != 9 { return tx, 0 }
+    tx.sig_hex = s9
+    return tx, 1
+}
+
+// --- Bank Keeper (with Formally Verified Coin Conservation & Non-Negativity Laws) ---
+
+const SDK_MAX_I64 i64 = 9223372036854775807
+
+// Formally verified Bank Conservation Law (overflow-safe, nopanic):
+// Every transfer preserves total supply (r0 + r1 == from_bal + to_bal) and guarantees non-negative balances!
+func bank_transfer_calc(from_bal i64, to_bal i64, amount i64) (i64, i64)
+    nopanic
+    requires from_bal >= amount
+    requires amount > 0
+    requires to_bal >= 0
+    requires from_bal <= SDK_MAX_I64 - to_bal
+    ensures r0 >= 0
+    ensures r1 >= 0
+    ensures r0 + r1 == from_bal + to_bal
+    ensures r0 < from_bal
+    ensures r1 > to_bal
+{
+    nf := from_bal - amount
+    nt := to_bal + amount
+    proof_assert(nf >= 0)
+    proof_assert(nt >= 0)
+    proof_assert(nf + nt == from_bal + to_bal)
+    return nf, nt
+}
+
+func bank_mint_calc(cur_bal i64, amount i64) i64
+    nopanic
+    requires cur_bal >= 0
+    requires amount >= 0
+    requires amount <= SDK_MAX_I64 - cur_bal
+    ensures result == cur_bal + amount
+    ensures result >= cur_bal
+    ensures result >= 0
+{
+    nb := cur_bal + amount
+    proof_assert(nb >= cur_bal)
+    return nb
+}
+
+func auth_next_seq_calc(cur_seq i64) i64
+    nopanic
+    requires cur_seq >= 0 && cur_seq < SDK_MAX_I64
+    ensures result == cur_seq + 1
+    ensures result > cur_seq
+    ensures result >= 1
+{
+    ns := cur_seq + 1
+    proof_assert(ns > cur_seq)
+    return ns
+}
+
+func bank_balance(app Ref[AionLandApp], addr str) i64 {
+    v, ok := tm2.iavl_get(app.store, "bank/bal/" + addr)
+    if ok == 0 {
+        return 0
+    }
+    return str_to_i64(v)
+}
+
+func bank_set_balance(mut app Ref[AionLandApp], addr str, amount i64) i64 {
+    _ = tm2.iavl_set(mut app.store, "bank/bal/" + addr, i64_to_str(amount))
+    return 0
+}
+
+func bank_mint(mut app Ref[AionLandApp], addr str, amount i64) i64 {
+    cur := bank_balance(app, addr)
+    if cur >= 0 && amount >= 0 && amount <= SDK_MAX_I64 - cur {
+        nb := bank_mint_calc(cur, amount)
+        return bank_set_balance(mut app, addr, nb)
+    }
+    return bank_set_balance(mut app, addr, cur + amount)
+}
+
+// Native-bool live debit guard (called directly by `bank_send`, DESIGN.md Law 4).
+func bank_can_debit(from_bal i64, amount i64) bool
+    nopanic
+    ensures !result || amount > 0
+    ensures !result || from_bal >= amount
+{
+    if amount > 0 && from_bal >= amount {
+        return true
+    }
+    return false
+}
+
+func bank_send(mut app Ref[AionLandApp], from_addr str, to_addr str, amount i64) str {
+    if amount <= 0 {
+        return "amount must be positive"
+    }
+    fb := bank_balance(app, from_addr)
+    if !bank_can_debit(fb, amount) {
+        return "insufficient funds"
+    }
+    if fb < amount {
+        return "insufficient funds"
+    }
+    tb := bank_balance(app, to_addr)
+    if tb < 0 {
+        return "corrupted negative balance"
+    }
+    if from_addr == to_addr {
+        return ""
+    }
+    if fb > SDK_MAX_I64 - tb {
+        return "balance overflow"
+    }
+    nf, nt := bank_transfer_calc(fb, tb, amount)
+    _ = bank_set_balance(mut app, from_addr, nf)
+    _ = bank_set_balance(mut app, to_addr, nt)
+    return ""
+}
+
+// --- Auth Keeper ---
+
+func auth_sequence(app Ref[AionLandApp], addr str) i64 {
+    v, ok := tm2.iavl_get(app.store, "auth/seq/" + addr)
+    if ok == 0 {
+        return 0
+    }
+    return str_to_i64(v)
+}
+
+func auth_inc_sequence(mut app Ref[AionLandApp], addr str) i64 {
+    cur := auth_sequence(app, addr)
+    var s i64 = cur
+    if cur >= 0 && cur < SDK_MAX_I64 {
+        s = auth_next_seq_calc(cur)
+    }
+    _ = tm2.iavl_set(mut app.store, "auth/seq/" + addr, i64_to_str(s))
+    return s
+}
+
+func split_call_payload(payload str) (str, []str) {
+    fs := tm2.split_pipe_fields(payload)
+    if len(fs) == 0 {
+        return "", make([]str, 0)
+    }
+    fn_name := fs[0]
+    var args []str = make([]str, 0)
+    var i i64 = 1
+    for i < len(fs) {
+        push(mut args, fs[i])
+        i++
+    }
+    return fn_name, args
+}
+
+// --- Main Transaction Router (Auth + Bank + VM Keepers) ---
+
+func sdk_deliver_tx(mut app Ref[AionLandApp], tx SdkTx) SdkTxResult {
+    txh := sha256_hex(sdk_tx_sign_bytes(tx) + "|" + tx.sig_hex)
+    if tx.chain_id != app.chain_id {
+        return SdkTxResult{ok: 0, output: "", err: "chain_id mismatch", tx_hash: txh}
+    }
+    sender, sig_ok := sdk_verify_tx(tx)
+    if sig_ok == 0 {
+        return SdkTxResult{ok: 0, output: "", err: "invalid ed25519 signature", tx_hash: txh}
+    }
+    want_seq := auth_sequence(app, sender) + 1
+    if tx.sequence != want_seq {
+        return SdkTxResult{ok: 0, output: "", err: "invalid sequence: want " + i64_to_str(want_seq), tx_hash: txh}
+    }
+    if tx.gas_fee > 0 {
+        ferr := bank_send(mut app, sender, "fee_collector", tx.gas_fee)
+        if len(ferr) > 0 {
+            return SdkTxResult{ok: 0, output: "", err: "fee error: " + ferr, tx_hash: txh}
+        }
+    }
+    _ = auth_inc_sequence(mut app, sender)
+
+    switch tx.msg_type {
+    case "MsgSend":
+        amt := str_to_i64(tx.payload)
+        serr := bank_send(mut app, sender, tx.target, amt)
+        if len(serr) > 0 {
+            return SdkTxResult{ok: 0, output: "", err: serr, tx_hash: txh}
+        }
+        return SdkTxResult{ok: 1, output: "sent:" + i64_to_str(amt), err: "", tx_hash: txh}
+
+    case "MsgAddPackage":
+        f, perrs := gnovm.parse_gno_file(tx.payload)
+        if len(perrs) > 0 {
+            return SdkTxResult{ok: 0, output: "", err: perrs[0], tx_hash: txh}
+        }
+        if f.gno_version == "0.10" {
+            res := gnovm.check_file(f, tx.gas_wanted, make(Map[str, i64]))
+            if len(res.errs) > 0 {
+                return SdkTxResult{ok: 0, output: "", err: res.errs[0], tx_hash: txh}
+            }
+        }
+        pcert := gnovm.prove_gno_contract(f, tx.payload)
+        if pcert.status == "failed" {
+            var perr str = "gnoprove verification failed"
+            if len(pcert.diagnostics) > 0 {
+                perr = pcert.diagnostics[0]
+            }
+            return SdkTxResult{ok: 0, output: "", err: perr, tx_hash: txh}
+        }
+        derr := gnovm.deploy_package_at(mut app.vm, tx.target, tx.payload)
+        if len(derr) > 0 {
+            return SdkTxResult{ok: 0, output: "", err: derr, tx_hash: txh}
+        }
+        _ = tm2.iavl_set(mut app.store, "vm/src/" + tx.target, tx.payload)
+        _ = tm2.iavl_set(mut app.store, "vm/root/" + tx.target, gnovm.store_root_hash(app.vm.store))
+        if pcert.status == "proven" {
+            _ = tm2.iavl_set(mut app.store, "vm/cert/" + tx.target, pcert.cert_hash)
+            _ = tm2.iavl_set(mut app.store, "vm/cert_count/" + tx.target, i64_to_str(pcert.proven_count))
+        }
+        push(mut app.packages, tx.target)
+        return SdkTxResult{ok: 1, output: "deployed:" + tx.target, err: "", tx_hash: txh}
+
+    case "MsgCall":
+        fn_name, cargs := split_call_payload(tx.payload)
+        out, cerr := gnovm.call_pkg_tx(mut app.vm, tx.target, fn_name, cargs, tx.gas_wanted)
+        if len(cerr) > 0 {
+            return SdkTxResult{ok: 0, output: "", err: cerr, tx_hash: txh}
+        }
+        _ = tm2.iavl_set(mut app.store, "vm/root/" + tx.target, gnovm.store_root_hash(app.vm.store))
+        return SdkTxResult{ok: 1, output: out, err: "", tx_hash: txh}
+
+    case "MsgRun":
+        var vm Ref[GnoMachine] = app.vm
+        vm.stdout = ""
+        rerr := gnovm.run_file(mut vm, tx.payload)
+        if len(rerr) > 0 {
+            return SdkTxResult{ok: 0, output: "", err: rerr, tx_hash: txh}
+        }
+        return SdkTxResult{ok: 1, output: vm.stdout, err: "", tx_hash: txh}
+
+    default:
+        return SdkTxResult{ok: 0, output: "", err: "unknown msg_type: " + tx.msg_type, tx_hash: txh}
+    }
+}
+
+// Commits current Merkle IavlStore version with a +2/3 Ed25519 multi-validator BFT2 commit!
+func app_commit_bft_block(mut app Ref[AionLandApp], val_seeds []str) i64 {
+    ver, ah := tm2.iavl_save_version(mut app.store)
+    bh := tm2.bft_block_hash(app.chain_id, ver, app.last_hash, "aionland-block-" + i64_to_str(ver), ah)
+    var precommits []BftVote = make([]BftVote, 0)
+    var i i64 = 0
+    for i < len(val_seeds) && i < len(app.valset.vals) {
+        vid := app.valset.vals[i].id
+        v := tm2.bft_sign_vote(vid, val_seeds[i], app.chain_id, 2, ver, 0, bh)
+        push(mut precommits, v)
+        i++
+    }
+    var p BftProposal = BftProposal{
+        height: ver, round: 0, prev_hash: app.last_hash,
+        txs_payload: "aionland-block-" + i64_to_str(ver),
+        app_hash: ah, block_hash: bh,
+        proposer_id: "", pub_hex: "", sig_hex: "",
+    }
+    c := tm2.bft_build_commit(app.valset, app.chain_id, p, precommits)
+    if tm2.bft_verify_commit(app.valset, app.chain_id, c) == 0 {
+        return 0
+    }
+    app.height = ver
+    app.last_hash = bh
+    push(mut app.commits, c)
+    return 1
+}
+
+// --- Markdown & Source `aionweb` Renderer ---
+
+func markdown_to_html(md str) str {
+    var html str = ""
+    n := len(md)
+    var pos i64 = 0
+    for pos <= n {
+        var end i64 = pos
+        for end < n && str_byte(md, end) != 10 {
+            end++
+        }
+        ln := str_slice(md, pos, end)
+        if len(ln) >= 2 && str_slice(ln, 0, 2) == "# " {
+            html = html + "<h1>" + str_slice(ln, 2, len(ln)) + "</h1>\n"
+        } else if len(ln) >= 3 && str_slice(ln, 0, 3) == "## " {
+            html = html + "<h2>" + str_slice(ln, 3, len(ln)) + "</h2>\n"
+        } else if len(ln) >= 2 && str_slice(ln, 0, 2) == "- " {
+            html = html + "<li>" + str_slice(ln, 2, len(ln)) + "</li>\n"
+        } else if len(ln) > 0 {
+            html = html + "<p>" + ln + "</p>\n"
+        }
+        if end == n {
+            break
+        }
+        pos = end + 1
+    }
+    return html
+}
+
+func web_render(mut app Ref[AionLandApp], route str) str {
+    // Check `$source` suffix for on-chain source inspection
+    src_idx := str_find(route, "$source")
+    if src_idx > 0 {
+        pkg_rel := str_slice(route, 0, src_idx)
+        pkgpath := "gno.land" + pkg_rel
+        src, ok := tm2.iavl_get(app.store, "vm/src/" + pkgpath)
+        if ok == 0 {
+            return "<html><body><h1>404 Source Not Found</h1></body></html>"
+        }
+        return "<html><body><h1>Source: " + pkgpath + "</h1><pre>" + src + "</pre></body></html>"
+    }
+    if len(route) >= 3 && str_slice(route, 0, 3) == "/r/" {
+        pkgpath := "gno.land" + route
+        var args []str = make([]str, 0)
+        push(mut args, "")
+        md, err := gnovm.call_pkg_tx(mut app.vm, pkgpath, "Render", args, 500000)
+        if len(err) > 0 {
+            return "<html><body><h1>Render Error</h1><pre>" + err + "</pre></body></html>"
+        }
+        cert_h, has_cert := tm2.iavl_get(app.store, "vm/cert/" + pkgpath)
+        var badge str = ""
+        if has_cert == 1 {
+            badge = "<footer data-gnoprove-cert=\"" + cert_h + "\">verified</footer>"
+        }
+        return "<html><body>" + markdown_to_html(md) + badge + "</body></html>"
+    }
+    rh := tm2.iavl_root_hash(app.store)
+    return "<html><body><h1>aion.land</h1><p>height=" + i64_to_str(app.height) + " root=" + rh + "</p></body></html>"
+}

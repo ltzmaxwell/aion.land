@@ -1,0 +1,233 @@
+package storage
+
+import "../bft/abci"
+import "../bft/blockstore"
+import "../bft/state"
+import "../bft/types"
+import "../bft/wal"
+import "../crypto"
+import "../crypto/merkle"
+import "../p2p"
+
+func test_disk_persistence_crash_recovery_and_double_sign_reload() {
+    base := "/tmp/tm2_storage_test_dir"
+    assert(init_home_dirs(base) == "")
+    _ = file_remove(base + "/data/kv.wal")
+    _ = file_remove(base + "/data/cs.wal")
+    _ = file_remove(base + "/data/blockstore.wal")
+    _ = file_remove(base + "/data/priv_validator_state.json")
+
+    // 1. DiskKV set/delete + simulated torn crash tail -> reopen recovers intact records!
+    dkv0, e1 := disk_kv_open(base + "/data/kv.wal")
+    assert(e1 == "")
+    var dkv Ref[DiskKV] = dkv0
+    assert(disk_kv_set(mut dkv, str_to_bytes("alice"), str_to_bytes("1000ugnot")) == "")
+    assert(disk_kv_set(mut dkv, str_to_bytes("bob"), str_to_bytes("500ugnot")) == "")
+    assert(disk_kv_delete(mut dkv, str_to_bytes("bob")) == "")
+    // Append torn crash garbage at the end of kv.wal
+    _ = file_pwrite(dkv.fd, dkv.write_off, str_to_bytes("TORN_CRASH_TAIL"))
+    disk_kv_close(mut dkv)
+
+    dkv2, e2 := disk_kv_open(base + "/data/kv.wal")
+    assert(e2 == "")
+    var dkv_re Ref[DiskKV] = dkv2
+    va, oka := disk_kv_get(dkv_re, str_to_bytes("alice"))
+    assert(oka && bytes_to_str(va) == "1000ugnot")
+    _, okb := disk_kv_get(dkv_re, str_to_bytes("bob"))
+    assert(!okb)
+    disk_kv_close(mut dkv_re)
+
+    // 2. DiskFilePV atomic persistence: sign at (H=5, R=0, Prevote) -> reboot -> double-sign REJECTED!
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("disk-pv-seed-1234567890123456789"))
+    assert(save_priv_validator_key(base + "/config/priv_validator_key.json", pv) == "")
+    pv_loaded, lerr := load_priv_validator_key(base + "/config/priv_validator_key.json")
+    assert(lerr == "" && crypto.bytes_eq_ct(pv_loaded.seed, pv.seed))
+
+    fpv0, ferr := load_priv_validator_state(base + "/data/priv_validator_state.json", pv_loaded)
+    assert(ferr == "")
+    var fpv Ref[FilePV] = fpv0
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    addr := crypto.ed25519_pubkey_address(pk)
+    var bid_a BlockID = types.zero_block_id()
+    bid_a.hash = str_to_bytes("01234567890123456789012345678901")
+    v1 := Vote{
+        vote_type: types.PREVOTE_TYPE,
+        height: 5,
+        round: 0,
+        block_id: bid_a,
+        timestamp_sec: 1700000005,
+        validator_address: addr,
+        validator_index: 0,
+        signature: make([]u8, 0),
+    }
+    sv1, s1e := disk_pv_sign_vote(mut fpv, base + "/data/priv_validator_state.json", "gnoland-disk", v1)
+    assert(s1e == "" && len(sv1.signature) == 64)
+
+    // Simulate process restart: reload FilePV from priv_validator_state.json!
+    fpv_re0, fre := load_priv_validator_state(base + "/data/priv_validator_state.json", pv_loaded)
+    assert(fre == "")
+    var fpv_re Ref[FilePV] = fpv_re0
+    assert(fpv_re.state.height == 5 && fpv_re.state.round == 0)
+
+    // Attempting to sign a DIFFERENT block at same (H=5, R=0, Prevote) MUST FAIL after restart!
+    var bid_b BlockID = types.zero_block_id()
+    bid_b.hash = str_to_bytes("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX")
+    v_evil := Vote{
+        vote_type: types.PREVOTE_TYPE,
+        height: 5,
+        round: 0,
+        block_id: bid_b,
+        timestamp_sec: 1700000005,
+        validator_address: addr,
+        validator_index: 0,
+        signature: make([]u8, 0),
+    }
+    _, evil_err := disk_pv_sign_vote(mut fpv_re, base + "/data/priv_validator_state.json", "gnoland-disk", v_evil)
+    assert(evil_err != "")
+
+    // 3. DiskWAL write + EndHeight(1) + height-2 record + torn crash tail -> reload & replay!
+    dw0, we := disk_wal_open(base + "/data/cs.wal")
+    assert(we == "")
+    var dw Ref[DiskWAL] = dw0
+    assert(disk_wal_write(mut dw, wal.WAL_MSG_PROPOSAL, 1, str_to_bytes("prop1")) == "")
+    assert(disk_wal_write_end_height(mut dw, 1) == "")
+    assert(disk_wal_write(mut dw, wal.WAL_MSG_PROPOSAL, 2, str_to_bytes("prop2")) == "")
+    _ = file_pwrite(dw.fd, dw.write_off, str_to_bytes("TORN_WAL_TAIL"))
+    disk_wal_close(mut dw)
+
+    dw2, we2 := disk_wal_open(base + "/data/cs.wal")
+    assert(we2 == "")
+    var dw_re Ref[DiskWAL] = dw2
+    recs, found := wal.wal_search_for_end_height(dw_re.cwal, 1)
+    assert(found && len(recs) == 1 && bytes_to_str(recs[0].payload) == "prop2")
+    disk_wal_close(mut dw_re)
+
+    // 4. DiskBlockStore save + drop + reload + NodeKey + GenesisBundle round-trip
+    nk := p2p.node_key_from_seed(str_to_bytes("disk-nodekey-seed-12345678901234"))
+    assert(save_node_key(base + "/config/node_key.json", nk) == "")
+    nk_re, nke := load_node_key(base + "/config/node_key.json")
+    assert(nke == "" && p2p.node_key_id(nk_re) == p2p.node_key_id(nk))
+
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, types.new_validator(pk, 10))
+    var accs []GenesisAccount = make([]GenesisAccount, 0)
+    push(mut accs, GenesisAccount{address: addr, coins: "1000000ugnot"})
+    gb := GenesisBundle{
+        doc: GenesisDoc{
+            genesis_time_sec: 1700000000,
+            chain_id: "gnoland-disk",
+            initial_height: 1,
+            consensus_params: abci.default_consensus_params(),
+            validators: vals,
+            app_hash: make([]u8, 0),
+            app_state_json: "{}",
+        },
+        accounts: accs,
+    }
+    assert(save_genesis_bundle(base + "/config/genesis.cfg", gb) == "")
+    gb_re, gbe := load_genesis_bundle(base + "/config/genesis.cfg")
+    assert(gbe == "" && gb_re.doc.chain_id == "gnoland-disk" && len(gb_re.doc.validators) == 1 && len(gb_re.accounts) == 1)
+
+    st, ste := state.make_genesis_state(gb_re.doc)
+    assert(ste == "")
+    var txs []Bytes = make([]Bytes, 0)
+    push(mut txs, Bytes{data: str_to_bytes("persisted-tx-1")})
+    blk1 := state.state_make_block(st, 1, txs, types.empty_commit(), addr, 1700000001)
+    parts1 := types.new_part_set_from_data(types.block_hash(blk1), types.BLOCK_PART_SIZE_BYTES)
+
+    dbs0, bse := disk_bs_open(base + "/data/blockstore.wal")
+    assert(bse == "")
+    var dbs Ref[DiskBlockStore] = dbs0
+    assert(disk_bs_save_block(mut dbs, blk1, parts1, types.empty_commit()) == "")
+    disk_bs_close(mut dbs)
+
+    dbs2, bse2 := disk_bs_open(base + "/data/blockstore.wal")
+    assert(bse2 == "")
+    var dbs_re Ref[DiskBlockStore] = dbs2
+    assert(blockstore.bs_height(dbs_re.bs) == 1)
+    blk_re, bok := blockstore.bs_load_block(dbs_re.bs, 1)
+    assert(bok && blk_re.header.height == 1 && len(blk_re.txs) == 1 && bytes_to_str(blk_re.txs[0].data) == "persisted-tx-1")
+    disk_bs_close(mut dbs_re)
+}
+
+func test_disk_kv_compaction_and_config_toml_and_genesis_json() {
+    base := "/tmp/tm2_storage_compact_test"
+    assert(init_home_dirs(base) == "")
+    _ = file_remove(base + "/data/c.wal")
+
+    dkv0, e1 := disk_kv_open(base + "/data/c.wal")
+    assert(e1 == "")
+    var dkv Ref[DiskKV] = dkv0
+    // Write 10 overwrites + deletes, then compact and confirm WAL shrinks & stays intact on reload!
+    var i i64 = 0
+    for i < 10 {
+        assert(disk_kv_set(mut dkv, str_to_bytes("k_keep"), str_to_bytes("val_" + i64_to_str(i))) == "")
+        assert(disk_kv_set(mut dkv, str_to_bytes("k_del"), str_to_bytes("garbage_" + i64_to_str(i))) == "")
+        i++
+    }
+    assert(disk_kv_delete(mut dkv, str_to_bytes("k_del")) == "")
+    before_sz := dkv.write_off
+    assert(disk_kv_compact(mut dkv) == "")
+    after_sz := dkv.write_off
+    assert(after_sz < before_sz)
+    disk_kv_close(mut dkv)
+
+    dkv2, e2 := disk_kv_open(base + "/data/c.wal")
+    assert(e2 == "")
+    var dkv_re Ref[DiskKV] = dkv2
+    v, ok := disk_kv_get(dkv_re, str_to_bytes("k_keep"))
+    assert(ok && bytes_to_str(v) == "val_9")
+    _, okd := disk_kv_get(dkv_re, str_to_bytes("k_del"))
+    assert(!okd)
+    disk_kv_close(mut dkv_re)
+
+    // Standard config.toml save & reload
+    cfg := default_tm2_config("val-toml", 26656, 26657, "127.0.0.1:26657,127.0.0.1:26658")
+    assert(save_config_toml(base + "/config/config.toml", cfg) == "")
+    cfg_re, ce := load_config_toml(base + "/config/config.toml")
+    assert(ce == "" && cfg_re.moniker == "val-toml" && cfg_re.p2p_laddr == "tcp://127.0.0.1:26656" && cfg_re.persistent_peers == "127.0.0.1:26657,127.0.0.1:26658" && cfg_re.timeout_propose_ms == 800)
+
+    // Standard genesis.json emission
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("genjson-seed-1234567890123456789"))
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, types.new_validator(pk, 10))
+    var accs []GenesisAccount = make([]GenesisAccount, 0)
+    push(mut accs, GenesisAccount{address: crypto.ed25519_pubkey_address(pk), coins: "500ugnot"})
+    gb := GenesisBundle{
+        doc: GenesisDoc{
+            genesis_time_sec: 1700000000, chain_id: "gnoland-json", initial_height: 1,
+            consensus_params: abci.default_consensus_params(), validators: vals,
+            app_hash: make([]u8, 0), app_state_json: "{}",
+        },
+        accounts: accs,
+    }
+    assert(save_genesis_json(base + "/config/genesis.json", gb) == "")
+    jbz, je := read_file_all(base + "/config/genesis.json")
+    assert(je == "" && len(jbz) > 80)
+}
+
+func test_encrypted_gnokey_keystore_bip39_secp256k1() {
+    base := "/tmp/tm2_storage_keystore_test"
+    _ = dir_mkdir_all(base)
+    mnemonic := "source bonus chronic canvas draft south burst lottery vacant surface solve popular case indicate oppose farm nothing bullet exhibit title speed wink action roast"
+    ki, err := keystore_add_key(base, "test1", mnemonic, "", "s3cr3t-pass!")
+    assert(err == "")
+    assert(ki.name == "test1" && ki.algo == "secp256k1")
+    assert(ki.address == "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5")
+
+    // Wrong password MUST be rejected by constant-time MAC check!
+    _, _, bad_err := keystore_load_privkey(base, "test1", "wrong-password")
+    assert(bad_err != "")
+
+    // Correct password recovers the exact BIP-32 m/44'/118'/0'/0/0 secp256k1 private key!
+    priv, ki2, ok_err := keystore_load_privkey(base, "test1", "s3cr3t-pass!")
+    assert(ok_err == "" && ki2.address == "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5")
+    assert(crypto.bytes_to_hex(priv) == "ea97b9fddb7e6bf6867090a7a819657047949fbb9466d617f940538efd888605")
+
+    // List & show work cleanly
+    shown, se := keystore_show_key(base, "test1")
+    assert(se == "" && shown.address == ki.address)
+    ks, le := keystore_list_keys(base)
+    assert(le == "" && len(ks) >= 1)
+}

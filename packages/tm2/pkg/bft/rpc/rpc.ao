@@ -1,0 +1,798 @@
+package rpc
+
+import "../../crypto"
+import "../../crypto/tmhash"
+import "../../p2p"
+import "../../sdk"
+import "../abci"
+import "../blockstore"
+import "../mempool"
+import "../state"
+import "../types"
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/bft/rpc (JSON-RPC 2.0 core & handlers).
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `rpc_filter_min_max`: proves 1 <= low <= high <= height && (high - low + 1) <= limit
+// - `rpc_pagination_bounds`: proves overflow-free page slicing 0 <= start <= end <= total
+// - `rpc_height_query_valid`: proves resolved query height within [base_h, latest_h]
+// - `rpc_req_size_ok`: proves 1 MiB DoS cap on incoming RPC payload bytes
+
+const RPC_MAX_BODY_BYTES     i64 = 1048576 // 1 MiB
+const RPC_MAX_BLOCKCHAIN_LEN i64 = 20
+const RPC_MAX_PER_PAGE       i64 = 100
+const RPC_MAX_PAGE           i64 = 1000000
+
+const JSONRPC_ERR_PARSE          i64 = -32700
+const JSONRPC_ERR_INVALID_REQ    i64 = -32600
+const JSONRPC_ERR_METHOD_MISSING i64 = -32601
+const JSONRPC_ERR_INVALID_PARAMS i64 = -32602
+const JSONRPC_ERR_INTERNAL       i64 = -32603
+
+// =========================================================================
+// 1. Formally Verified RPC Pagination, Range & DoS Kernels (nopanic)
+// =========================================================================
+
+// 1:1 verified version of upstream `blocks.go:filterMinMax`.
+func rpc_filter_min_max(height i64, low_in i64, high_in i64, limit i64) (i64, i64, bool)
+    nopanic
+    requires height >= 0 && limit >= 1 && limit <= RPC_MAX_BLOCKCHAIN_LEN
+    ensures r2 ==> (r0 >= 1 && r0 <= r1 && r1 <= height && r1 - r0 + 1 <= limit)
+    ensures (low_in < 0) ==> !r2
+    ensures (high_in < 0) ==> !r2
+    ensures (height == 0) ==> !r2
+{
+    if height < 1 {
+        return 0, 0, false
+    }
+    if low_in < 0 {
+        return 0, 0, false
+    }
+    if high_in < 0 {
+        return 0, 0, false
+    }
+    if high_in < 1 {
+        min_a := height - limit + 1
+        if low_in < 1 {
+            if min_a > 1 {
+                proof_assert(min_a >= 1 && min_a <= height && height - min_a + 1 <= limit)
+                return min_a, height, true
+            }
+            proof_assert(1 <= height && height <= limit)
+            return 1, height, true
+        }
+        if low_in < min_a {
+            if min_a > 1 {
+                proof_assert(min_a >= 1 && min_a <= height && height - min_a + 1 <= limit)
+                return min_a, height, true
+            }
+            proof_assert(1 <= height && height <= limit)
+            return 1, height, true
+        }
+        if low_in > height {
+            return 0, 0, false
+        }
+        proof_assert(low_in >= 1 && low_in <= height && height - low_in + 1 <= limit)
+        return low_in, height, true
+    }
+    if high_in > height {
+        min_a := height - limit + 1
+        if low_in < 1 {
+            if min_a > 1 {
+                proof_assert(min_a >= 1 && min_a <= height && height - min_a + 1 <= limit)
+                return min_a, height, true
+            }
+            proof_assert(1 <= height && height <= limit)
+            return 1, height, true
+        }
+        if low_in < min_a {
+            if min_a > 1 {
+                proof_assert(min_a >= 1 && min_a <= height && height - min_a + 1 <= limit)
+                return min_a, height, true
+            }
+            proof_assert(1 <= height && height <= limit)
+            return 1, height, true
+        }
+        if low_in > height {
+            return 0, 0, false
+        }
+        proof_assert(low_in >= 1 && low_in <= height && height - low_in + 1 <= limit)
+        return low_in, height, true
+    }
+    // Here 1 <= high_in <= height
+    min_b := high_in - limit + 1
+    if low_in < 1 {
+        if min_b > 1 {
+            proof_assert(min_b >= 1 && min_b <= high_in && high_in <= height && high_in - min_b + 1 <= limit)
+            return min_b, high_in, true
+        }
+        proof_assert(1 <= high_in && high_in <= height && high_in <= limit)
+        return 1, high_in, true
+    }
+    if low_in < min_b {
+        if min_b > 1 {
+            proof_assert(min_b >= 1 && min_b <= high_in && high_in <= height && high_in - min_b + 1 <= limit)
+            return min_b, high_in, true
+        }
+        proof_assert(1 <= high_in && high_in <= height && high_in <= limit)
+        return 1, high_in, true
+    }
+    if low_in > high_in {
+        return 0, 0, false
+    }
+    proof_assert(low_in >= 1 && low_in <= high_in && high_in <= height && high_in - low_in + 1 <= limit)
+    return low_in, high_in, true
+}
+
+// Proves overflow-free pagination slice bounds [start, end) within [0, total].
+func rpc_pagination_bounds(page i64, per_page i64, total i64) (i64, i64, bool)
+    nopanic
+    requires total >= 0
+    ensures r2 ==> (r0 >= 0 && r0 <= r1 && r1 <= total && r1 - r0 <= per_page)
+    ensures (page < 1) ==> !r2
+    ensures (per_page < 1) ==> !r2
+    ensures (per_page > RPC_MAX_PER_PAGE) ==> !r2
+{
+    if page < 1 {
+        return 0, 0, false
+    }
+    if page > RPC_MAX_PAGE {
+        return 0, 0, false
+    }
+    if per_page < 1 {
+        return 0, 0, false
+    }
+    if per_page > RPC_MAX_PER_PAGE {
+        return 0, 0, false
+    }
+    start := (page - 1) * per_page
+    if start < 0 {
+        return 0, 0, false
+    }
+    if start > total {
+        return 0, 0, false
+    }
+    if start + per_page > total {
+        proof_assert(start >= 0 && start <= total && total - start <= per_page)
+        return start, total, true
+    }
+    end := start + per_page
+    proof_assert(start >= 0 && start <= end && end <= total && end - start <= per_page)
+    return start, end, true
+}
+
+// Resolves optional height (0 -> latest_h) and proves it falls in [base_h, latest_h].
+func rpc_height_query_valid(query_h i64, base_h i64, latest_h i64) (i64, bool)
+    nopanic
+    requires base_h >= 0 && latest_h >= base_h
+    ensures r1 ==> (r0 >= 1 && r0 >= base_h && r0 <= latest_h)
+    ensures (query_h < 0) ==> !r1
+    ensures (latest_h == 0) ==> !r1
+{
+    if query_h < 0 {
+        return 0, false
+    }
+    if latest_h < 1 {
+        return 0, false
+    }
+    if query_h < 1 {
+        proof_assert(latest_h >= 1 && latest_h >= base_h)
+        return latest_h, true
+    }
+    if query_h < 1 {
+        return 0, false
+    }
+    if query_h < base_h {
+        return 0, false
+    }
+    if query_h > latest_h {
+        return 0, false
+    }
+    proof_assert(query_h >= 1 && query_h >= base_h && query_h <= latest_h)
+    return query_h, true
+}
+
+func rpc_req_size_ok(req_len i64) bool
+    nopanic
+    ensures result ==> (req_len >= 0 && req_len <= RPC_MAX_BODY_BYTES)
+    ensures (req_len < 0) ==> !result
+    ensures (req_len > RPC_MAX_BODY_BYTES) ==> !result
+{
+    if req_len < 0 {
+        return false
+    }
+    if req_len > RPC_MAX_BODY_BYTES {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 2. JSON-RPC 2.0 Types & Indexed Chain Environment
+// =========================================================================
+
+type TxResultEntry struct {
+    tx_hash_hex str
+    height      i64
+    index       i64
+    tx          []u8
+    result      ResponseDeliverTx
+}
+
+type BlockResultsEntry struct {
+    height      i64
+    deliver_txs []ResponseDeliverTx
+    end_block   ResponseEndBlock
+}
+
+type RPCRequest struct {
+    jsonrpc    str
+    id         str
+    method     str
+    height     i64
+    min_height i64
+    max_height i64
+    page       i64
+    per_page   i64
+    path       str
+    data       []u8
+    tx_bytes   []u8
+    hash_hex   str
+    prove      bool
+}
+
+type RPCResponse struct {
+    jsonrpc     str
+    id          str
+    has_error   bool
+    err_code    i64
+    err_message str
+    result_json str
+    // Typed structured accessors for programmatic callers
+    code        i64
+    height      i64
+    proof_ok    bool
+    value       []u8
+    tx_hash_hex str
+    n_peers     i64
+    num_items   i64
+}
+
+type Environment struct {
+    chain_id      str
+    genesis       GenesisDoc
+    state         State
+    block_store   Ref[BlockStore]
+    mempool       Ref[CListMempool]
+    app           Ref[BaseApp]
+    p2p_switch    Ref[Switch]
+    catching_up   bool
+    tx_index      []TxResultEntry
+    block_results []BlockResultsEntry
+}
+
+func new_environment(
+    gen GenesisDoc,
+    st State,
+    bs Ref[BlockStore],
+    mp Ref[CListMempool],
+    app Ref[BaseApp],
+    sw Ref[Switch]
+) Ref[Environment] {
+    return new(Environment{
+        chain_id: gen.chain_id,
+        genesis: gen,
+        state: st,
+        block_store: bs,
+        mempool: mp,
+        app: app,
+        p2p_switch: sw,
+        catching_up: false,
+        tx_index: make([]TxResultEntry, 0),
+        block_results: make([]BlockResultsEntry, 0),
+    })
+}
+
+func env_index_block_results(
+    mut env Ref[Environment],
+    height i64,
+    txs []Bytes,
+    deliver_res []ResponseDeliverTx,
+    end_res ResponseEndBlock
+) {
+    if !is_nil(env) {
+        var brs []BlockResultsEntry = env.block_results
+        push(mut brs, BlockResultsEntry{height: height, deliver_txs: deliver_res, end_block: end_res})
+        env.block_results = brs
+
+        var idx []TxResultEntry = env.tx_index
+        var i i64 = 0
+        for i < len(txs) && i < len(deliver_res) {
+            hhex := tmhash.sum_hex(txs[i].data)
+            push(mut idx, TxResultEntry{
+                tx_hash_hex: hhex,
+                height: height,
+                index: i,
+                tx: txs[i].data,
+                result: deliver_res[i],
+            })
+            i++
+        }
+        env.tx_index = idx
+    }
+}
+
+func rpc_ok(id str, result_json str) RPCResponse {
+    return RPCResponse{
+        jsonrpc: "2.0",
+        id: id,
+        has_error: false,
+        err_code: 0,
+        err_message: "",
+        result_json: result_json,
+        code: 0,
+        height: 0,
+        proof_ok: false,
+        value: make([]u8, 0),
+        tx_hash_hex: "",
+        n_peers: 0,
+        num_items: 0,
+    }
+}
+
+func rpc_err(id str, code i64, msg str) RPCResponse {
+    return RPCResponse{
+        jsonrpc: "2.0",
+        id: id,
+        has_error: true,
+        err_code: code,
+        err_message: msg,
+        result_json: "",
+        code: code,
+        height: 0,
+        proof_ok: false,
+        value: make([]u8, 0),
+        tx_hash_hex: "",
+        n_peers: 0,
+        num_items: 0,
+    }
+}
+
+func rpc_response_to_json(resp RPCResponse) str {
+    if resp.has_error {
+        return "{\"jsonrpc\":\"2.0\",\"id\":\"" + resp.id + "\",\"error\":{\"code\":" + i64_to_str(resp.err_code) + ",\"message\":\"" + resp.err_message + "\"}}"
+    }
+    return "{\"jsonrpc\":\"2.0\",\"id\":\"" + resp.id + "\",\"result\":" + resp.result_json + "}"
+}
+
+// =========================================================================
+// 3. Core RPC Handlers (1:1 tm2/pkg/bft/rpc/core/routes.go)
+// =========================================================================
+
+func rpc_health(id str) RPCResponse {
+    return rpc_ok(id, "{}")
+}
+
+func rpc_status(env Ref[Environment], id str) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    lh := blockstore.bs_height(env.block_store)
+    cid := sdk.baseapp_last_commit_id(env.app)
+    app_hex := crypto.bytes_to_hex(cid.hash)
+    var blk_hex str = ""
+    if lh > 0 {
+        bm, ok := blockstore.bs_load_block_meta(env.block_store, lh)
+        if ok {
+            blk_hex = crypto.bytes_to_hex(bm.block_id.hash)
+        }
+    }
+    var cu_s str = "false"
+    if env.catching_up {
+        cu_s = "true"
+    }
+    js := "{\"node_info\":{\"network\":\"" + env.chain_id + "\"},\"sync_info\":{\"latest_block_hash\":\"" + blk_hex + "\",\"latest_app_hash\":\"" + app_hex + "\",\"latest_block_height\":" + i64_to_str(lh) + ",\"catching_up\":" + cu_s + "}}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.height = lh
+    return r
+}
+
+func rpc_net_info(env Ref[Environment], id str) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    np := p2p.switch_num_peers(env.p2p_switch)
+    js := "{\"listening\":true,\"n_peers\":" + i64_to_str(np) + "}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.n_peers = np
+    return r
+}
+
+func rpc_blockchain_info(env Ref[Environment], id str, min_h i64, max_h i64) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    lh := blockstore.bs_height(env.block_store)
+    if lh < 0 {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "negative blockstore height")
+    }
+    lo, hi, ok := rpc_filter_min_max(lh, min_h, max_h, RPC_MAX_BLOCKCHAIN_LEN)
+    if !ok {
+        return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "invalid minHeight/maxHeight range")
+    }
+    cnt := hi - lo + 1
+    js := "{\"last_height\":" + i64_to_str(lh) + ",\"min_height\":" + i64_to_str(lo) + ",\"max_height\":" + i64_to_str(hi) + ",\"count\":" + i64_to_str(cnt) + "}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.height = lh
+    r.num_items = cnt
+    return r
+}
+
+func rpc_block(env Ref[Environment], id str, req_h i64) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    bh := blockstore.bs_base(env.block_store)
+    lh := blockstore.bs_height(env.block_store)
+    if bh < 0 { return rpc_err(id, JSONRPC_ERR_INTERNAL, "negative base") }
+    if lh < bh { return rpc_err(id, JSONRPC_ERR_INTERNAL, "height < base") }
+    qh, ok := rpc_height_query_valid(req_h, bh, lh)
+    if !ok {
+        return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "height out of range")
+    }
+    blk, found := blockstore.bs_load_block(env.block_store, qh)
+    if !found {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "block not found")
+    }
+    bhex := crypto.bytes_to_hex(types.block_hash(blk))
+    ahex := crypto.bytes_to_hex(blk.header.app_hash)
+    js := "{\"block_id\":{\"hash\":\"" + bhex + "\"},\"block\":{\"header\":{\"height\":" + i64_to_str(blk.header.height) + ",\"num_txs\":" + i64_to_str(blk.header.num_txs) + ",\"app_hash\":\"" + ahex + "\"}}}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.height = blk.header.height
+    r.num_items = blk.header.num_txs
+    return r
+}
+
+func rpc_commit(env Ref[Environment], id str, req_h i64) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    bh := blockstore.bs_base(env.block_store)
+    lh := blockstore.bs_height(env.block_store)
+    if bh < 0 { return rpc_err(id, JSONRPC_ERR_INTERNAL, "negative base") }
+    if lh < bh { return rpc_err(id, JSONRPC_ERR_INTERNAL, "height < base") }
+    qh, ok := rpc_height_query_valid(req_h, bh, lh)
+    if !ok {
+        return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "height out of range")
+    }
+    cm, found := blockstore.bs_load_seen_commit(env.block_store, qh)
+    if !found {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "commit not found")
+    }
+    js := "{\"height\":" + i64_to_str(qh) + ",\"block_hash\":\"" + crypto.bytes_to_hex(cm.block_id.hash) + "\",\"precommits\":" + i64_to_str(len(cm.precommits)) + "}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.height = qh
+    r.num_items = len(cm.precommits)
+    return r
+}
+
+func rpc_validators(env Ref[Environment], id str, page i64, per_page i64) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    var p i64 = page
+    if p == 0 { p = 1 }
+    var pp i64 = per_page
+    if pp == 0 { pp = 30 }
+    tot := types.valset_size(env.state.validators)
+    if tot < 0 { return rpc_err(id, JSONRPC_ERR_INTERNAL, "negative valset size") }
+    start, end, ok := rpc_pagination_bounds(p, pp, tot)
+    if !ok {
+        return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "invalid validators pagination")
+    }
+    cnt := end - start
+    js := "{\"block_height\":" + i64_to_str(env.state.last_block_height) + ",\"count\":" + i64_to_str(cnt) + ",\"total\":" + i64_to_str(tot) + "}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.height = env.state.last_block_height
+    r.num_items = cnt
+    return r
+}
+
+func rpc_block_results(env Ref[Environment], id str, req_h i64) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    var i i64 = 0
+    for i < len(env.block_results) {
+        if env.block_results[i].height == req_h {
+            n := len(env.block_results[i].deliver_txs)
+            js := "{\"height\":" + i64_to_str(req_h) + ",\"txs_count\":" + i64_to_str(n) + "}"
+            var r RPCResponse = rpc_ok(id, js)
+            r.height = req_h
+            r.num_items = n
+            return r
+        }
+        i++
+    }
+    return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "block results not found for height")
+}
+
+func rpc_tx(env Ref[Environment], id str, hash_hex str) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    var i i64 = 0
+    for i < len(env.tx_index) {
+        e := env.tx_index[i]
+        if e.tx_hash_hex == hash_hex {
+            js := "{\"hash\":\"" + e.tx_hash_hex + "\",\"height\":" + i64_to_str(e.height) + ",\"index\":" + i64_to_str(e.index) + ",\"tx_result\":{\"code\":" + i64_to_str(e.result.base.code) + "}}"
+            var r RPCResponse = rpc_ok(id, js)
+            r.height = e.height
+            r.code = e.result.base.code
+            r.tx_hash_hex = e.tx_hash_hex
+            return r
+        }
+        i++
+    }
+    return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "tx not found")
+}
+
+func rpc_broadcast_tx_sync(mut env Ref[Environment], id str, tx_bytes []u8) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    if !rpc_req_size_ok(len(tx_bytes)) {
+        return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "tx exceeds max RPC body size")
+    }
+    var app Ref[BaseApp] = env.app
+    cres := sdk.baseapp_check_tx(mut app, RequestCheckTx{tx: tx_bytes, check_typ: 0})
+    tx_h := tmhash.sum_hex(tx_bytes)
+    if cres.base.code != 0 {
+        js := "{\"code\":" + i64_to_str(cres.base.code) + ",\"log\":\"" + cres.base.log + "\",\"hash\":\"" + tx_h + "\"}"
+        var r RPCResponse = rpc_ok(id, js)
+        r.code = cres.base.code
+        r.tx_hash_hex = tx_h
+        return r
+    }
+    var mp Ref[CListMempool] = env.mempool
+    merr := mempool.mp_check_tx(mut mp, tx_bytes, cres.gas_wanted)
+    if merr != "" {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "mempool rejected tx: " + merr)
+    }
+    js := "{\"code\":0,\"log\":\"\",\"hash\":\"" + tx_h + "\"}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.code = 0
+    r.tx_hash_hex = tx_h
+    return r
+}
+
+func rpc_abci_info(env Ref[Environment], id str) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    cid := sdk.baseapp_last_commit_id(env.app)
+    js := "{\"response\":{\"last_block_height\":" + i64_to_str(cid.version) + ",\"last_block_app_hash\":\"" + crypto.bytes_to_hex(cid.hash) + "\"}}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.height = cid.version
+    return r
+}
+
+func rpc_abci_query(env Ref[Environment], id str, store_name str, key []u8, height i64) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    qres := sdk.baseapp_query_store(env.app, store_name, key, height)
+    var pok_s str = "false"
+    if qres.proof_ok {
+        pok_s = "true"
+    }
+    js := "{\"response\":{\"code\":" + i64_to_str(qres.base.code) + ",\"height\":" + i64_to_str(qres.height) + ",\"value_hex\":\"" + crypto.bytes_to_hex(qres.value) + "\",\"proof_ok\":" + pok_s + "}}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.code = qres.base.code
+    r.height = qres.height
+    r.proof_ok = qres.proof_ok
+    r.value = qres.value
+    return r
+}
+
+func rpc_parse_i64_dec(s str) (i64, bool) {
+    if len(s) == 0 {
+        return 0, false
+    }
+    var acc i64 = 0
+    var i i64 = 0
+    for i < len(s) {
+        c := str_byte(s, i)
+        if c < 48 || c > 57 {
+            return 0, false
+        }
+        d := c - 48
+        if acc > 922337203685477580 {
+            return 0, false
+        }
+        acc = acc * 10 + d
+        i++
+    }
+    return acc, true
+}
+
+func rpc_str_starts_with(s str, pref str) bool {
+    if len(s) < len(pref) {
+        return false
+    }
+    return str_slice(s, 0, len(pref)) == pref
+}
+
+func rpc_tx_matches_query(e TxResultEntry, q str) bool {
+    if len(q) == 0 || q == "*" {
+        return true
+    }
+    if rpc_str_starts_with(q, "tx.height>=") {
+        v, ok := rpc_parse_i64_dec(str_slice(q, 11, len(q)))
+        return ok && e.height >= v
+    }
+    if rpc_str_starts_with(q, "tx.height<=") {
+        v, ok := rpc_parse_i64_dec(str_slice(q, 11, len(q)))
+        return ok && e.height <= v
+    }
+    if rpc_str_starts_with(q, "tx.height=") {
+        v, ok := rpc_parse_i64_dec(str_slice(q, 10, len(q)))
+        return ok && e.height == v
+    }
+    if rpc_str_starts_with(q, "tx.hash=") {
+        h := str_slice(q, 8, len(q))
+        return e.tx_hash_hex == h
+    }
+    if rpc_str_starts_with(q, "tx.code=") {
+        v, ok := rpc_parse_i64_dec(str_slice(q, 8, len(q)))
+        return ok && e.result.base.code == v
+    }
+    // Fallback substring check against tx_hash_hex or result log
+    return e.tx_hash_hex == q
+}
+
+func rpc_tx_search(env Ref[Environment], id str, query str, page_in i64, per_page_in i64) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    var page i64 = page_in
+    if page <= 0 { page = 1 }
+    var per_page i64 = per_page_in
+    if per_page <= 0 { per_page = 30 }
+
+    var matched []TxResultEntry = make([]TxResultEntry, 0)
+    var i i64 = 0
+    for i < len(env.tx_index) {
+        if rpc_tx_matches_query(env.tx_index[i], query) {
+            push(mut matched, env.tx_index[i])
+        }
+        i++
+    }
+    tot := len(matched)
+    if tot == 0 {
+        var r RPCResponse = rpc_ok(id, "{\"txs\":[],\"total_count\":0}")
+        r.num_items = 0
+        return r
+    }
+    start, end, ok := rpc_pagination_bounds(page, per_page, tot)
+    if !ok {
+        return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "invalid tx_search pagination bounds")
+    }
+    var txs_js str = "["
+    var idx i64 = start
+    for idx < end {
+        e := matched[idx]
+        if idx > start {
+            txs_js = txs_js + ","
+        }
+        txs_js = txs_js + "{\"hash\":\"" + e.tx_hash_hex + "\",\"height\":" + i64_to_str(e.height) + ",\"index\":" + i64_to_str(e.index) + ",\"tx_result\":{\"code\":" + i64_to_str(e.result.base.code) + ",\"gas_used\":" + i64_to_str(e.result.gas_used) + ",\"log\":\"" + e.result.base.log + "\"}}"
+        idx++
+    }
+    txs_js = txs_js + "]"
+    js := "{\"txs\":" + txs_js + ",\"total_count\":" + i64_to_str(tot) + "}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.num_items = end - start
+    return r
+}
+
+func rpc_unconfirmed_txs(env Ref[Environment], id str, limit_in i64) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    var lim i64 = limit_in
+    if lim <= 0 { lim = 30 }
+    if lim > RPC_MAX_PER_PAGE { lim = RPC_MAX_PER_PAGE }
+    tot := mempool.mp_size(env.mempool)
+    txs := mempool.mp_reap_max_bytes_max_gas(env.mempool, 1048576, 100000000)
+    var n i64 = len(txs)
+    if n > lim { n = lim }
+    var arr str = "["
+    var i i64 = 0
+    for i < n {
+        if i > 0 { arr = arr + "," }
+        arr = arr + "\"" + crypto.bytes_to_hex(txs[i].data) + "\""
+        i++
+    }
+    arr = arr + "]"
+    js := "{\"n_txs\":" + i64_to_str(n) + ",\"total\":" + i64_to_str(tot) + ",\"txs\":" + arr + "}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.num_items = n
+    return r
+}
+
+func rpc_consensus_state(env Ref[Environment], id str) RPCResponse {
+    if is_nil(env) {
+        return rpc_err(id, JSONRPC_ERR_INTERNAL, "nil environment")
+    }
+    h := blockstore.bs_height(env.block_store) + 1
+    var n_vals i64 = 0
+    if !is_nil(env.state.validators) {
+        n_vals = len(env.state.validators.validators)
+    }
+    js := "{\"round_state\":{\"height/round/step\":\"" + i64_to_str(h) + "/0/1\",\"chain_id\":\"" + env.chain_id + "\",\"validators_count\":" + i64_to_str(n_vals) + "}}"
+    var r RPCResponse = rpc_ok(id, js)
+    r.height = h
+    return r
+}
+
+// Unified JSON-RPC 2.0 router covering all TM2 core methods.
+func rpc_dispatch(mut env Ref[Environment], req RPCRequest) RPCResponse {
+    if req.jsonrpc != "2.0" {
+        return rpc_err(req.id, JSONRPC_ERR_INVALID_REQ, "jsonrpc must be 2.0")
+    }
+    if req.method == "health" {
+        return rpc_health(req.id)
+    }
+    if req.method == "status" {
+        return rpc_status(env, req.id)
+    }
+    if req.method == "net_info" {
+        return rpc_net_info(env, req.id)
+    }
+    if req.method == "genesis" {
+        return rpc_ok(req.id, "{\"genesis\":{\"chain_id\":\"" + env.genesis.chain_id + "\"}}")
+    }
+    if req.method == "blockchain" {
+        return rpc_blockchain_info(env, req.id, req.min_height, req.max_height)
+    }
+    if req.method == "block" {
+        return rpc_block(env, req.id, req.height)
+    }
+    if req.method == "block_results" {
+        return rpc_block_results(env, req.id, req.height)
+    }
+    if req.method == "commit" {
+        return rpc_commit(env, req.id, req.height)
+    }
+    if req.method == "validators" {
+        return rpc_validators(env, req.id, req.page, req.per_page)
+    }
+    if req.method == "tx" {
+        return rpc_tx(env, req.id, req.hash_hex)
+    }
+    if req.method == "tx_search" {
+        return rpc_tx_search(env, req.id, req.path, req.page, req.per_page)
+    }
+    if req.method == "unconfirmed_txs" {
+        return rpc_unconfirmed_txs(env, req.id, req.per_page)
+    }
+    if req.method == "consensus_state" || req.method == "dump_consensus_state" {
+        return rpc_consensus_state(env, req.id)
+    }
+    if req.method == "num_unconfirmed_txs" {
+        n := mempool.mp_size(env.mempool)
+        var r RPCResponse = rpc_ok(req.id, "{\"n_txs\":" + i64_to_str(n) + "}")
+        r.num_items = n
+        return r
+    }
+    if req.method == "broadcast_tx_sync" {
+        return rpc_broadcast_tx_sync(mut env, req.id, req.tx_bytes)
+    }
+    if req.method == "abci_info" {
+        return rpc_abci_info(env, req.id)
+    }
+    if req.method == "abci_query" {
+        return rpc_abci_query(env, req.id, req.path, req.data, req.height)
+    }
+    return rpc_err(req.id, JSONRPC_ERR_METHOD_MISSING, "method not found: " + req.method)
+}

@@ -1,0 +1,171 @@
+package blockchain
+
+import "../../amino"
+import "../types"
+
+// Exact 1:1 upstream Proto3/Amino Any wire codecs for TM2 BlockchainReactor messages
+// (`gnolang/gno/tm2/pkg/bft/blockchain/blockchain.proto` + `package.go`).
+
+const BC_MSG_BLOCK_REQUEST    i64 = 1
+const BC_MSG_BLOCK_RESPONSE   i64 = 2
+const BC_MSG_NO_BLOCK         i64 = 3
+const BC_MSG_STATUS_REQUEST   i64 = 4
+const BC_MSG_STATUS_RESPONSE  i64 = 5
+
+const TYPE_URL_BLOCK_REQUEST   str = "/tm.BlockRequest"
+const TYPE_URL_BLOCK_RESPONSE  str = "/tm.BlockResponse"
+const TYPE_URL_NO_BLOCK        str = "/tm.NoBlockResponse"
+const TYPE_URL_STATUS_REQUEST  str = "/tm.StatusRequest"
+const TYPE_URL_STATUS_RESPONSE str = "/tm.StatusResponse"
+
+type BlockchainWireMsg struct {
+    kind   i64
+    height i64
+    block  Block
+}
+
+func encode_block_id(bid BlockID) []u8 {
+    return types.encode_block_id_amino(bid)
+}
+
+func decode_block_id(buf []u8) (BlockID, str) {
+    return types.decode_block_id_amino(buf)
+}
+
+func encode_vote(v Vote) []u8 {
+    return types.encode_vote_amino(v)
+}
+
+func decode_vote(buf []u8) (Vote, str) {
+    return types.decode_vote_amino(buf)
+}
+
+func encode_commit(c Commit) []u8 {
+    return types.encode_commit_amino(c)
+}
+
+func decode_commit(buf []u8) (Commit, str) {
+    return types.decode_commit_amino(buf)
+}
+
+func encode_header(h Header) []u8 {
+    return types.encode_header_amino(h)
+}
+
+func decode_header(buf []u8) (Header, str) {
+    return types.decode_header_amino(buf)
+}
+
+func empty_block() Block {
+    return Block{header: types.empty_header(), txs: make([]Bytes, 0), last_commit: types.empty_commit()}
+}
+
+func encode_block(blk Block) []u8 {
+    return types.encode_block_amino(blk)
+}
+
+func decode_block(buf []u8) (Block, str) {
+    return types.decode_block_amino(buf)
+}
+
+func encode_bc_height_val(height i64) []u8 {
+    var val []u8 = make([]u8, 0)
+    if height != 0 {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, height)
+    }
+    return val
+}
+
+func decode_bc_height_val(val []u8) (i64, str) {
+    var height i64 = 0
+    var off i64 = 0
+    for off < len(val) {
+        fn, tp, hl, err := amino.decode_field_key_at(val, off)
+        if err != "" { return 0, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, e }
+            height = v
+            off = off + n
+        } else {
+            return 0, "unexpected field in blockchain height message"
+        }
+    }
+    return height, ""
+}
+
+// Encodes any BlockchainReactor message in 1:1 upstream Amino Any format!
+func encode_bc_msg(m BlockchainWireMsg) []u8 {
+    if m.kind == BC_MSG_BLOCK_REQUEST {
+        return amino.marshal_any(TYPE_URL_BLOCK_REQUEST, encode_bc_height_val(m.height))
+    }
+    if m.kind == BC_MSG_NO_BLOCK {
+        return amino.marshal_any(TYPE_URL_NO_BLOCK, encode_bc_height_val(m.height))
+    }
+    if m.kind == BC_MSG_STATUS_REQUEST {
+        return amino.marshal_any(TYPE_URL_STATUS_REQUEST, encode_bc_height_val(m.height))
+    }
+    if m.kind == BC_MSG_STATUS_RESPONSE {
+        return amino.marshal_any(TYPE_URL_STATUS_RESPONSE, encode_bc_height_val(m.height))
+    }
+    if m.kind == BC_MSG_BLOCK_RESPONSE {
+        var val []u8 = make([]u8, 0)
+        blk_bz := types.encode_block_amino(m.block)
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut val, blk_bz)
+        return amino.marshal_any(TYPE_URL_BLOCK_RESPONSE, val)
+    }
+    return make([]u8, 0)
+}
+
+// Decodes any 1:1 upstream Amino Any BlockchainReactor message!
+func decode_bc_msg(buf []u8) (BlockchainWireMsg, str) {
+    empty := BlockchainWireMsg{kind: 0, height: 0, block: empty_block()}
+    env, err := amino.unmarshal_any(buf, 0)
+    if err != "" {
+        return empty, err
+    }
+    if env.type_url == TYPE_URL_BLOCK_REQUEST {
+        h, e := decode_bc_height_val(env.value)
+        if e != "" { return empty, e }
+        return BlockchainWireMsg{kind: BC_MSG_BLOCK_REQUEST, height: h, block: empty_block()}, ""
+    }
+    if env.type_url == TYPE_URL_NO_BLOCK {
+        h, e := decode_bc_height_val(env.value)
+        if e != "" { return empty, e }
+        return BlockchainWireMsg{kind: BC_MSG_NO_BLOCK, height: h, block: empty_block()}, ""
+    }
+    if env.type_url == TYPE_URL_STATUS_REQUEST {
+        h, e := decode_bc_height_val(env.value)
+        if e != "" { return empty, e }
+        return BlockchainWireMsg{kind: BC_MSG_STATUS_REQUEST, height: h, block: empty_block()}, ""
+    }
+    if env.type_url == TYPE_URL_STATUS_RESPONSE {
+        h, e := decode_bc_height_val(env.value)
+        if e != "" { return empty, e }
+        return BlockchainWireMsg{kind: BC_MSG_STATUS_RESPONSE, height: h, block: empty_block()}, ""
+    }
+    if env.type_url == TYPE_URL_BLOCK_RESPONSE {
+        var blk Block = empty_block()
+        var off i64 = 0
+        for off < len(env.value) {
+            fn, tp, hl, ferr := amino.decode_field_key_at(env.value, off)
+            if ferr != "" { return empty, ferr }
+            off = off + hl
+            if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+                bs, n, e := amino.decode_byte_slice_at(env.value, off)
+                if e != "" { return empty, e }
+                b, be := types.decode_block_amino(bs)
+                if be != "" { return empty, be }
+                blk = b
+                off = off + n
+            } else {
+                return empty, "unexpected field in BlockResponse"
+            }
+        }
+        return BlockchainWireMsg{kind: BC_MSG_BLOCK_RESPONSE, height: blk.header.height, block: blk}, ""
+    }
+    return empty, "unknown blockchain Any type_url: " + env.type_url
+}

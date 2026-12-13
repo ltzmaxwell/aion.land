@@ -1,0 +1,594 @@
+package vm
+
+import "../../../../gnovm"
+import "../../../../tm2/pkg/crypto"
+import "../../../../tm2/pkg/sdk"
+import "../../../../tm2/pkg/std"
+import "../../../../tm2/pkg/store"
+import "../../gnoland/ugnot"
+
+// 1:1 pure-Aion implementation of gnolang/gno/gno.land/pkg/sdk/vm VMKeeper + Handler:
+// - Params & Storage Deposit accounting (`params.go`, `params_deposit.go`)
+// - Live execution via pure-Aion `packages/gnovm` (`GnoMachine`) with atomic snapshot/rollback
+// - Inert package approval & rejection workflow (`keeper_inert.go`)
+// - `gnoprove` contract verification gate on `VMMsgAddPackage`
+
+type VMParams struct {
+    sysnames_pkgpath      str
+    chain_domain          str
+    chain_denom           str
+    default_deposit       i64
+    storage_price         i64
+    max_query_output_bytes i64
+    query_max_gas         i64
+    inert_mode_enabled    bool
+    has_approver          bool
+    approver              Address
+}
+
+type PackageMeta struct {
+    pkg_path          str
+    pkg_name          str
+    status            i64 // PKG_STATUS_INERT / ACTIVE / REJECTED
+    creator           Address
+    submit_height     i64
+    enable_height     i64
+    pkg_hash          str
+    storage_bytes     i64
+    deposit_locked    i64
+    cert_hash         str
+    cert_proven_count i64
+    reject_reason     str
+    files             []MemFile
+}
+
+type VMKeeper struct {
+    params          VMParams
+    machine         Ref[GnoMachine]
+    pkg_metas       []PackageMeta
+    pkg_idx         Map[str, i64]
+    allow_prefixes  []str
+    deposit_addr    Address
+}
+
+func vm_has_meta(vmk Ref[VMKeeper], pkg_path str) bool {
+    return map_has(vmk.pkg_idx, pkg_path)
+}
+
+func vm_get_meta(vmk Ref[VMKeeper], pkg_path str) PackageMeta {
+    idx := map_get(vmk.pkg_idx, pkg_path)
+    return vmk.pkg_metas[idx]
+}
+
+func vm_put_meta(mut vmk Ref[VMKeeper], meta PackageMeta) {
+    if map_has(vmk.pkg_idx, meta.pkg_path) {
+        idx := map_get(vmk.pkg_idx, meta.pkg_path)
+        var ms []PackageMeta = vmk.pkg_metas
+        ms[idx] = meta
+        vmk.pkg_metas = ms
+    } else {
+        idx := len(vmk.pkg_metas)
+        push(mut vmk.pkg_metas, meta)
+        map_set(mut vmk.pkg_idx, meta.pkg_path, idx)
+    }
+}
+
+func default_vm_params() VMParams {
+    return VMParams{
+        sysnames_pkgpath: "gno.land/r/sys/users",
+        chain_domain: "gno.land",
+        chain_denom: ugnot.DENOM,
+        default_deposit: DEFAULT_DEPOSIT_BYTES * DEFAULT_STORAGE_PRICE,
+        storage_price: DEFAULT_STORAGE_PRICE,
+        max_query_output_bytes: DEFAULT_MAX_QUERY_OUT,
+        query_max_gas: DEFAULT_QUERY_MAX_GAS,
+        inert_mode_enabled: false,
+        has_approver: false,
+        approver: crypto.zero_address(),
+    }
+}
+
+func derive_module_address(tag str) Address {
+    return crypto.address_from_preimage(str_to_bytes(tag))
+}
+
+func derive_pkg_address(pkg_path str) Address {
+    return crypto.address_from_preimage(str_to_bytes("pkgPath:" + pkg_path))
+}
+
+func empty_bc_stats() Ref[BcRunStats] {
+    return new(BcRunStats{
+        instructions: 0, cpu_gas: 0, alloc_bytes: 0, max_alloc: 0,
+        max_sp: 0, max_depth: 0, compiled_ops: 0, compiled_fns: 0,
+        storage_bytes_delta: 0, storage_gas: 0, state_root: "", realm_diff: "",
+        committed: 0, rolled_back: 0,
+    })
+}
+
+func new_vm_keeper(params VMParams) Ref[VMKeeper] {
+    var m Ref[GnoMachine] = gnovm.new_machine(params.query_max_gas)
+    return new(VMKeeper{
+        params: params,
+        machine: m,
+        pkg_metas: make([]PackageMeta, 0),
+        pkg_idx: make(Map[str, i64]),
+        allow_prefixes: make([]str, 0),
+        deposit_addr: derive_module_address("vm/storage_deposit"),
+    })
+}
+
+func vm_set_allow_prefixes(mut vmk Ref[VMKeeper], prefixes []str) {
+    if !is_nil(vmk) {
+        vmk.allow_prefixes = prefixes
+    }
+}
+
+func vm_set_inert_mode(mut vmk Ref[VMKeeper], enabled bool, approver Address) {
+    if !is_nil(vmk) {
+        var p VMParams = vmk.params
+        p.inert_mode_enabled = enabled
+        p.has_approver = !crypto.address_is_zero(approver)
+        p.approver = approver
+        vmk.params = p
+    }
+}
+
+func vm_path_allowed(vmk Ref[VMKeeper], pkg_path str) bool {
+    if len(vmk.allow_prefixes) == 0 {
+        return true
+    }
+    var i i64 = 0
+    for i < len(vmk.allow_prefixes) {
+        if has_prefix_str(pkg_path, vmk.allow_prefixes[i]) {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+func vm_store_set(mut ctx Ref[Context], key str, val str) {
+    if !is_nil(ctx) && !is_nil(ctx.cms) {
+        var kv Ref[CacheKVStore] = store.cms_get_kv_store(ctx.cms, STORE_KEY)
+        if !is_nil(kv) {
+            store.cache_kv_set(mut kv, str_to_bytes(key), str_to_bytes(val))
+        }
+    }
+}
+
+func vm_store_get(ctx Ref[Context], key str) (str, bool) {
+    if is_nil(ctx) || is_nil(ctx.cms) {
+        return "", false
+    }
+    var kv Ref[CacheKVStore] = store.cms_get_kv_store(ctx.cms, STORE_KEY)
+    if is_nil(kv) {
+        return "", false
+    }
+    bz, ok := store.cache_kv_get(kv, str_to_bytes(key))
+    if !ok {
+        return "", false
+    }
+    return bytes_to_str(bz), true
+}
+
+func vm_collect_gno_sources(mp MemPackage) []str {
+    var srcs []str = make([]str, 0)
+    var i i64 = 0
+    for i < len(mp.files) {
+        if has_suffix_str(mp.files[i].name, ".gno") {
+            push(mut srcs, mp.files[i].body)
+        }
+        i++
+    }
+    return srcs
+}
+
+func vm_check_and_prove_sources(srcs []str, gas_limit i64) (str, i64, str) {
+    var cert_hash str = ""
+    var proven_cnt i64 = 0
+    var i i64 = 0
+    for i < len(srcs) {
+        f, perrs := gnovm.parse_gno_file(srcs[i])
+        if len(perrs) > 0 {
+            return "", 0, "parse error: " + perrs[0]
+        }
+        if f.gno_version == "0.10" {
+            cres := gnovm.check_file(f, gas_limit, make(Map[str, i64]))
+            if len(cres.errs) > 0 {
+                return "", 0, "typecheck error: " + cres.errs[0]
+            }
+        }
+        pcert := gnovm.prove_gno_contract(f, srcs[i])
+        if pcert.status == "failed" {
+            var perr str = "gnoprove verification failed"
+            if len(pcert.diagnostics) > 0 {
+                perr = pcert.diagnostics[0]
+            }
+            return "", 0, perr
+        }
+        if pcert.status == "proven" {
+            cert_hash = pcert.cert_hash
+            proven_cnt = proven_cnt + pcert.proven_count
+        }
+        i++
+    }
+    return cert_hash, proven_cnt, ""
+}
+
+func vm_charge_storage_deposit(
+    mut vmk Ref[VMKeeper],
+    mut ctx Ref[Context],
+    payer Address,
+    n_bytes i64,
+    deposit_before i64,
+    max_deposit_coins []Coin
+) (i64, i64, str) {
+    fee, ok_calc := vm_storage_deposit_calc(n_bytes, vmk.params.storage_price)
+    if !ok_calc {
+        return deposit_before, 0, "storage deposit calculation overflow"
+    }
+    if fee <= 0 {
+        return deposit_before, 0, ""
+    }
+    denom := vmk.params.chain_denom
+    max_dep := std.coins_amount_of(max_deposit_coins, denom)
+    var md i64 = max_dep
+    if md < 0 {
+        return deposit_before, 0, "negative max_deposit"
+    }
+    var db i64 = deposit_before
+    if db < 0 {
+        return deposit_before, 0, "corrupted negative deposit"
+    }
+    new_dep, ok_lock := vm_storage_deposit_lock_conserves(db, fee, md)
+    if !ok_lock {
+        return deposit_before, 0, "storage deposit " + i64_to_str(fee) + denom + " exceeds max_deposit"
+    }
+    var fee_coins []Coin = make([]Coin, 0)
+    push(mut fee_coins, Coin{denom: denom, amount: fee})
+    serr := sdk.bank_send_coins(mut ctx, payer, vmk.deposit_addr, fee_coins)
+    if serr != "" {
+        return deposit_before, 0, "insufficient funds for storage deposit: " + serr
+    }
+    return new_dep, fee, ""
+}
+
+// =========================================================================
+// 1. VMMsgAddPackage (Active or Inert Staging + Storage Deposit + Rollback)
+// =========================================================================
+
+func vm_add_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgAddPackage) (str, str) {
+    if is_nil(vmk) || is_nil(ctx) {
+        return "", "nil VMKeeper or Context"
+    }
+    verr := msg_add_package_validate(msg)
+    if verr != "" {
+        return "", verr
+    }
+    perr := validate_pkg_path(msg.pkg.path, vmk.params.chain_domain)
+    if perr != "" {
+        return "", perr
+    }
+    if !vm_path_allowed(vmk, msg.pkg.path) {
+        return "", "package path not permitted by allow_paths: " + msg.pkg.path
+    }
+    if vm_has_meta(vmk, msg.pkg.path) {
+        existing := vm_get_meta(vmk, msg.pkg.path)
+        if existing.status != PKG_STATUS_NONE {
+            return "", "package already exists: " + msg.pkg.path
+        }
+    }
+
+    var gm Ref[GasMeter] = ctx.gas_meter
+    gerr := store.gas_consume(mut gm, 5000, "vmAddPackage")
+    if gerr != "" {
+        return "", gerr
+    }
+
+    srcs := vm_collect_gno_sources(msg.pkg)
+    var gas_rem i64 = store.gas_remaining(gm)
+    if gas_rem <= 0 {
+        gas_rem = vmk.params.query_max_gas
+    }
+    cert_hash, proven_cnt, cerr := vm_check_and_prove_sources(srcs, gas_rem)
+    if cerr != "" {
+        return "", cerr
+    }
+
+    pkg_bytes := mem_package_total_bytes(msg.pkg)
+    pkg_hash := mem_package_hash(msg.pkg)
+
+    // Charge storage deposit if storage_price > 0
+    locked_dep, _, derr := vm_charge_storage_deposit(mut vmk, mut ctx, msg.creator, pkg_bytes, 0, msg.max_deposit)
+    if derr != "" {
+        return "", derr
+    }
+
+    // Transfer attached Send coins to derived package address
+    pkg_addr := derive_pkg_address(msg.pkg.path)
+    if len(msg.send) > 0 {
+        serr := sdk.bank_send_coins(mut ctx, msg.creator, pkg_addr, msg.send)
+        if serr != "" {
+            return "", "failed to send coins to package: " + serr
+        }
+    }
+
+    // Inert mode: stage package without executing init() until EnablePackage is called
+    if vmk.params.inert_mode_enabled {
+        if !vm_inert_transition_valid(PKG_STATUS_NONE, PKG_STATUS_INERT) {
+            return "", "invalid inert state transition"
+        }
+        meta := PackageMeta{
+            pkg_path: msg.pkg.path,
+            pkg_name: msg.pkg.name,
+            status: PKG_STATUS_INERT,
+            creator: msg.creator,
+            submit_height: ctx.block_height,
+            enable_height: 0,
+            pkg_hash: pkg_hash,
+            storage_bytes: pkg_bytes,
+            deposit_locked: locked_dep,
+            cert_hash: cert_hash,
+            cert_proven_count: proven_cnt,
+            reject_reason: "",
+            files: msg.pkg.files,
+        }
+        vm_put_meta(mut vmk, meta)
+        vm_store_set(mut ctx, "pkg/status/" + msg.pkg.path, "inert")
+        vm_store_set(mut ctx, "pkg/hash/" + msg.pkg.path, pkg_hash)
+        vm_store_set(mut ctx, "pkg/deposit/" + msg.pkg.path, i64_to_str(locked_dep))
+        return "staged_inert:" + msg.pkg.path, ""
+    }
+
+    // Active deployment into pure-Aion GnoMachine with atomic snapshot/rollback!
+    if !vm_inert_transition_valid(PKG_STATUS_NONE, PKG_STATUS_ACTIVE) {
+        return "", "invalid active state transition"
+    }
+    var m Ref[GnoMachine] = vmk.machine
+    snap_avl := gnovm.store_snapshot(m.store)
+    snap_bc := gnovm.bc_tx_begin(mut m)
+    dep_err := gnovm.deploy_package_files(mut m, msg.pkg.path, srcs)
+    if dep_err != "" {
+        var rstats Ref[BcRunStats] = empty_bc_stats()
+        _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+        _ = gnovm.store_rollback(mut m.store, snap_avl)
+        return "", "vm deploy failed: " + dep_err
+    }
+
+    meta := PackageMeta{
+        pkg_path: msg.pkg.path,
+        pkg_name: msg.pkg.name,
+        status: PKG_STATUS_ACTIVE,
+        creator: msg.creator,
+        submit_height: ctx.block_height,
+        enable_height: ctx.block_height,
+        pkg_hash: pkg_hash,
+        storage_bytes: pkg_bytes,
+        deposit_locked: locked_dep,
+        cert_hash: cert_hash,
+        cert_proven_count: proven_cnt,
+        reject_reason: "",
+        files: msg.pkg.files,
+    }
+    vm_put_meta(mut vmk, meta)
+    vm_store_set(mut ctx, "pkg/status/" + msg.pkg.path, "active")
+    vm_store_set(mut ctx, "pkg/hash/" + msg.pkg.path, pkg_hash)
+    vm_store_set(mut ctx, "pkg/root/" + msg.pkg.path, gnovm.store_root_hash(m.store))
+    vm_store_set(mut ctx, "pkg/deposit/" + msg.pkg.path, i64_to_str(locked_dep))
+    if cert_hash != "" {
+        vm_store_set(mut ctx, "pkg/cert/" + msg.pkg.path, cert_hash)
+    }
+    return "deployed:" + msg.pkg.path, ""
+}
+
+// =========================================================================
+// 2. MsgEnablePackage & MsgRejectPackage (Inert Approval Lifecycle)
+// =========================================================================
+
+func vm_enable_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgEnablePackage) (str, str) {
+    if is_nil(vmk) || is_nil(ctx) {
+        return "", "nil VMKeeper or Context"
+    }
+    verr := msg_enable_package_validate(msg)
+    if verr != "" {
+        return "", verr
+    }
+    if vmk.params.has_approver && !crypto.address_equals(msg.caller, vmk.params.approver) {
+        return "", "unauthorized approver for MsgEnablePackage"
+    }
+    if !vm_has_meta(vmk, msg.pkg_path) {
+        return "", "package not found: " + msg.pkg_path
+    }
+    var meta PackageMeta = vm_get_meta(vmk, msg.pkg_path)
+    if !vm_inert_transition_valid(meta.status, PKG_STATUS_ACTIVE) {
+        return "", "package is not in inert state: " + msg.pkg_path
+    }
+    if msg.pkg_hash != "" && msg.pkg_hash != meta.pkg_hash {
+        return "", "pkg_hash mismatch for MsgEnablePackage"
+    }
+    mp := MemPackage{name: meta.pkg_name, path: meta.pkg_path, files: meta.files}
+    srcs := vm_collect_gno_sources(mp)
+    var m Ref[GnoMachine] = vmk.machine
+    snap_avl := gnovm.store_snapshot(m.store)
+    snap_bc := gnovm.bc_tx_begin(mut m)
+    dep_err := gnovm.deploy_package_files(mut m, meta.pkg_path, srcs)
+    if dep_err != "" {
+        var rstats Ref[BcRunStats] = empty_bc_stats()
+        _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+        _ = gnovm.store_rollback(mut m.store, snap_avl)
+        return "", "vm enable deploy failed: " + dep_err
+    }
+    meta.status = PKG_STATUS_ACTIVE
+    meta.enable_height = ctx.block_height
+    vm_put_meta(mut vmk, meta)
+    vm_store_set(mut ctx, "pkg/status/" + msg.pkg_path, "active")
+    vm_store_set(mut ctx, "pkg/root/" + msg.pkg_path, gnovm.store_root_hash(m.store))
+    return "enabled:" + msg.pkg_path, ""
+}
+
+func vm_reject_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgRejectPackage) (str, str) {
+    if is_nil(vmk) || is_nil(ctx) {
+        return "", "nil VMKeeper or Context"
+    }
+    verr := msg_reject_package_validate(msg)
+    if verr != "" {
+        return "", verr
+    }
+    if vmk.params.has_approver && !crypto.address_equals(msg.caller, vmk.params.approver) {
+        return "", "unauthorized approver for MsgRejectPackage"
+    }
+    if !vm_has_meta(vmk, msg.pkg_path) {
+        return "", "package not found: " + msg.pkg_path
+    }
+    var meta PackageMeta = vm_get_meta(vmk, msg.pkg_path)
+    if !vm_inert_transition_valid(meta.status, PKG_STATUS_REJECTED) {
+        return "", "package cannot be rejected from current state: " + msg.pkg_path
+    }
+    // Refund locked storage deposit back to creator!
+    cur_dep := meta.deposit_locked
+    if cur_dep > 0 {
+        rem, ref_amt := vm_storage_deposit_refund_safe(cur_dep, cur_dep)
+        if ref_amt > 0 {
+            var rcoins []Coin = make([]Coin, 0)
+            push(mut rcoins, Coin{denom: vmk.params.chain_denom, amount: ref_amt})
+            rerr := sdk.bank_send_coins(mut ctx, vmk.deposit_addr, meta.creator, rcoins)
+            if rerr != "" {
+                return "", "deposit refund failed: " + rerr
+            }
+        }
+        meta.deposit_locked = rem
+    }
+    meta.status = PKG_STATUS_REJECTED
+    meta.reject_reason = msg.reason
+    vm_put_meta(mut vmk, meta)
+    vm_store_set(mut ctx, "pkg/status/" + msg.pkg_path, "rejected")
+    vm_store_set(mut ctx, "pkg/deposit/" + msg.pkg_path, "0")
+    return "rejected:" + msg.pkg_path, ""
+}
+
+// =========================================================================
+// 3. VMMsgCall & VMMsgRun (Atomic Snapshot/Rollback + Gas Metering)
+// =========================================================================
+
+func vm_call(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgCall) (str, str) {
+    if is_nil(vmk) || is_nil(ctx) {
+        return "", "nil VMKeeper or Context"
+    }
+    verr := msg_call_validate(msg)
+    if verr != "" {
+        return "", verr
+    }
+    if !vm_has_meta(vmk, msg.pkg_path) {
+        return "", "package not found: " + msg.pkg_path
+    }
+    meta := vm_get_meta(vmk, msg.pkg_path)
+    if meta.status != PKG_STATUS_ACTIVE {
+        return "", "package is not active: " + msg.pkg_path
+    }
+
+    var gm Ref[GasMeter] = ctx.gas_meter
+    gerr := store.gas_consume(mut gm, 2000, "vmCall")
+    if gerr != "" {
+        return "", gerr
+    }
+
+    // Transfer attached Send coins to realm address
+    if len(msg.send) > 0 {
+        pkg_addr := derive_pkg_address(msg.pkg_path)
+        serr := sdk.bank_send_coins(mut ctx, msg.caller, pkg_addr, msg.send)
+        if serr != "" {
+            return "", "send failed: " + serr
+        }
+    }
+
+    var m Ref[GnoMachine] = vmk.machine
+    gas_budget := store.gas_remaining(gm)
+    if gas_budget <= 0 {
+        return "", "out of gas before MsgCall"
+    }
+
+    snap_avl := gnovm.store_snapshot(m.store)
+    snap_bc := gnovm.bc_tx_begin(mut m)
+    out, cerr := gnovm.call_pkg_tx(mut m, msg.pkg_path, msg.func_name, msg.args, gas_budget)
+    if cerr != "" {
+        var rstats Ref[BcRunStats] = empty_bc_stats()
+        _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+        _ = gnovm.store_rollback(mut m.store, snap_avl)
+        return "", cerr
+    }
+    if m.gas_used > 0 {
+        cg_err := store.gas_consume(mut gm, m.gas_used, "vmExec")
+        if cg_err != "" {
+            var rstats Ref[BcRunStats] = empty_bc_stats()
+            _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+            _ = gnovm.store_rollback(mut m.store, snap_avl)
+            return "", cg_err
+        }
+    }
+    vm_store_set(mut ctx, "pkg/root/" + msg.pkg_path, gnovm.store_root_hash(m.store))
+    return out, ""
+}
+
+func vm_run(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgRun) (str, str) {
+    if is_nil(vmk) || is_nil(ctx) {
+        return "", "nil VMKeeper or Context"
+    }
+    verr := msg_run_validate(msg)
+    if verr != "" {
+        return "", verr
+    }
+    var gm Ref[GasMeter] = ctx.gas_meter
+    gerr := store.gas_consume(mut gm, 3000, "vmRun")
+    if gerr != "" {
+        return "", gerr
+    }
+    srcs := vm_collect_gno_sources(msg.pkg)
+    if len(srcs) == 0 {
+        return "", "MsgRun has no .gno source files"
+    }
+    var m Ref[GnoMachine] = vmk.machine
+    snap_avl := gnovm.store_snapshot(m.store)
+    snap_bc := gnovm.bc_tx_begin(mut m)
+    m.stdout = ""
+    rerr := gnovm.run_file(mut m, srcs[0])
+    if rerr != "" {
+        var rstats Ref[BcRunStats] = empty_bc_stats()
+        _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+        _ = gnovm.store_rollback(mut m.store, snap_avl)
+        return "", rerr
+    }
+    return m.stdout, ""
+}
+
+// =========================================================================
+// 4. Unified VM Message Handler (mirrors handler.go Process)
+// =========================================================================
+
+func vm_process_msg(mut vmk Ref[VMKeeper], mut ctx Ref[Context], md MsgData) (str, str) {
+    if md.type_url == TYPE_URL_MSG_ADDPKG {
+        m, err := decode_msg_add_package(md.payload)
+        if err != "" { return "", err }
+        return vm_add_package(mut vmk, mut ctx, m)
+    }
+    if md.type_url == TYPE_URL_MSG_CALL {
+        m, err := decode_msg_call(md.payload)
+        if err != "" { return "", err }
+        return vm_call(mut vmk, mut ctx, m)
+    }
+    if md.type_url == TYPE_URL_MSG_RUN {
+        m, err := decode_msg_run(md.payload)
+        if err != "" { return "", err }
+        return vm_run(mut vmk, mut ctx, m)
+    }
+    if md.type_url == TYPE_URL_MSG_ENABLEPKG {
+        m, err := decode_msg_enable_package(md.payload)
+        if err != "" { return "", err }
+        return vm_enable_package(mut vmk, mut ctx, m)
+    }
+    if md.type_url == TYPE_URL_MSG_REJECTPKG {
+        m, err := decode_msg_reject_package(md.payload)
+        if err != "" { return "", err }
+        return vm_reject_package(mut vmk, mut ctx, m)
+    }
+    return "", "unrecognized vm message type: " + md.type_url
+}

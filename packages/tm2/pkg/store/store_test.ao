@@ -1,0 +1,57 @@
+package store
+
+import "../crypto"
+import "../iavl"
+
+func test_gas_meter_oog_refund_and_conservation() {
+    var gm Ref[GasMeter] = new_gas_meter(1000)
+    assert(gas_remaining(gm) == 1000 && !gas_is_out_of_gas(gm), "initial remaining 1000")
+    assert(gas_consume(mut gm, 400, "read") == "", "consume 400")
+    assert(gas_consumed(gm) == 400 && gas_remaining(gm) == 600, "consumed 400 rem 600")
+
+    // Refund capped at consumed preserves DebugTotals invariant (total_charge - total_refund == consumed)
+    assert(gas_refund(mut gm, 9999) == "", "capped refund ok")
+    assert(gas_consumed(gm) == 0 && gm.total_charge - gm.total_refund == 0, "refund capped at 0, conservation exact")
+
+    // Exact limit and past limit (OOG)
+    assert(gas_consume(mut gm, 1000, "exec") == "", "exact limit ok")
+    assert(gas_is_out_of_gas(gm) && !gas_is_past_limit(gm), "at limit: OOG but not past limit")
+    oog_err := gas_consume(mut gm, 1, "extra")
+    assert(oog_err != "" && gas_is_past_limit(gm), "past limit returns OOG error")
+    assert(gas_consumed_to_limit(gm) == 1000 && gas_remaining(gm) == 0, "consumed_to_limit capped at 1000")
+}
+
+func test_root_multi_store_cache_rollback_and_commit_proof() {
+    var rms Ref[RootMultiStore] = new_root_multi_store()
+    assert(rms_mount_store(mut rms, "auth") == "", "mount auth")
+    assert(rms_mount_store(mut rms, "bank") == "", "mount bank")
+    assert(rms_mount_store(mut rms, "bank") != "", "duplicate mount rejected")
+
+    // Tx 1 succeeds: staged writes flushed via cms_write
+    var cms1 Ref[CacheMultiStore] = rms_cache_multi_store(rms)
+    var bank1 Ref[CacheKVStore] = cms_get_kv_store(cms1, "bank")
+    var auth1 Ref[CacheKVStore] = cms_get_kv_store(cms1, "auth")
+    cache_kv_set(mut bank1, str_to_bytes("alice"), str_to_bytes("1000ugnot"))
+    cache_kv_set(mut auth1, str_to_bytes("alice/seq"), str_to_bytes("1"))
+    // Parent does NOT see uncommitted writes yet!
+    _, pre_ok := iavl.tree_get(rms_get_store(rms, "bank"), str_to_bytes("alice"))
+    assert(!pre_ok, "parent isolated before cms_write")
+    cms_write(mut cms1)
+
+    // Tx 2 fails (rolled back): dropped without cms_write -> parent untouched!
+    var cms2 Ref[CacheMultiStore] = rms_cache_multi_store(rms)
+    var bank2 Ref[CacheKVStore] = cms_get_kv_store(cms2, "bank")
+    cache_kv_set(mut bank2, str_to_bytes("alice"), str_to_bytes("0ugnot"))
+    cache_kv_delete(mut bank2, str_to_bytes("alice"))
+    assert(!cache_kv_has(bank2, str_to_bytes("alice")), "cache2 sees own delete")
+    // Drop cms2 without calling cms_write!
+
+    // Commit v1 -> sees Tx 1, zero trace of rolled-back Tx 2
+    cid1, ci1, err1 := rms_commit(mut rms)
+    assert(err1 == "" && cid1.version == 1 && len(cid1.hash) == 32 && len(ci1.store_infos) == 2, "commit v1")
+
+    val, ep, store_root, qok := rms_query_with_proof(rms, "bank", str_to_bytes("alice"), 1)
+    assert(qok && bytes_to_str(val) == "1000ugnot", "tx1 committed, tx2 rolled back")
+    assert(iavl.verify_existence_proof(ep, store_root, str_to_bytes("alice"), val) == "", "IAVL proof verifies against committed store root")
+    assert(crypto.bytes_eq_ct(cid1.hash, commit_info_hash(ci1)), "AppHash matches CommitInfo Merkle root")
+}

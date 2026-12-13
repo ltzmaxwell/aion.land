@@ -1,0 +1,595 @@
+package tm2d
+
+import "../../pkg/bft/abci"
+import "../../pkg/bft/types"
+import "../../pkg/crypto"
+import "../../pkg/netnode"
+import "../../pkg/p2p"
+import "../../pkg/sdk"
+import "../../pkg/std"
+import "../../pkg/storage"
+
+// Real runnable Tendermint2 Daemon & CLI binary (`bin/tm2d`):
+//   tm2d init-cluster <dir> <chain-id> <num-vals>
+//   tm2d start --home <dir> --moniker <m> --p2p-port <p> --rpc-port <r> [--peers p1,p2,...] [--max-heights N]
+//   tm2d tx-send --rpc-host <h> --rpc-port <p> --chain-id <id> --from-seed <hex> --acc-num <n> --seq <n> --to <bech32> --amount <coins> --fee <coin> [--mode sync|commit]
+//   tm2d sts-interop-server <port> <node-seed-hex>
+
+func get_flag(name str, def str) str {
+    n := args_len()
+    var i i64 = 1
+    for i + 1 < n {
+        if args_get(i) == name {
+            return args_get(i + 1)
+        }
+        i++
+    }
+    return def
+}
+
+func cmd_init_cluster() i64 {
+    if args_len() < 5 {
+        print_str("usage: tm2d init-cluster <dir> <chain-id> <num-vals>\n")
+        return 1
+    }
+    root := args_get(2)
+    chain_id := args_get(3)
+    n_vals, ok := storage.parse_i64_dec(args_get(4))
+    if !ok || n_vals < 1 || n_vals > 16 {
+        print_str("invalid num-vals\n")
+        return 1
+    }
+
+    var val_pvs []PrivKeyEd25519 = make([]PrivKeyEd25519, 0)
+    var vals []Validator = make([]Validator, 0)
+    var i i64 = 0
+    for i < n_vals {
+        var seed []u8 = make([]u8, 32)
+        seed[0] = u8(10 + i)
+        seed[1] = 77
+        pv := crypto.ed25519_gen_privkey_from_secret(seed)
+        push(mut val_pvs, pv)
+        push(mut vals, types.new_validator(crypto.ed25519_privkey_pubkey(pv), 10))
+        i++
+    }
+
+    // Deterministic Alice & Bob genesis accounts for live cluster tx verification
+    alice_seed := str_to_bytes("alice-live-cluster-seed-00000001")
+    bob_seed := str_to_bytes("bob-live-cluster-seed-0000000002")
+    pv_alice := crypto.ed25519_gen_privkey_from_secret(alice_seed)
+    pv_bob := crypto.ed25519_gen_privkey_from_secret(bob_seed)
+    alice_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_alice))
+    bob_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_bob))
+
+    var accs []GenesisAccount = make([]GenesisAccount, 0)
+    push(mut accs, GenesisAccount{address: alice_addr, coins: "1000000ugnot"})
+
+    gb := GenesisBundle{
+        doc: GenesisDoc{
+            genesis_time_sec: 1700000000,
+            chain_id: chain_id,
+            initial_height: 1,
+            consensus_params: abci.default_consensus_params(),
+            validators: vals,
+            app_hash: make([]u8, 0),
+            app_state_json: "{}",
+        },
+        accounts: accs,
+    }
+
+    // Write val0..val{n-1} home directories
+    i = 0
+    for i < n_vals {
+        hdir := root + "/val" + i64_to_str(i)
+        e := storage.init_home_dirs(hdir)
+        if e != "" {
+            print_str("init_home_dirs failed: " + e + "\n")
+            return 1
+        }
+        var p2p_seed []u8 = make([]u8, 32)
+        p2p_seed[0] = u8(100 + i)
+        p2p_seed[1] = 88
+        nk := p2p.node_key_from_seed(p2p_seed)
+        assert(storage.save_node_key(hdir + "/config/node_key.json", nk) == "")
+        assert(storage.save_priv_validator_key(hdir + "/config/priv_validator_key.json", val_pvs[i]) == "")
+        assert(storage.save_genesis_bundle(hdir + "/config/genesis.cfg", gb) == "")
+        assert(storage.save_genesis_json(hdir + "/config/genesis.json", gb) == "")
+        assert(storage.save_config_toml(hdir + "/config/config.toml", storage.default_tm2_config("val" + i64_to_str(i), 26656 + i, 26666 + i, "")) == "")
+        i++
+    }
+
+    // Write non-validator sync0 full node home directory
+    sdir := root + "/sync0"
+    assert(storage.init_home_dirs(sdir) == "")
+    var sp_seed []u8 = make([]u8, 32)
+    sp_seed[0] = 200
+    sp_seed[1] = 99
+    var sv_seed []u8 = make([]u8, 32)
+    sv_seed[0] = 201
+    sv_seed[1] = 99
+    assert(storage.save_node_key(sdir + "/config/node_key.json", p2p.node_key_from_seed(sp_seed)) == "")
+    assert(storage.save_priv_validator_key(sdir + "/config/priv_validator_key.json", crypto.ed25519_gen_privkey_from_secret(sv_seed)) == "")
+    assert(storage.save_genesis_bundle(sdir + "/config/genesis.cfg", gb) == "")
+    assert(storage.save_genesis_json(sdir + "/config/genesis.json", gb) == "")
+    assert(storage.save_config_toml(sdir + "/config/config.toml", storage.default_tm2_config("sync0", 26660, 26670, "")) == "")
+
+    print_str("INIT_OK\n")
+    print_str("ALICE_SEED=" + crypto.bytes_to_hex(pv_alice.seed) + "\n")
+    print_str("ALICE_ADDR=" + crypto.address_to_bech32(alice_addr) + "\n")
+    print_str("ALICE_KEY_HEX=" + crypto.bytes_to_hex(sdk.auth_acct_key(alice_addr)) + "\n")
+    print_str("BOB_ADDR=" + crypto.address_to_bech32(bob_addr) + "\n")
+    print_str("BOB_KEY_HEX=" + crypto.bytes_to_hex(sdk.auth_acct_key(bob_addr)) + "\n")
+    return 0
+}
+
+func cmd_start() i64 {
+    home := get_flag("--home", "")
+    moniker := get_flag("--moniker", "tm2-node")
+    p2p_s := get_flag("--p2p-port", "26656")
+    rpc_s := get_flag("--rpc-port", "26657")
+    peers_s := get_flag("--peers", "")
+    maxh_s := get_flag("--max-heights", "0")
+
+    if len(home) == 0 {
+        print_str("missing --home\n")
+        return 1
+    }
+    p2p_port, ok1 := storage.parse_i64_dec(p2p_s)
+    rpc_port, ok2 := storage.parse_i64_dec(rpc_s)
+    max_h, _ := storage.parse_i64_dec(maxh_s)
+    if !ok1 || !ok2 {
+        print_str("invalid ports\n")
+        return 1
+    }
+
+    var peers []str = make([]str, 0)
+    if len(peers_s) > 0 {
+        parts := storage.split_char(peers_s, 44) // ','
+        var i i64 = 0
+        for i < len(parts) {
+            if len(parts[i]) > 0 {
+                push(mut peers, parts[i])
+            }
+            i++
+        }
+    }
+
+    var cfg DaemonConfig = netnode.default_daemon_config(home, moniker, p2p_port, rpc_port, peers)
+    cfg.max_heights = max_h
+    d0, berr := netnode.boot_live_daemon(cfg)
+    if berr != "" {
+        print_str("boot_live_daemon failed: " + berr + "\n")
+        return 1
+    }
+    var d Ref[LiveDaemon] = d0
+    print_str("TM2D_STARTED moniker=" + moniker + " p2p=" + p2p_s + " rpc=" + rpc_s + " node_id=" + p2p.node_key_id(d.node_key) + "\n")
+    stop_ch := make(Chan[i64], 1)
+    rerr := run_live_daemon(mut d, stop_ch)
+    if rerr != "" {
+        print_str("run_live_daemon error: " + rerr + "\n")
+        return 1
+    }
+    print_str("TM2D_STOPPED moniker=" + moniker + "\n")
+    return 0
+}
+
+func cmd_tx_send() i64 {
+    rpc_host := get_flag("--rpc-host", "127.0.0.1")
+    rpc_port_s := get_flag("--rpc-port", "26657")
+    chain_id := get_flag("--chain-id", "gnoland-1")
+    from_seed_hex := get_flag("--from-seed", "")
+    acc_num_s := get_flag("--acc-num", "0")
+    seq_s := get_flag("--seq", "0")
+    to_b32 := get_flag("--to", "")
+    amt_s := get_flag("--amount", "1000ugnot")
+    fee_s := get_flag("--fee", "100ugnot")
+    memo := get_flag("--memo", "")
+    mode := get_flag("--mode", "commit")
+
+    rpc_port, okp := storage.parse_i64_dec(rpc_port_s)
+    acc_num, oka := storage.parse_i64_dec(acc_num_s)
+    seq, oks := storage.parse_i64_dec(seq_s)
+    if !okp || !oka || !oks || len(from_seed_hex) != 64 {
+        print_str("invalid tx-send arguments\n")
+        return 1
+    }
+    pv, pve := crypto.ed25519_gen_privkey_from_seed(crypto.hex_to_bytes(from_seed_hex))
+    if pve != "" {
+        print_str("invalid from-seed: " + pve + "\n")
+        return 1
+    }
+    to_addr, te := crypto.address_from_bech32(to_b32)
+    if te != "" {
+        print_str("invalid --to address: " + te + "\n")
+        return 1
+    }
+    amt, ae := std.parse_coins(amt_s)
+    if ae != "" {
+        print_str("invalid --amount: " + ae + "\n")
+        return 1
+    }
+    fee_coin, fe := std.parse_coin(fee_s)
+    if fe != "" {
+        print_str("invalid --fee: " + fe + "\n")
+        return 1
+    }
+    fee := Fee{gas_wanted: 100000, gas_fee: fee_coin}
+    tx_bytes := sdk.build_signed_send_tx(pv, chain_id, acc_num, seq, to_addr, amt, fee, memo)
+    tx_hex := crypto.bytes_to_hex(tx_bytes)
+
+    var method str = "broadcast_tx_commit"
+    if mode == "sync" {
+        method = "broadcast_tx_sync"
+    }
+    body := "{\"jsonrpc\":\"2.0\",\"id\":\"tx1\",\"method\":\"" + method + "\",\"params\":{\"tx\":\"" + tx_hex + "\"}}"
+    http_req := "POST / HTTP/1.1\r\nHost: " + rpc_host + "\r\nContent-Type: application/json\r\nContent-Length: " + i64_to_str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+
+    fd := tcp_connect(rpc_host, rpc_port)
+    if fd < 0 {
+        print_str("failed to connect to RPC\n")
+        return 1
+    }
+    _ = tcp_set_timeout(fd, 15000)
+    _ = tcp_write(fd, http_req)
+    resp := tcp_read(fd, 65536)
+    _ = tcp_close(fd)
+    print_str(resp + "\n")
+    return 0
+}
+
+// Live wire-interop server for testing against upstream Go tm2/pkg/p2p/conn.MakeSecretConnection!
+func cmd_sts_interop_server() i64 {
+    if args_len() < 4 {
+        print_str("usage: tm2d sts-interop-server <port> <seed-hex64>\n")
+        return 1
+    }
+    port, ok := storage.parse_i64_dec(args_get(2))
+    seed_hex := args_get(3)
+    if !ok || len(seed_hex) != 64 {
+        print_str("invalid args\n")
+        return 1
+    }
+    pv, pe := crypto.ed25519_gen_privkey_from_seed(crypto.hex_to_bytes(seed_hex))
+    if pe != "" {
+        print_str("invalid seed: " + pe + "\n")
+        return 1
+    }
+    nk := NodeKey{priv_key: pv}
+    lfd := tcp_listen(port)
+    if lfd < 0 {
+        print_str("tcp_listen failed\n")
+        return 1
+    }
+    actual_port := tcp_port(lfd)
+    print_str("STS_READY port=" + i64_to_str(actual_port) + " pubkey=" + crypto.bytes_to_hex(pv.pub) + "\n")
+
+    cfd := tcp_accept_timeout(lfd, 10000)
+    if cfd < 0 {
+        _ = tcp_close(lfd)
+        print_str("accept timeout\n")
+        return 1
+    }
+    _ = tcp_set_timeout(cfd, 5000)
+    sc0, herr := netnode.tcp_make_secret_connection(cfd, nk)
+    if herr != "" {
+        _ = tcp_close(cfd)
+        _ = tcp_close(lfd)
+        print_str("handshake error: " + herr + "\n")
+        return 1
+    }
+    var sc Ref[SecretConnection] = sc0
+    msg, rerr := netnode.tcp_secret_read_chunk(cfd, mut sc)
+    if rerr != "" {
+        _ = tcp_close(cfd)
+        _ = tcp_close(lfd)
+        print_str("read error: " + rerr + "\n")
+        return 1
+    }
+    reply := str_to_bytes("AION_STS_ACK:" + bytes_to_str(msg))
+    werr := netnode.tcp_secret_write(cfd, mut sc, reply)
+    _ = tcp_close(cfd)
+    _ = tcp_close(lfd)
+    if werr != "" {
+        print_str("write error: " + werr + "\n")
+        return 1
+    }
+    print_str("STS_INTEROP_OK remote_pub=" + crypto.bytes_to_hex(sc.rem_pubkey.data) + " msg=" + bytes_to_str(msg) + "\n")
+    return 0
+}
+
+// Full live wire-interop server: SecretConnection + NodeInfo + MConnection (PacketPing/Pong/Msg)
+// talking directly to upstream Go github.com/gnolang/gno/tm2/pkg/p2p/conn.NewMConnection!
+func cmd_mconn_interop_server() i64 {
+    if args_len() < 4 {
+        print_str("usage: tm2d mconn-interop-server <port> <seed-hex64>\n")
+        return 1
+    }
+    port, ok := storage.parse_i64_dec(args_get(2))
+    seed_hex := args_get(3)
+    if !ok || len(seed_hex) != 64 {
+        print_str("invalid args\n")
+        return 1
+    }
+    pv, pe := crypto.ed25519_gen_privkey_from_seed(crypto.hex_to_bytes(seed_hex))
+    if pe != "" { return 1 }
+    nk := NodeKey{priv_key: pv}
+    lfd := tcp_listen(port)
+    if lfd < 0 { return 1 }
+    print_str("MCONN_READY port=" + i64_to_str(tcp_port(lfd)) + "\n")
+
+    cfd := tcp_accept_timeout(lfd, 10000)
+    if cfd < 0 {
+        _ = tcp_close(lfd)
+        return 1
+    }
+    _ = tcp_set_timeout(cfd, 5000)
+    sc0, herr := netnode.tcp_make_secret_connection(cfd, nk)
+    if herr != "" {
+        _ = tcp_close(cfd)
+        _ = tcp_close(lfd)
+        print_str("handshake error: " + herr + "\n")
+        return 1
+    }
+    var sc Ref[SecretConnection] = sc0
+
+    // 1. Exchange exact upstream Amino NodeInfo over SecretConnection!
+    var chs []u8 = make([]u8, 0)
+    push(mut chs, p2p.CH_CONS_STATE)
+    push(mut chs, p2p.CH_BLOCKCHAIN)
+    loc_ni := NodeInfo{
+        net_address: NetAddress{id: "", ip: "", port: 0},
+        network: "gnoland-interop",
+        software: "tm2-aion",
+        version: "1.0.0",
+        channels: chs,
+        moniker: "aion-tm2d",
+        rpc_address: "",
+    }
+    rem_ni, nierr := netnode.tcp_exchange_node_info(cfd, mut sc, loc_ni)
+    if nierr != "" {
+        _ = tcp_close(cfd)
+        _ = tcp_close(lfd)
+        print_str("NodeInfo error: " + nierr + "\n")
+        return 1
+    }
+
+    // 2. Receive upstream Go MConnection PacketMsg on CH_BLOCKCHAIN & reply with PacketMsg on CH_CONS_STATE!
+    var got_msg []u8 = make([]u8, 0)
+    var got_ch u8 = 0
+    for true {
+        kind, ch_id, msg, rerr := netnode.tcp_mconn_recv_packet(cfd, mut sc)
+        if rerr != "" {
+            _ = tcp_close(cfd)
+            _ = tcp_close(lfd)
+            print_str("mconn recv error: " + rerr + "\n")
+            return 1
+        }
+        if kind == p2p.PACKET_KIND_PING {
+            _ = netnode.tcp_mconn_send_pong(cfd, mut sc)
+            continue
+        }
+        if kind == p2p.PACKET_KIND_MSG {
+            got_ch = ch_id
+            got_msg = msg
+            break
+        }
+    }
+    // Reply with exact upstream NewRoundStepMessage over CH_CONS_STATE!
+    nrs := types.encode_new_round_step_any(5, 1, 3, 2, 0)
+    werr := netnode.tcp_mconn_send_msg(cfd, mut sc, p2p.CH_CONS_STATE, nrs)
+    sleep_ms(200)
+    _ = tcp_close(cfd)
+    _ = tcp_close(lfd)
+    if werr != "" {
+        print_str("mconn send error: " + werr + "\n")
+        return 1
+    }
+    print_str("MCONN_INTEROP_OK remote_moniker=" + rem_ni.moniker + " remote_net=" + rem_ni.network + " got_ch=" + i64_to_str(i64(got_ch)) + " got_msg=" + bytes_to_str(got_msg) + "\n")
+    return 0
+}
+
+func send_tx_via_http_rpc(rpc_host str, rpc_port i64, tx_bytes []u8, mode str) i64 {
+    tx_hex := crypto.bytes_to_hex(tx_bytes)
+    var method str = "broadcast_tx_commit"
+    if mode == "sync" {
+        method = "broadcast_tx_sync"
+    }
+    body := "{\"jsonrpc\":\"2.0\",\"id\":\"tx1\",\"method\":\"" + method + "\",\"params\":{\"tx\":\"" + tx_hex + "\"}}"
+    http_req := "POST / HTTP/1.1\r\nHost: " + rpc_host + "\r\nContent-Type: application/json\r\nContent-Length: " + i64_to_str(len(body)) + "\r\nConnection: close\r\n\r\n" + body
+
+    fd := tcp_connect(rpc_host, rpc_port)
+    if fd < 0 {
+        print_str("failed to connect to RPC\n")
+        return 1
+    }
+    _ = tcp_set_timeout(fd, 15000)
+    _ = tcp_write(fd, http_req)
+    resp := tcp_read(fd, 65536)
+    _ = tcp_close(fd)
+    print_str(resp + "\n")
+    return 0
+}
+
+func cmd_tx_addpkg() i64 {
+    rpc_host := get_flag("--rpc-host", "127.0.0.1")
+    rpc_port_s := get_flag("--rpc-port", "26657")
+    chain_id := get_flag("--chain-id", "gnoland-1")
+    from_seed_hex := get_flag("--from-seed", "")
+    acc_num_s := get_flag("--acc-num", "0")
+    seq_s := get_flag("--seq", "0")
+    pkg_path := get_flag("--pkg-path", "")
+    src_file := get_flag("--src-file", "")
+    fee_s := get_flag("--fee", "1000ugnot")
+    memo := get_flag("--memo", "")
+    mode := get_flag("--mode", "commit")
+
+    rpc_port, okp := storage.parse_i64_dec(rpc_port_s)
+    acc_num, oka := storage.parse_i64_dec(acc_num_s)
+    seq, oks := storage.parse_i64_dec(seq_s)
+    if !okp || !oka || !oks || len(from_seed_hex) != 64 || len(pkg_path) == 0 || len(src_file) == 0 {
+        print_str("invalid tx-addpkg arguments\n")
+        return 1
+    }
+    pv, pve := crypto.ed25519_gen_privkey_from_seed(crypto.hex_to_bytes(from_seed_hex))
+    if pve != "" {
+        print_str("invalid from-seed: " + pve + "\n")
+        return 1
+    }
+    src_bz, se := storage.read_file_all(src_file)
+    if se != "" {
+        print_str("failed to read --src-file: " + se + "\n")
+        return 1
+    }
+    fee_coin, fe := std.parse_coin(fee_s)
+    if fe != "" {
+        print_str("invalid --fee: " + fe + "\n")
+        return 1
+    }
+
+    fee := Fee{gas_wanted: 500000, gas_fee: fee_coin}
+    tx_bytes := sdk.build_signed_addpkg_tx(pv, chain_id, acc_num, seq, pkg_path, bytes_to_str(src_bz), fee, memo)
+    return send_tx_via_http_rpc(rpc_host, rpc_port, tx_bytes, mode)
+}
+
+func cmd_tx_call() i64 {
+    rpc_host := get_flag("--rpc-host", "127.0.0.1")
+    rpc_port_s := get_flag("--rpc-port", "26657")
+    chain_id := get_flag("--chain-id", "gnoland-1")
+    from_seed_hex := get_flag("--from-seed", "")
+    acc_num_s := get_flag("--acc-num", "0")
+    seq_s := get_flag("--seq", "0")
+    pkg_path := get_flag("--pkg-path", "")
+    func_name := get_flag("--func", "")
+    args_s := get_flag("--args", "")
+    send_s := get_flag("--send", "")
+    fee_s := get_flag("--fee", "1000ugnot")
+    memo := get_flag("--memo", "")
+    mode := get_flag("--mode", "commit")
+
+    rpc_port, okp := storage.parse_i64_dec(rpc_port_s)
+    acc_num, oka := storage.parse_i64_dec(acc_num_s)
+    seq, oks := storage.parse_i64_dec(seq_s)
+    if !okp || !oka || !oks || len(from_seed_hex) != 64 || len(pkg_path) == 0 || len(func_name) == 0 {
+        print_str("invalid tx-call arguments\n")
+        return 1
+    }
+    pv, pve := crypto.ed25519_gen_privkey_from_seed(crypto.hex_to_bytes(from_seed_hex))
+    if pve != "" {
+        print_str("invalid from-seed: " + pve + "\n")
+        return 1
+    }
+    fee_coin, fe := std.parse_coin(fee_s)
+    if fe != "" {
+        print_str("invalid --fee: " + fe + "\n")
+        return 1
+    }
+
+    var send_cs []Coin = make([]Coin, 0)
+    if len(send_s) > 0 {
+        cs, ce := std.parse_coins(send_s)
+        if ce != "" {
+            print_str("invalid --send: " + ce + "\n")
+            return 1
+        }
+        send_cs = cs
+    }
+    var call_args []str = make([]str, 0)
+    if len(args_s) > 0 {
+        call_args = storage.split_char(args_s, 44) // ','
+    }
+    fee := Fee{gas_wanted: 500000, gas_fee: fee_coin}
+    tx_bytes := sdk.build_signed_call_tx(pv, chain_id, acc_num, seq, pkg_path, func_name, call_args, send_cs, fee, memo)
+    return send_tx_via_http_rpc(rpc_host, rpc_port, tx_bytes, mode)
+}
+
+func cmd_keys() i64 {
+    if args_len() < 3 {
+        print_str("usage: tm2d keys <add|show|list> --home <dir> [--name <n>] [--mnemonic <m>] [--password <p>]\n")
+        return 1
+    }
+    action := args_get(2)
+    home := get_flag("--home", "/tmp/tm2_keys")
+    if action == "add" {
+        name := get_flag("--name", "")
+        mnemonic := get_flag("--mnemonic", "")
+        passphrase := get_flag("--passphrase", "")
+        password := get_flag("--password", "")
+        if len(name) == 0 || len(mnemonic) == 0 || len(password) == 0 {
+            print_str("keys add requires --name, --mnemonic, and --password\n")
+            return 1
+        }
+        ki, err := storage.keystore_add_key(home, name, mnemonic, passphrase, password)
+        if err != "" {
+            print_str("keys add failed: " + err + "\n")
+            return 1
+        }
+        print_str("{\"name\":\"" + ki.name + "\",\"algo\":\"" + ki.algo + "\",\"hd_path\":\"" + ki.hd_path + "\",\"address\":\"" + ki.address + "\",\"pubkey\":\"" + ki.pubkey + "\"}\n")
+        return 0
+    }
+    if action == "show" {
+        name := get_flag("--name", "")
+        ki, err := storage.keystore_show_key(home, name)
+        if err != "" {
+            print_str("keys show failed: " + err + "\n")
+            return 1
+        }
+        print_str("{\"name\":\"" + ki.name + "\",\"algo\":\"" + ki.algo + "\",\"hd_path\":\"" + ki.hd_path + "\",\"address\":\"" + ki.address + "\",\"pubkey\":\"" + ki.pubkey + "\"}\n")
+        return 0
+    }
+    if action == "list" {
+        ks, err := storage.keystore_list_keys(home)
+        if err != "" {
+            print_str("keys list failed: " + err + "\n")
+            return 1
+        }
+        var out str = "["
+        var i i64 = 0
+        for i < len(ks) {
+            if i > 0 {
+                out = out + ","
+            }
+            ki := ks[i]
+            out = out + "{\"name\":\"" + ki.name + "\",\"address\":\"" + ki.address + "\",\"algo\":\"" + ki.algo + "\"}"
+            i++
+        }
+        out = out + "]\n"
+        print_str(out)
+        return 0
+    }
+    print_str("unknown keys action: " + action + "\n")
+    return 1
+}
+
+func main() i64 {
+    if args_len() < 2 {
+        print_str("tm2d commands: init-cluster | start | tx-send | tx-addpkg | tx-call | keys | sts-interop-server | mconn-interop-server\n")
+        return 1
+    }
+    sub := args_get(1)
+    if sub == "init-cluster" {
+        return cmd_init_cluster()
+    }
+    if sub == "start" {
+        return cmd_start()
+    }
+    if sub == "tx-send" {
+        return cmd_tx_send()
+    }
+    if sub == "tx-addpkg" {
+        return cmd_tx_addpkg()
+    }
+    if sub == "tx-call" {
+        return cmd_tx_call()
+    }
+    if sub == "keys" {
+        return cmd_keys()
+    }
+    if sub == "sts-interop-server" {
+        return cmd_sts_interop_server()
+    }
+    if sub == "mconn-interop-server" {
+        return cmd_mconn_interop_server()
+    }
+    print_str("unknown command: " + sub + "\n")
+    return 1
+}

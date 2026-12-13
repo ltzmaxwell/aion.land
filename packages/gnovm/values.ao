@@ -1,0 +1,1305 @@
+package gnovm
+
+// Cycle-free Perceus-RC Value & Heap Arena model for GnoVM in pure Aion.
+// All heap objects live in a flat slice `m.heap []Ref[GnoVal]` addressed by integer `cell_id`,
+// guaranteeing zero RC cycles even for self-referential closures & pointer graphs.
+// Every heap value carries OwnerID / IsReadonly / CrossingStamp / ObjectID metadata for #6495 & #6580.
+
+type GnoLend struct {
+    frame_tok   i64
+    depth       i64
+    realm       str
+    cross_depth i64
+}
+
+// Value kinds:
+// 0=nil  1=int  2=bool  3=string  4=array  5=slice  6=struct  7=ptr  8=map  9=func  10=multi  11=float  12=realm
+type GnoVal struct {
+    kind           i64
+    type_name      str
+    elem_type      str
+    key_type       str
+    ival           i64
+    fval           f64
+    sval           str
+    elems          []i64
+    arr_cell       i64
+    offset         i64
+    length         i64
+    capacity       i64
+    target_cell    i64
+    field_names    []str
+    field_cells    Map[str, i64]
+    map_entries    Map[str, i64]
+    map_key_cells  Map[str, i64]
+    map_keys       []str
+    pkg_name       str
+    fn_decl        Ref[GnoFuncDecl]
+    fn_lit         Ref[GnoExpr]
+    env_id         i64
+    bound_recv     i64
+    fn_id          i64
+    is_method_val  i64
+    is_method_expr i64
+    bind_pkg       str
+    owner_pkg      str
+    def_pkg        str
+    is_readonly    i64
+    is_global      i64
+    ro_tainted     i64
+    ro_written_pkg str
+    alloc_gen      i64
+    maker_pkg      str
+    maker_ro       i64
+    has_unexported i64
+    crossing_stamp i64
+    object_id      str
+    iface_slot     i64
+    is_const       i64
+    realm_addr     str
+    realm_prev     i64
+    realm_cross_id i64
+    is_pinned      i64
+    is_subrealm    i64
+    bc_fn_id       i64
+    bc_upvals      []i64
+}
+
+type GnoStackFrame struct {
+    fn_name   str
+    pkg_path  str
+    file_name str
+    line      i64
+}
+
+type GnoEnv struct {
+    parent_id i64
+    vars      Map[str, i64]
+    pkg_path  str
+}
+
+type GnoPkg struct {
+    pkgpath     str
+    pkg_name    str
+    gno_version str
+    file        Ref[GnoFile]
+    env_id      i64
+    funcs       Map[str, Ref[GnoFuncDecl]]
+    methods     Map[str, Ref[GnoFuncDecl]]
+    structs     Map[str, Ref[GnoStructDecl]]
+    ifaces      Map[str, Ref[GnoIfaceDecl]]
+    types       Map[str, Ref[GnoType]]
+    aliases     Map[str, Ref[GnoType]]
+    const_vals  Map[str, Ref[GnoConstVal]]
+    imports     Map[str, str]
+    var_names   []str
+    init_done   i64
+}
+
+type GnoDefer struct {
+    fn_val          Ref[GnoVal]
+    args            []Ref[GnoVal]
+    env_id          i64
+    is_direct_named i64
+    is_local_helper i64
+    is_in_place_lit i64
+    has_ellipsis    i64
+}
+
+type GnoMachine struct {
+    store             Ref[GnoStore]
+    heap              []Ref[GnoVal]
+    envs              []Ref[GnoEnv]
+    pkgs              Map[str, Ref[GnoPkg]]
+    cur_pkg           str
+    cur_realm         str
+    frame_realm       str
+    frame_ro_mode     i64
+    frame_ro_pkg      str
+    frame_cross_depth i64
+    frame_alloc_gen   i64
+    next_alloc_gen    i64
+    panic_cross_depth i64
+    in_init           i64
+    gas_used          i64
+    gas_limit         i64
+    oog               i64
+    panicking         i64
+    panic_val         Ref[GnoVal]
+    panic_msg         str
+    defer_panicking   i64
+    defer_panic_val   Ref[GnoVal]
+    defer_panic_msg   str
+    returned          i64
+    ret_val           Ref[GnoVal]
+    breaking          i64
+    continuing        i64
+    falling_through   i64
+    break_label       str
+    continue_label    str
+    cur_stmt_label    str
+    goto_label        str
+    stdout            str
+    call_depth        i64
+    max_depth         i64
+    next_fn_id        i64
+    next_frame_tok    i64
+    lends             Map[i64, Ref[GnoLend]]
+    frame_toks        []i64
+    v3_ro             i64
+    cur_cross_id      i64
+    next_cross_id     i64
+    cur_realm_val     Ref[GnoVal]
+    origin_addr       str
+    cur_file_name     str
+    cur_line          i64
+    call_stack        []GnoStackFrame
+    panic_stack       []GnoStackFrame
+    bank_coins        Map[str, i64]
+    bc_prog           Ref[BcProgram]
+    max_alloc         i64
+    alloc_bytes       i64
+}
+
+func make_val(kind i64, tname str) Ref[GnoVal] {
+    return new(GnoVal{
+        kind: kind,
+        type_name: tname,
+        elem_type: "",
+        key_type: "",
+        ival: 0,
+        fval: 0.0,
+        sval: "",
+        elems: make([]i64, 0),
+        arr_cell: -1,
+        offset: 0,
+        length: 0,
+        capacity: 0,
+        target_cell: -1,
+        field_names: make([]str, 0),
+        field_cells: make(Map[str, i64]),
+        map_entries: make(Map[str, i64]),
+        map_key_cells: make(Map[str, i64]),
+        map_keys: make([]str, 0),
+        pkg_name: "",
+        fn_decl: nil,
+        fn_lit: nil,
+        env_id: -1,
+        bound_recv: -1,
+        fn_id: 0,
+        is_method_val: 0,
+        is_method_expr: 0,
+        bind_pkg: "",
+        owner_pkg: "",
+        def_pkg: "",
+        is_readonly: 0,
+        is_global: 0,
+        ro_tainted: 0,
+        alloc_gen: 0,
+        maker_pkg: "",
+        maker_ro: 0,
+        has_unexported: 0,
+        crossing_stamp: 0,
+        object_id: "",
+        iface_slot: 0,
+        is_const: 0,
+        realm_prev: -1,
+        bc_fn_id: -1,
+    })
+}
+
+func val_nil() Ref[GnoVal] {
+    return make_val(0, "nil")
+}
+
+func val_int(n i64, tname str) Ref[GnoVal] {
+    var v Ref[GnoVal] = make_val(1, tname)
+    v.ival = n
+    return v
+}
+
+func val_float(f f64, tname str) Ref[GnoVal] {
+    var v Ref[GnoVal] = make_val(11, tname)
+    v.fval = f
+    return v
+}
+
+func val_bool(b i64) Ref[GnoVal] {
+    var v Ref[GnoVal] = make_val(2, "bool")
+    if b != 0 {
+        v.ival = 1
+    } else {
+        v.ival = 0
+    }
+    return v
+}
+
+func val_str(s str) Ref[GnoVal] {
+    var v Ref[GnoVal] = make_val(3, "string")
+    v.sval = s
+    return v
+}
+
+func val_ptr(cell_id i64, tname str) Ref[GnoVal] {
+    var v Ref[GnoVal] = make_val(7, tname)
+    v.target_cell = cell_id
+    return v
+}
+
+func val_realm(pkgpath str) Ref[GnoVal] {
+    var v Ref[GnoVal] = make_val(12, "realm")
+    v.sval = pkgpath
+    v.realm_addr = derive_pkg_bech32_addr(pkgpath)
+    v.realm_prev = -1
+    v.realm_cross_id = 0
+    return v
+}
+
+func val_realm_user(addr str) Ref[GnoVal] {
+    var v Ref[GnoVal] = make_val(12, "realm")
+    v.sval = ""
+    v.realm_addr = addr
+    v.realm_prev = -1
+    v.realm_cross_id = 0
+    return v
+}
+
+func val_realm_ex(pkgpath str, addr str, prev_cell i64, cross_id i64) Ref[GnoVal] {
+    var v Ref[GnoVal] = make_val(12, "realm")
+    v.sval = pkgpath
+    if len(addr) > 0 {
+        v.realm_addr = addr
+    } else {
+        v.realm_addr = derive_pkg_bech32_addr(pkgpath)
+    }
+    v.realm_prev = prev_cell
+    v.realm_cross_id = cross_id
+    return v
+}
+
+func heap_alloc(mut m Ref[GnoMachine], v Ref[GnoVal]) i64 {
+    cid := len(m.heap)
+    push(mut m.heap, v)
+    return cid
+}
+
+func heap_get(m Ref[GnoMachine], cid i64) Ref[GnoVal] {
+    if bc_heap_idx_ok(cid, len(m.heap)) == 1 {
+        return m.heap[cid]
+    }
+    return val_nil()
+}
+
+func heap_set(mut m Ref[GnoMachine], cid i64, v Ref[GnoVal]) i64 {
+    with mut h := m.heap {
+        if bc_heap_idx_ok(cid, len(h)) == 1 {
+            h[cid] = v
+        }
+    }
+    return 0
+}
+
+func env_new(mut m Ref[GnoMachine], parent_id i64, pkg_path str) i64 {
+    eid := len(m.envs)
+    push(mut m.envs, new(GnoEnv{
+        parent_id: parent_id,
+        vars: make(Map[str, i64]),
+        pkg_path: pkg_path,
+    }))
+    return eid
+}
+
+func env_define(mut m Ref[GnoMachine], eid i64, name str, cid i64) i64 {
+    if eid >= 0 && eid < len(m.envs) {
+        var e Ref[GnoEnv] = m.envs[eid]
+        map_set(mut e.vars, name, cid)
+    }
+    return 0
+}
+
+func env_delete_local(mut m Ref[GnoMachine], eid i64, name str) i64 {
+    if eid >= 0 && eid < len(m.envs) {
+        var e Ref[GnoEnv] = m.envs[eid]
+        if map_has(e.vars, name) == 1 {
+            map_del(mut e.vars, name)
+        }
+    }
+    return 0
+}
+
+// Shallow-copy the local env chain's name -> cell_id bindings into a frozen env
+// whose parent is the package env. Mutations to shared cells remain visible to closures,
+// while re-allocating a new cell on loop/goto iterations leaves earlier closures bound to their own cell!
+func env_snapshot(mut m Ref[GnoMachine], eid i64) i64 {
+    if eid < 0 || eid >= len(m.envs) {
+        return eid
+    }
+    var chain []i64 = make([]i64, 0)
+    var cur i64 = eid
+    var pkg_eid i64 = -1
+    var depth i64 = 0
+    for cur >= 0 && cur < len(m.envs) && depth < 64 {
+        e := m.envs[cur]
+        if e.parent_id < 0 {
+            pkg_eid = cur
+            break
+        }
+        push(mut chain, cur)
+        cur = e.parent_id
+        depth++
+    }
+    if len(chain) == 0 {
+        return eid
+    }
+    snap_id := env_new(mut m, pkg_eid, m.envs[eid].pkg_path)
+    var snap Ref[GnoEnv] = m.envs[snap_id]
+    var ci i64 = len(chain) - 1
+    for ci >= 0 {
+        ce := m.envs[chain[ci]]
+        ks := map_keys(ce.vars)
+        var ki i64 = 0
+        for ki < len(ks) {
+            k := ks[ki]
+            map_set(mut snap.vars, k, map_get(ce.vars, k))
+            ki++
+        }
+        ci--
+    }
+    return snap_id
+}
+
+func env_lookup_local(m Ref[GnoMachine], eid i64, name str) i64 {
+    if eid >= 0 && eid < len(m.envs) {
+        e := m.envs[eid]
+        if map_has(e.vars, name) == 1 {
+            return map_get(e.vars, name)
+        }
+    }
+    return -1
+}
+
+func env_lookup(m Ref[GnoMachine], eid i64, name str) i64 {
+    var cur i64 = eid
+    var guard i64 = 0
+    for cur >= 0 && cur < len(m.envs) && guard < 128 {
+        e := m.envs[cur]
+        if map_has(e.vars, name) == 1 {
+            return map_get(e.vars, name)
+        }
+        cur = e.parent_id
+        guard++
+    }
+    return -1
+}
+
+// Unified MAXALLOC memory accounting on GnoMachine.
+func m_charge_alloc(mut m Ref[GnoMachine], bytes i64) i64 {
+    if bytes <= 0 {
+        return 0
+    }
+    var cur_b i64 = m.alloc_bytes
+    if cur_b < 0 { cur_b = 0 }
+    var max_b i64 = m.max_alloc
+    if max_b < 0 { max_b = 0 }
+    next_b, is_oom := bc_alloc_charge(cur_b, bytes, max_b)
+    m.alloc_bytes = next_b
+    if is_oom == 1 {
+        m_panic(mut m, val_str("allocation limit exceeded"))
+        return 1
+    }
+    return 0
+}
+
+func val_alloc_bytes(m Ref[GnoMachine], v Ref[GnoVal], depth i64) i64 {
+    if is_nil(v) || depth > 8 {
+        return 16
+    }
+    if v.kind == 3 {
+        if v.arr_cell == -2 {
+            return 16 + v.length
+        }
+        return 16 + len(v.sval)
+    }
+    if v.kind == 4 {
+        if v.arr_cell == -2 {
+            return 64 + v.length
+        }
+        n := len(v.elems)
+        if n <= 0 {
+            return 64
+        }
+        if v.elem_type == "byte" || v.elem_type == "uint8" || v.elem_type == "int8" || v.elem_type == "bool" {
+            return 64 + n
+        }
+        if v.elem_type == "int16" || v.elem_type == "uint16" {
+            return 64 + n * 2
+        }
+        if v.elem_type == "int32" || v.elem_type == "uint32" || v.elem_type == "rune" || v.elem_type == "float32" {
+            return 64 + n * 4
+        }
+        var esz i64 = val_alloc_bytes(m, heap_get(m, v.elems[0]), depth + 1)
+        if esz <= 0 { esz = 16 }
+        if esz > 1000000000 { esz = 1000000000 }
+        return bc_array_alloc_bytes_ok(n, esz)
+    }
+    if v.kind == 6 {
+        var tot i64 = 64
+        var i i64 = 0
+        for i < len(v.field_names) {
+            fnm := v.field_names[i]
+            if map_has(v.field_cells, fnm) == 1 {
+                tot = tot + val_alloc_bytes(m, heap_get(m, map_get(v.field_cells, fnm)), depth + 1)
+                if tot > 1000000000 { return 1000000000 }
+            }
+            i++
+        }
+        return tot
+    }
+    return 16
+}
+
+// Deep copy for Go value types (arrays, structs); shallow header copy for slices/maps/ptrs/funcs.
+func val_copy(mut m Ref[GnoMachine], v Ref[GnoVal]) Ref[GnoVal] {
+    if is_nil(v) {
+        return val_nil()
+    }
+    switch v.kind {
+    case 0:
+        var zn Ref[GnoVal] = make_val(0, v.type_name)
+        zn.def_pkg = v.def_pkg
+        zn.iface_slot = v.iface_slot
+        zn.bc_fn_id = v.bc_fn_id
+        return zn
+    case 1:
+        var ci Ref[GnoVal] = val_int(v.ival, v.type_name)
+        ci.def_pkg = v.def_pkg
+        return ci
+    case 11:
+        var cf Ref[GnoVal] = val_float(v.fval, v.type_name)
+        cf.def_pkg = v.def_pkg
+        return cf
+    case 2:
+        var cb Ref[GnoVal] = val_bool(v.ival)
+        cb.type_name = v.type_name
+        cb.def_pkg = v.def_pkg
+        return cb
+    case 3:
+        var cs Ref[GnoVal] = val_str(v.sval)
+        cs.type_name = v.type_name
+        cs.def_pkg = v.def_pkg
+        cs.arr_cell = v.arr_cell
+        cs.length = v.length
+        cs.iface_slot = v.iface_slot
+        return cs
+    case 4:
+        ab := val_alloc_bytes(m, v, 0)
+        if m_charge_alloc(mut m, ab) == 1 {
+            return val_nil()
+        }
+        var cp Ref[GnoVal] = make_val(4, v.type_name)
+        cp.def_pkg = v.def_pkg
+        cp.elem_type = v.elem_type
+        cp.length = v.length
+        if v.arr_cell == -2 {
+            cp.arr_cell = -2
+            return cp
+        }
+        var i i64 = 0
+        for i < len(v.elems) {
+            if m.panicking == 1 {
+                return val_nil()
+            }
+            orig_e := heap_get(m, v.elems[i])
+            var ec Ref[GnoVal] = val_copy(mut m, orig_e)
+            ec.iface_slot = orig_e.iface_slot
+            push(mut cp.elems, heap_alloc(mut m, ec))
+            i++
+        }
+        return cp
+    case 5:
+        var cp Ref[GnoVal] = make_val(5, v.type_name)
+        cp.def_pkg = v.def_pkg
+        cp.elem_type = v.elem_type
+        cp.arr_cell = v.arr_cell
+        cp.offset = v.offset
+        cp.length = v.length
+        cp.capacity = v.capacity
+        cp.owner_pkg = v.owner_pkg
+        cp.alloc_gen = v.alloc_gen
+        return cp
+    case 6:
+        if check_r3_copy(mut m, v) == 1 {
+            return val_nil()
+        }
+        if m_charge_alloc(mut m, 64) == 1 {
+            return val_nil()
+        }
+        var cp Ref[GnoVal] = make_val(6, v.type_name)
+        cp.def_pkg = v.def_pkg
+        cp.ival = v.ival
+        cp.sval = v.sval
+        cp.is_pinned = v.is_pinned
+        cp.has_unexported = v.has_unexported
+        cp.owner_pkg = alloc_owner_pkg(m)
+        cp.alloc_gen = m.frame_alloc_gen
+        var i i64 = 0
+        for i < len(v.field_names) {
+            if m.panicking == 1 {
+                return val_nil()
+            }
+            fnm := v.field_names[i]
+            push(mut cp.field_names, fnm)
+            fc := map_get(v.field_cells, fnm)
+            orig_f := heap_get(m, fc)
+            var fv Ref[GnoVal] = val_copy(mut m, orig_f)
+            fv.iface_slot = orig_f.iface_slot
+            fv.owner_pkg = cp.owner_pkg
+            fv.alloc_gen = cp.alloc_gen
+            map_set(mut cp.field_cells, fnm, heap_alloc(mut m, fv))
+            i++
+        }
+        return cp
+    default:
+        return v
+    }
+}
+
+func dur_trim_frac(v u64, prec i64) str {
+    if v == u64(0) { return "" }
+    var digs []i64 = make([]i64, prec)
+    var cur u64 = v
+    var i i64 = prec - 1
+    for i >= 0 {
+        digs[i] = i64(cur % u64(10))
+        cur = cur / u64(10)
+        i--
+    }
+    var end i64 = prec
+    for end > 0 && digs[end - 1] == 0 {
+        end--
+    }
+    if end == 0 { return "" }
+    var out str = "."
+    var k i64 = 0
+    for k < end {
+        out = out + i64_to_str(digs[k])
+        k++
+    }
+    return out
+}
+
+func format_time_duration(ns i64) str {
+    if ns == 0 { return "0s" }
+    var neg str = ""
+    var u u64 = u64(0)
+    if ns < 0 {
+        neg = "-"
+        if ns < -9223372036854775807 {
+            u = u64(9223372036854775807) + u64(1)
+        } else {
+            u = u64(-ns)
+        }
+    } else {
+        u = u64(ns)
+    }
+    if u < u64(1000000000) {
+        if u < u64(1000) {
+            return neg + i64_to_str(i64(u)) + "ns"
+        }
+        if u < u64(1000000) {
+            return neg + i64_to_str(i64(u / u64(1000))) + dur_trim_frac(u % u64(1000), 3) + "µs"
+        }
+        return neg + i64_to_str(i64(u / u64(1000000))) + dur_trim_frac(u % u64(1000000), 6) + "ms"
+    }
+    var frac u64 = u % u64(1000000000)
+    var secs u64 = u / u64(1000000000)
+    if secs < u64(60) {
+        return neg + i64_to_str(i64(secs)) + dur_trim_frac(frac, 9) + "s"
+    }
+    var mins u64 = secs / u64(60)
+    var rem_s u64 = secs % u64(60)
+    if mins < u64(60) {
+        return neg + i64_to_str(i64(mins)) + "m" + i64_to_str(i64(rem_s)) + dur_trim_frac(frac, 9) + "s"
+    }
+    var hrs u64 = mins / u64(60)
+    var rem_m u64 = mins % u64(60)
+    return neg + i64_to_str(i64(hrs)) + "h" + i64_to_str(i64(rem_m)) + "m" + i64_to_str(i64(rem_s)) + dur_trim_frac(frac, 9) + "s"
+}
+
+func format_time_month(mo i64) str {
+    switch mo {
+    case 1: return "January"
+    case 2: return "February"
+    case 3: return "March"
+    case 4: return "April"
+    case 5: return "May"
+    case 6: return "June"
+    case 7: return "July"
+    case 8: return "August"
+    case 9: return "September"
+    case 10: return "October"
+    case 11: return "November"
+    case 12: return "December"
+    default: return "%!Month(" + i64_to_str(mo) + ")"
+    }
+}
+
+func f32_fmt_digs(digs str, exp i64) str {
+    var d str = digs
+    for len(d) > 1 && str_byte(d, len(d) - 1) == 48 {
+        d = str_slice(d, 0, len(d) - 1)
+    }
+    if exp >= -4 && exp < 6 {
+        if exp < 0 {
+            var zs str = "0."
+            var k i64 = 0
+            for k < -exp - 1 {
+                zs = zs + "0"
+                k++
+            }
+            return zs + d
+        }
+        if exp + 1 >= len(d) {
+            var zs str = d
+            var k i64 = len(d)
+            for k < exp + 1 {
+                zs = zs + "0"
+                k++
+            }
+            return zs
+        }
+        return str_slice(d, 0, exp + 1) + "." + str_slice(d, exp + 1, len(d))
+    }
+    var mant str = d
+    if len(d) > 1 {
+        mant = str_slice(d, 0, 1) + "." + str_slice(d, 1, len(d))
+    }
+    var esign str = "+"
+    var ae i64 = exp
+    if exp < 0 {
+        esign = "-"
+        ae = -exp
+    }
+    var es str = i64_to_str(ae)
+    if len(es) < 2 { es = "0" + es }
+    return mant + "e" + esign + es
+}
+
+func f32_sci_str(digs str, exp i64) str {
+    var mant str = digs
+    if len(digs) > 1 {
+        mant = str_slice(digs, 0, 1) + "." + str_slice(digs, 1, len(digs))
+    }
+    var esign str = "+"
+    var ae i64 = exp
+    if exp < 0 {
+        esign = "-"
+        ae = -exp
+    }
+    return mant + "e" + esign + i64_to_str(ae)
+}
+
+func f32_inc_digs(digs str) (str, i64) {
+    var bs []u8 = make([]u8, len(digs))
+    var i i64 = 0
+    for i < len(digs) {
+        bs[i] = u8(str_byte(digs, i))
+        i++
+    }
+    var carry i64 = 1
+    var j i64 = len(digs) - 1
+    for j >= 0 && carry == 1 {
+        if bs[j] == u8(57) {
+            bs[j] = u8(48)
+        } else {
+            bs[j] = u8(i64(bs[j]) + 1)
+            carry = 0
+        }
+        j--
+    }
+    if carry == 1 {
+        return "1", 1
+    }
+    return bytes_to_str(bs), 0
+}
+
+func f32_to_str(x f64) str {
+    if f64_is_nan(x) == 1 || f64_is_inf(x) == 1 || x == 0.0 {
+        return f64_to_str(x)
+    }
+    var x32 f64 = f64(f32(x))
+    var neg str = ""
+    var ax f64 = x32
+    if ax < 0.0 {
+        neg = "-"
+        ax = -ax
+    }
+    raw := f64_to_str(ax)
+    var ei i64 = str_find(raw, "e")
+    if ei < 0 { ei = str_find(raw, "E") }
+    var mant_s str = raw
+    var e_part i64 = 0
+    if ei >= 0 {
+        mant_s = str_slice(raw, 0, ei)
+        es := str_slice(raw, ei + 1, len(raw))
+        var esign i64 = 1
+        var ek i64 = 0
+        if len(es) > 0 && str_byte(es, 0) == 45 {
+            esign = -1
+            ek = 1
+        } else if len(es) > 0 && str_byte(es, 0) == 43 {
+            ek = 1
+        }
+        for ek < len(es) {
+            eb := str_byte(es, ek)
+            if eb >= 48 && eb <= 57 {
+                e_part = e_part * 10 + (eb - 48)
+            }
+            ek++
+        }
+        e_part = e_part * esign
+    }
+    var all_d str = ""
+    var int_digs i64 = 0
+    var seen_dot i64 = 0
+    var mi i64 = 0
+    for mi < len(mant_s) {
+        mb := str_byte(mant_s, mi)
+        if mb == 46 {
+            seen_dot = 1
+        } else if mb >= 48 && mb <= 57 {
+            all_d = all_d + str_slice(mant_s, mi, mi + 1)
+            if seen_dot == 0 { int_digs++ }
+        }
+        mi++
+    }
+    var nz i64 = 0
+    for nz < len(all_d) && str_byte(all_d, nz) == 48 {
+        nz++
+    }
+    if nz >= len(all_d) {
+        return f64_to_str(x32)
+    }
+    digits := str_slice(all_d, nz, len(all_d))
+    exp := e_part + int_digs - 1 - nz
+    var prec i64 = 1
+    for prec <= 9 {
+        if prec >= len(digits) {
+            return neg + f32_fmt_digs(digits, exp)
+        }
+        p0 := str_slice(digits, 0, prec)
+        p1, inc_e := f32_inc_digs(p0)
+        e1 := exp + inc_e
+        if str_byte(digits, prec) >= 53 {
+            if f64(f32(str_to_f64(f32_sci_str(p1, e1)))) == ax {
+                return neg + f32_fmt_digs(p1, e1)
+            }
+            if f64(f32(str_to_f64(f32_sci_str(p0, exp)))) == ax {
+                return neg + f32_fmt_digs(p0, exp)
+            }
+        } else {
+            if f64(f32(str_to_f64(f32_sci_str(p0, exp)))) == ax {
+                return neg + f32_fmt_digs(p0, exp)
+            }
+            if f64(f32(str_to_f64(f32_sci_str(p1, e1)))) == ax {
+                return neg + f32_fmt_digs(p1, e1)
+            }
+        }
+        prec++
+    }
+    return f64_to_str(x32)
+}
+
+func val_format(m Ref[GnoMachine], v Ref[GnoVal]) str {
+    if is_nil(v) || v.kind == 0 {
+        return "<nil>"
+    }
+    switch v.kind {
+    case 1:
+        if v.type_name == "time.Duration" || (v.type_name == "Duration" && v.def_pkg == "time") {
+            return format_time_duration(v.ival)
+        }
+        if v.type_name == "time.Month" || (v.type_name == "Month" && v.def_pkg == "time") {
+            return format_time_month(v.ival)
+        }
+        if v.ival < 0 && (v.type_name == "uint" || v.type_name == "uint64" || v.type_name == "uintptr") {
+            u := u64(v.ival)
+            return i64_to_str(i64(u / u64(10))) + i64_to_str(i64(u % u64(10)))
+        }
+        return i64_to_str(v.ival)
+    case 11:
+        if v.type_name == "float32" {
+            return f32_to_str(v.fval)
+        }
+        return f64_to_str(v.fval)
+    case 2:
+        if v.ival != 0 {
+            return "true"
+        }
+        return "false"
+    case 3:
+        return v.sval
+    case 4:
+        var s str = "["
+        var i i64 = 0
+        for i < len(v.elems) {
+            if i > 0 {
+                s = s + " "
+            }
+            s = s + val_format(m, heap_get(m, v.elems[i]))
+            i++
+        }
+        return s + "]"
+    case 5:
+        if v.arr_cell < 0 {
+            return "[]"
+        }
+        arr := heap_get(m, v.arr_cell)
+        var s str = "["
+        var i i64 = 0
+        for i < v.length {
+            if i > 0 {
+                s = s + " "
+            }
+            idx := v.offset + i
+            if idx >= 0 && idx < len(arr.elems) {
+                s = s + val_format(m, heap_get(m, arr.elems[idx]))
+            }
+            i++
+        }
+        return s + "]"
+    case 6:
+        if v.type_name == "time.Time" && map_has(v.field_cells, "_y") == 1 {
+            yy := heap_get(m, map_get(v.field_cells, "_y")).ival
+            mo := heap_get(m, map_get(v.field_cells, "_mo")).ival
+            dd := heap_get(m, map_get(v.field_cells, "_d")).ival
+            hh := heap_get(m, map_get(v.field_cells, "_h")).ival
+            mi := heap_get(m, map_get(v.field_cells, "_mi")).ival
+            ss := heap_get(m, map_get(v.field_cells, "_s")).ival
+            ns_s := heap_get(m, map_get(v.field_cells, "_ns")).sval
+            var loc_s str = heap_get(m, map_get(v.field_cells, "_loc")).sval
+            if len(loc_s) == 0 { loc_s = "UTC" }
+            var ys str = i64_to_str(yy)
+            for len(ys) < 4 { ys = "0" + ys }
+            var mos str = i64_to_str(mo)
+            if len(mos) < 2 { mos = "0" + mos }
+            var dds str = i64_to_str(dd)
+            if len(dds) < 2 { dds = "0" + dds }
+            var hhs str = i64_to_str(hh)
+            if len(hhs) < 2 { hhs = "0" + hhs }
+            var mis str = i64_to_str(mi)
+            if len(mis) < 2 { mis = "0" + mis }
+            var sss str = i64_to_str(ss)
+            if len(sss) < 2 { sss = "0" + sss }
+            return ys + "-" + mos + "-" + dds + " " + hhs + ":" + mis + ":" + sss + ns_s + " +0000 " + loc_s
+        }
+        var s str = "{"
+        var i i64 = 0
+        for i < len(v.field_names) {
+            if i > 0 {
+                s = s + " "
+            }
+            fc := map_get(v.field_cells, v.field_names[i])
+            s = s + val_format(m, heap_get(m, fc))
+            i++
+        }
+        return s + "}"
+    case 7:
+        if v.target_cell < 0 {
+            return "<nil>"
+        }
+        return "&" + val_format(m, heap_get(m, v.target_cell))
+    case 8:
+        var items_nil []i64 = make([]i64, 0)
+        var items_k []str = make([]str, 0)
+        var items_d []str = make([]str, 0)
+        var i i64 = 0
+        for i < len(v.map_keys) {
+            k := v.map_keys[i]
+            if map_has(v.map_entries, k) == 1 {
+                var ks_disp str = k
+                var is_nk i64 = 0
+                if map_has(v.map_key_cells, k) == 1 {
+                    kv := heap_get(m, map_get(v.map_key_cells, k))
+                    ks_disp = val_format(m, kv)
+                    if is_nil(kv) || kv.kind == 0 {
+                        is_nk = 1
+                    }
+                } else if ks_disp == "<nil>" {
+                    is_nk = 1
+                }
+                push(mut items_nil, is_nk)
+                push(mut items_k, ks_disp)
+                push(mut items_d, ks_disp + ":" + val_format(m, heap_get(m, map_get(v.map_entries, k))))
+            }
+            i++
+        }
+        // Insertion sort by Go fmtsort order (<nil> first, then formatted key string)
+        var si i64 = 1
+        for si < len(items_k) {
+            var sj i64 = si
+            for sj > 0 && (items_nil[sj - 1] < items_nil[sj] || (items_nil[sj - 1] == items_nil[sj] && str_cmp(items_k[sj - 1], items_k[sj]) > 0)) {
+                tn := items_nil[sj - 1]
+                items_nil[sj - 1] = items_nil[sj]
+                items_nil[sj] = tn
+                tk := items_k[sj - 1]
+                items_k[sj - 1] = items_k[sj]
+                items_k[sj] = tk
+                td := items_d[sj - 1]
+                items_d[sj - 1] = items_d[sj]
+                items_d[sj] = td
+                sj--
+            }
+            si++
+        }
+        var s str = "map["
+        var pi i64 = 0
+        for pi < len(items_d) {
+            if pi > 0 { s = s + " " }
+            s = s + items_d[pi]
+            pi++
+        }
+        return s + "]"
+    case 11:
+        if f64_is_nan(v.fval) == 1 {
+            return "NaN"
+        }
+        if len(v.sval) > 0 {
+            return v.sval
+        }
+        if v.type_name == "float32" {
+            return f32_to_str(v.fval)
+        }
+        return f64_to_str(v.fval)
+    case 12:
+        var addr str = v.realm_addr
+        if len(addr) == 0 {
+            addr = derive_pkg_bech32_addr(v.sval)
+        }
+        if len(v.sval) == 0 {
+            return "UserRealm{ " + addr + " }"
+        }
+        return "CodeRealm{ " + addr + ", " + v.sval + " }"
+    default:
+        return v.type_name
+    }
+}
+
+func val_is_hashable(m Ref[GnoMachine], v Ref[GnoVal], depth i64) i64 {
+    if is_nil(v) || depth > 16 {
+        return 1
+    }
+    if v.kind == 5 || v.kind == 8 || v.kind == 9 {
+        return 0
+    }
+    if v.kind == 0 && v.type_name == "func" {
+        return 0
+    }
+    if v.kind == 4 {
+        if str_find(v.elem_type, "map[") >= 0 || str_find(v.elem_type, "[]") >= 0 || str_find(v.elem_type, "func(") >= 0 {
+            return 0
+        }
+        var i i64 = 0
+        for i < len(v.elems) {
+            if val_is_hashable(m, heap_get(m, v.elems[i]), depth + 1) == 0 {
+                return 0
+            }
+            i++
+        }
+    } else if v.kind == 6 {
+        var i i64 = 0
+        for i < len(v.field_names) {
+            fnm := v.field_names[i]
+            if map_has(v.field_cells, fnm) == 1 {
+                if val_is_hashable(m, heap_get(m, map_get(v.field_cells, fnm)), depth + 1) == 0 {
+                    return 0
+                }
+            }
+            i++
+        }
+    }
+    return 1
+}
+
+// Type-level comparability check (ignores dynamic values boxed inside interface fields,
+// matching Go spec where struct{a int; b []int} is uncomparable at type level even if a differs,
+// while struct{a int; b any} short-circuits on a before comparing b).
+func val_type_comparable(m Ref[GnoMachine], v Ref[GnoVal], depth i64) i64 {
+    if is_nil(v) || depth > 16 {
+        return 1
+    }
+    if v.kind == 5 || v.kind == 8 || v.kind == 9 {
+        return 0
+    }
+    if v.kind == 0 && v.type_name == "func" {
+        return 0
+    }
+    if v.kind == 4 {
+        if v.elem_type == "any" || v.elem_type == "interface {}" || v.elem_type == "interface{}" || v.elem_type == "error" {
+            return 1
+        }
+        if str_find(v.elem_type, "map[") >= 0 || str_find(v.elem_type, "[]") >= 0 || str_find(v.elem_type, "func(") >= 0 {
+            return 0
+        }
+        if len(v.elems) > 0 {
+            e0 := heap_get(m, v.elems[0])
+            if e0.iface_slot == 0 && val_type_comparable(m, e0, depth + 1) == 0 {
+                return 0
+            }
+        }
+    } else if v.kind == 6 {
+        var i i64 = 0
+        for i < len(v.field_names) {
+            fnm := v.field_names[i]
+            if map_has(v.field_cells, fnm) == 1 {
+                fv := heap_get(m, map_get(v.field_cells, fnm))
+                if fv.iface_slot == 0 && val_type_comparable(m, fv, depth + 1) == 0 {
+                    return 0
+                }
+            }
+            i++
+        }
+    }
+    return 1
+}
+
+func val_has_nan(m Ref[GnoMachine], v Ref[GnoVal], depth i64) i64 {
+    if is_nil(v) || depth > 12 { return 0 }
+    if v.kind == 11 {
+        return f64_is_nan(v.fval)
+    }
+    if v.kind == 4 {
+        var i i64 = 0
+        for i < len(v.elems) {
+            if val_has_nan(m, heap_get(m, v.elems[i]), depth + 1) == 1 { return 1 }
+            i++
+        }
+    } else if v.kind == 6 {
+        var i i64 = 0
+        for i < len(v.field_names) {
+            fnm := v.field_names[i]
+            if map_has(v.field_cells, fnm) == 1 {
+                if val_has_nan(m, heap_get(m, map_get(v.field_cells, fnm)), depth + 1) == 1 { return 1 }
+            }
+            i++
+        }
+    }
+    return 0
+}
+
+func val_format_plus(m Ref[GnoMachine], v Ref[GnoVal]) str {
+    if is_nil(v) || v.kind == 0 { return "<nil>" }
+    if v.kind == 7 {
+        if v.target_cell < 0 { return "<nil>" }
+        return "&" + val_format_plus(m, heap_get(m, v.target_cell))
+    }
+    if v.kind == 6 && v.type_name != "time.Time" {
+        var s str = "{"
+        var i i64 = 0
+        for i < len(v.field_names) {
+            if i > 0 { s = s + " " }
+            fnm := v.field_names[i]
+            fc := map_get(v.field_cells, fnm)
+            s = s + fnm + ":" + val_format_plus(m, heap_get(m, fc))
+            i++
+        }
+        return s + "}"
+    }
+    return val_format(m, v)
+}
+
+func val_map_key(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
+    if is_nil(v) || v.kind == 0 || depth > 16 {
+        return "<nil>"
+    }
+    if v.kind == 11 && v.fval == 0.0 {
+        return "0"
+    }
+    if v.kind == 7 {
+        if v.target_cell < 0 {
+            return "<nil>"
+        }
+        return "ptr:" + i64_to_str(v.target_cell)
+    }
+    if v.kind == 4 {
+        if v.arr_cell == -2 {
+            return "zbytes:" + i64_to_str(v.length)
+        }
+        var s str = "["
+        var i i64 = 0
+        for i < len(v.elems) {
+            if i > 0 { s = s + " " }
+            s = s + val_map_key(m, heap_get(m, v.elems[i]), depth + 1)
+            i++
+        }
+        return s + "]"
+    }
+    if v.kind == 6 {
+        var s str = "{"
+        var i i64 = 0
+        for i < len(v.field_names) {
+            if i > 0 { s = s + " " }
+            fnm := v.field_names[i]
+            s = s + val_map_key(m, heap_get(m, map_get(v.field_cells, fnm)), depth + 1)
+            i++
+        }
+        return s + "}"
+    }
+    return val_format(m, v)
+}
+
+func val_eq(m Ref[GnoMachine], a Ref[GnoVal], b Ref[GnoVal]) i64 {
+    if is_nil(a) && is_nil(b) {
+        return 1
+    }
+    if is_nil(a) || is_nil(b) {
+        return 0
+    }
+    if a.kind == 0 && b.kind == 0 {
+        return 1
+    }
+    if a.kind == 0 {
+        if a.type_name != "nil" {
+            return 0
+        }
+        if b.kind == 7 && b.target_cell < 0 && b.elem_type != "iface" {
+            return 1
+        }
+        if b.kind == 5 && b.arr_cell < 0 {
+            return 1
+        }
+        if b.kind == 8 && b.arr_cell < 0 {
+            return 1
+        }
+        return 0
+    }
+    if b.kind == 0 {
+        if b.type_name != "nil" {
+            return 0
+        }
+        if a.kind == 7 && a.target_cell < 0 && a.elem_type != "iface" {
+            return 1
+        }
+        if a.kind == 5 && a.arr_cell < 0 {
+            return 1
+        }
+        if a.kind == 8 && a.arr_cell < 0 {
+            return 1
+        }
+        return 0
+    }
+    if a.kind == 1 && b.kind == 1 {
+        if a.ival == b.ival {
+            return 1
+        }
+        return 0
+    }
+    if a.kind == 12 && b.kind == 12 {
+        if a.sval == b.sval && a.realm_addr == b.realm_addr && a.realm_cross_id == b.realm_cross_id {
+            return 1
+        }
+        return 0
+    }
+    if (a.kind == 11 || b.kind == 11) && (a.kind == 11 || a.kind == 1) && (b.kind == 11 || b.kind == 1) {
+        if a.kind == 1 && b.kind == 11 && b.is_const == 1 && len(b.sval) > 0 {
+            brb, okb := br_from_float_lit(b.sval)
+            if okb == 1 {
+                ebb, eokb := br_to_exact_bi(brb)
+                if eokb == 1 {
+                    var bia Ref[GnoBigInt] = bi_from_i64(a.ival)
+                    if a.type_name == "uint64" || a.type_name == "uint" || a.type_name == "uintptr" {
+                        bia = bi_from_u64(u64(a.ival))
+                    }
+                    if bi_cmp(bia, ebb) == 0 { return 1 }
+                    return 0
+                }
+            }
+        }
+        if b.kind == 1 && a.kind == 11 && a.is_const == 1 && len(a.sval) > 0 {
+            bra, oka := br_from_float_lit(a.sval)
+            if oka == 1 {
+                eba, eoka := br_to_exact_bi(bra)
+                if eoka == 1 {
+                    var bib Ref[GnoBigInt] = bi_from_i64(b.ival)
+                    if b.type_name == "uint64" || b.type_name == "uint" || b.type_name == "uintptr" {
+                        bib = bi_from_u64(u64(b.ival))
+                    }
+                    if bi_cmp(eba, bib) == 0 { return 1 }
+                    return 0
+                }
+            }
+        }
+        var fa f64 = a.fval
+        if a.kind == 1 {
+            fa = f64(a.ival)
+        }
+        var fb f64 = b.fval
+        if b.kind == 1 {
+            fb = f64(b.ival)
+        }
+        if fa == fb {
+            return 1
+        }
+        return 0
+    }
+    if a.kind == 2 && b.kind == 2 {
+        if a.ival == b.ival {
+            return 1
+        }
+        return 0
+    }
+    if a.kind == 3 && b.kind == 3 {
+        if a.sval == b.sval {
+            return 1
+        }
+        return 0
+    }
+    if a.kind == 4 && b.kind == 4 {
+        if a.arr_cell == -2 && b.arr_cell == -2 {
+            if a.length == b.length { return 1 }
+            return 0
+        }
+        if len(a.elems) != len(b.elems) {
+            return 0
+        }
+        var i i64 = 0
+        for i < len(a.elems) {
+            if val_eq(m, heap_get(m, a.elems[i]), heap_get(m, b.elems[i])) == 0 {
+                return 0
+            }
+            i++
+        }
+        return 1
+    }
+    if a.kind == 6 && b.kind == 6 {
+        if a.type_name != b.type_name || len(a.field_names) != len(b.field_names) {
+            return 0
+        }
+        var i i64 = 0
+        for i < len(a.field_names) {
+            fnm := a.field_names[i]
+            if b.field_names[i] != fnm {
+                return 0
+            }
+            if fnm == "_" {
+                i++
+                continue
+            }
+            if val_eq(m, heap_get(m, map_get(a.field_cells, fnm)), heap_get(m, map_get(b.field_cells, fnm))) == 0 {
+                return 0
+            }
+            i++
+        }
+        return 1
+    }
+    if a.kind == 7 && b.kind == 7 {
+        if (a.iface_slot == 1 || b.iface_slot == 1) && len(a.type_name) > 0 && len(b.type_name) > 0 && a.type_name != b.type_name {
+            return 0
+        }
+        if a.target_cell == b.target_cell {
+            return 1
+        }
+        return 0
+    }
+    return 0
+}

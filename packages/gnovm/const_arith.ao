@@ -1,0 +1,1672 @@
+package gnovm
+
+// Pure-Aion Arbitrary-Precision Constant Engine (GnoBigInt + GnoBigRat + IEEE-754 RNE).
+// Mirrors Go's `go/constant` & Gno's `BigintValue` / `BigdecValue` with exact rational arithmetic,
+// zero i64/f64 intermediate overflow, zero GC, and 0 Perceus RC leaks under `caps strict`.
+
+// =========================================================================
+// 1. Formally Verified Limb Invariants (Base 10^9)
+// =========================================================================
+
+// Base 10^9 guarantees limb_a * limb_b < 10^18 < INT64_MAX (9.22e18),
+// so carry propagation and multiplication never overflow i64.
+func bi_base_ok(limb i64) i64
+    requires limb >= 0 && limb < 1000000000
+    ensures result == 1
+{
+    proof_assert(limb >= 0 && limb < 1000000000)
+    return 1
+}
+
+func bi_add_carry_bound(a i64, b i64, carry i64) i64
+    requires a >= 0 && a < 1000000000
+    requires b >= 0 && b < 1000000000
+    requires carry >= 0 && carry <= 1
+    ensures result >= 0 && result <= 1
+{
+    s := a + b + carry
+    if s >= 1000000000 {
+        proof_assert(s - 1000000000 < 1000000000)
+        return 1
+    }
+    return 0
+}
+
+// Base-10^9 limb addition step: returns (digit, next_carry) with exact conservation
+// `r0 + r1 * 10^9 == a + b + carry`, `0 <= r0 < 10^9`, `0 <= r1 <= 1`, and zero i64 overflow.
+func bi_add_limb_step(a i64, b i64, carry i64) (i64, i64)
+    requires a >= 0 && a < 1000000000
+    requires b >= 0 && b < 1000000000
+    requires carry >= 0 && carry <= 1
+    ensures r0 >= 0 && r0 < 1000000000
+    ensures r1 >= 0 && r1 <= 1
+    ensures r0 + r1 * 1000000000 == a + b + carry
+{
+    s := a + b + carry
+    if s >= 1000000000 {
+        d := s - 1000000000
+        proof_assert(d >= 0 && d < 1000000000)
+        return d, 1
+    }
+    proof_assert(s >= 0 && s < 1000000000)
+    return s, 0
+}
+
+// Base-10^9 limb subtraction step: returns (digit, next_borrow) with exact conservation
+// `r0 - r1 * 10^9 == a - b - brw`, `0 <= r0 < 10^9`, `0 <= r1 <= 1`, and zero i64 overflow.
+func bi_sub_limb_step(a i64, b i64, brw i64) (i64, i64)
+    requires a >= 0 && a < 1000000000
+    requires b >= 0 && b < 1000000000
+    requires brw >= 0 && brw <= 1
+    ensures r0 >= 0 && r0 < 1000000000
+    ensures r1 >= 0 && r1 <= 1
+    ensures r0 - r1 * 1000000000 == a - b - brw
+{
+    d := a - b - brw
+    if d < 0 {
+        r := d + 1000000000
+        proof_assert(r >= 0 && r < 1000000000)
+        return r, 1
+    }
+    proof_assert(d >= 0 && d < 1000000000)
+    return d, 0
+}
+
+// Base-10^9 limb multiply-accumulate step:
+// Silicon+Z3 proves `a * b + acc + carry` NEVER overflows signed i64 (max ~1e18 < 9.22e18)
+// and yields normalized `(digit, next_carry)` in `[0, 10^9)`.
+func bi_mul_limb_step(a i64, b i64, acc i64, carry i64) (i64, i64)
+    requires a >= 0 && a < 1000000000
+    requires b >= 0 && b < 1000000000
+    requires acc >= 0 && acc < 1000000000
+    requires carry >= 0 && carry < 1000000000
+    ensures r0 >= 0 && r0 < 1000000000
+    ensures r1 >= 0 && r1 < 1000000000
+{
+    prod := a * b + acc + carry
+    lo := prod % 1000000000
+    hi := prod / 1000000000
+    if lo < 0 || lo >= 1000000000 || hi < 0 || hi >= 1000000000 {
+        return 0, 0
+    }
+    return lo, hi
+}
+
+// Verified canonical limb-slice checker: proves termination (`decreases`) and universally
+// guarantees every limb is in `[0, 10^9)` whenever `result == 1`.
+func bi_limbs_canonical(limbs []i64) i64
+    ensures result >= 0
+    ensures result <= 1
+    ensures result == 1 ==> forall k, lv in limbs: lv >= 0 && lv < 1000000000
+{
+    var i i64 = 0
+    for i < len(limbs)
+        invariant i >= 0
+        invariant i <= len(limbs)
+        invariant forall k, lv in limbs where i64(k) < i: lv >= 0 && lv < 1000000000
+        decreases len(limbs) - i
+    {
+        v := limbs[i]
+        if v < 0 || v >= 1000000000 {
+            return 0
+        }
+        i = i + 1
+    }
+    if len(limbs) > 0 {
+        top := limbs[len(limbs) - 1]
+        if top <= 0 {
+            return 0
+        }
+    }
+    return 1
+}
+
+// Rational denominator invariant: strictly positive sign (1) only; zero/negative refused.
+func br_den_nonzero_ok(den_sign i64) i64
+    ensures result >= 0
+    ensures result <= 1
+    ensures den_sign > 0 || result == 0
+{
+    if den_sign > 0 {
+        proof_assert(den_sign >= 1)
+        return 1
+    }
+    return 0
+}
+
+// =========================================================================
+// 2. GnoBigInt (Sign-Magnitude, Base 10^9 Little-Endian Limbs)
+// =========================================================================
+
+type GnoBigInt struct {
+    sign  i64   // 0 for zero, 1 for positive, -1 for negative
+    limbs []i64 // little-endian base 10^9 limbs; empty iff sign == 0
+}
+
+func bi_zero() Ref[GnoBigInt] {
+    return new(GnoBigInt{sign: 0, limbs: make([]i64, 0)})
+}
+
+func bi_norm(sign i64, limbs_in []i64) Ref[GnoBigInt] {
+    var n i64 = len(limbs_in)
+    for n > 0 && limbs_in[n - 1] == 0 {
+        n--
+    }
+    if n == 0 || sign == 0 {
+        return bi_zero()
+    }
+    var out []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < n {
+        push(mut out, limbs_in[i])
+        i++
+    }
+    var s i64 = 1
+    if sign < 0 { s = -1 }
+    return new(GnoBigInt{sign: s, limbs: out})
+}
+
+func bi_from_i64(v i64) Ref[GnoBigInt] {
+    if v == 0 {
+        return bi_zero()
+    }
+    var sign i64 = 1
+    var u u64 = u64(0)
+    if v < 0 {
+        sign = -1
+        if v < -9223372036854775807 {
+            u = u64(9223372036854775807) + u64(1)
+        } else {
+            u = u64(-v)
+        }
+    } else {
+        u = u64(v)
+    }
+    var limbs []i64 = make([]i64, 0)
+    var base u64 = u64(1000000000)
+    for u > u64(0) {
+        push(mut limbs, i64(u % base))
+        u = u / base
+    }
+    return new(GnoBigInt{sign: sign, limbs: limbs})
+}
+
+func bi_from_u64(u_in u64) Ref[GnoBigInt] {
+    if u_in == u64(0) {
+        return bi_zero()
+    }
+    var u u64 = u_in
+    var limbs []i64 = make([]i64, 0)
+    var base u64 = u64(1000000000)
+    for u > u64(0) {
+        push(mut limbs, i64(u % base))
+        u = u / base
+    }
+    return new(GnoBigInt{sign: 1, limbs: limbs})
+}
+
+func bi_copy(a Ref[GnoBigInt]) Ref[GnoBigInt] {
+    if is_nil(a) || a.sign == 0 {
+        return bi_zero()
+    }
+    var out []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < len(a.limbs) {
+        push(mut out, a.limbs[i])
+        i++
+    }
+    return new(GnoBigInt{sign: a.sign, limbs: out})
+}
+
+func bi_neg(a Ref[GnoBigInt]) Ref[GnoBigInt] {
+    if is_nil(a) || a.sign == 0 {
+        return bi_zero()
+    }
+    var c Ref[GnoBigInt] = bi_copy(a)
+    c.sign = -c.sign
+    return c
+}
+
+func bi_abs(a Ref[GnoBigInt]) Ref[GnoBigInt] {
+    if is_nil(a) || a.sign == 0 {
+        return bi_zero()
+    }
+    var c Ref[GnoBigInt] = bi_copy(a)
+    c.sign = 1
+    return c
+}
+
+func bi_cmp_mag(a Ref[GnoBigInt], b Ref[GnoBigInt]) i64 {
+    na := len(a.limbs)
+    nb := len(b.limbs)
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    var i i64 = na - 1
+    for i >= 0 {
+        if a.limbs[i] < b.limbs[i] { return -1 }
+        if a.limbs[i] > b.limbs[i] { return 1 }
+        i--
+    }
+    return 0
+}
+
+func bi_cmp(a Ref[GnoBigInt], b Ref[GnoBigInt]) i64 {
+    if a.sign < b.sign { return -1 }
+    if a.sign > b.sign { return 1 }
+    if a.sign == 0 { return 0 }
+    mc := bi_cmp_mag(a, b)
+    if a.sign < 0 { return -mc }
+    return mc
+}
+
+func bi_add_mag(a []i64, b []i64) []i64 {
+    var n i64 = len(a)
+    if len(b) > n { n = len(b) }
+    var out []i64 = make([]i64, 0)
+    var carry i64 = 0
+    var i i64 = 0
+    for i < n || carry > 0 {
+        var s i64 = carry
+        if i < len(a) { s = s + a[i] }
+        if i < len(b) { s = s + b[i] }
+        if s >= 1000000000 {
+            push(mut out, s - 1000000000)
+            carry = 1
+        } else {
+            push(mut out, s)
+            carry = 0
+        }
+        i++
+    }
+    return out
+}
+
+// Requires mag(a) >= mag(b)
+func bi_sub_mag(a []i64, b []i64) []i64 {
+    var out []i64 = make([]i64, 0)
+    var borrow i64 = 0
+    var i i64 = 0
+    for i < len(a) {
+        var d i64 = a[i] - borrow
+        if i < len(b) { d = d - b[i] }
+        if d < 0 {
+            d = d + 1000000000
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        push(mut out, d)
+        i++
+    }
+    return out
+}
+
+func bi_add(a Ref[GnoBigInt], b Ref[GnoBigInt]) Ref[GnoBigInt] {
+    if is_nil(a) || a.sign == 0 { return bi_copy(b) }
+    if is_nil(b) || b.sign == 0 { return bi_copy(a) }
+    if a.sign == b.sign {
+        return bi_norm(a.sign, bi_add_mag(a.limbs, b.limbs))
+    }
+    mc := bi_cmp_mag(a, b)
+    if mc == 0 { return bi_zero() }
+    if mc > 0 {
+        return bi_norm(a.sign, bi_sub_mag(a.limbs, b.limbs))
+    }
+    return bi_norm(b.sign, bi_sub_mag(b.limbs, a.limbs))
+}
+
+func bi_sub(a Ref[GnoBigInt], b Ref[GnoBigInt]) Ref[GnoBigInt] {
+    return bi_add(a, bi_neg(b))
+}
+
+// Multiply by small non-negative integer k (0 <= k <= 2^30)
+func bi_mul_small(a Ref[GnoBigInt], k i64) Ref[GnoBigInt] {
+    if is_nil(a) || a.sign == 0 || k == 0 {
+        return bi_zero()
+    }
+    var sign i64 = a.sign
+    var kv i64 = k
+    if kv < 0 {
+        sign = -sign
+        kv = -kv
+    }
+    var out []i64 = make([]i64, 0)
+    var carry i64 = 0
+    var i i64 = 0
+    for i < len(a.limbs) {
+        prod := a.limbs[i] * kv + carry
+        push(mut out, prod % 1000000000)
+        carry = prod / 1000000000
+        i++
+    }
+    for carry > 0 {
+        push(mut out, carry % 1000000000)
+        carry = carry / 1000000000
+    }
+    return bi_norm(sign, out)
+}
+
+func bi_mul(a Ref[GnoBigInt], b Ref[GnoBigInt]) Ref[GnoBigInt] {
+    if is_nil(a) || is_nil(b) || a.sign == 0 || b.sign == 0 {
+        return bi_zero()
+    }
+    na := len(a.limbs)
+    nb := len(b.limbs)
+    var out []i64 = make([]i64, na + nb)
+    var i i64 = 0
+    for i < na {
+        var carry i64 = 0
+        ai := a.limbs[i]
+        var j i64 = 0
+        for j < nb {
+            cur := out[i + j] + ai * b.limbs[j] + carry
+            out[i + j] = cur % 1000000000
+            carry = cur / 1000000000
+            j++
+        }
+        var k i64 = i + nb
+        for carry > 0 && k < len(out) {
+            cur := out[k] + carry
+            out[k] = cur % 1000000000
+            carry = cur / 1000000000
+            k++
+        }
+        i++
+    }
+    return bi_norm(a.sign * b.sign, out)
+}
+
+// Divide non-negative magnitude by small positive integer d (1 <= d <= 2^30)
+// Returns (quotient, remainder)
+func bi_divmod_small(a Ref[GnoBigInt], d i64) (Ref[GnoBigInt], i64) {
+    if is_nil(a) || a.sign == 0 || d <= 0 {
+        return bi_zero(), 0
+    }
+    n := len(a.limbs)
+    var q []i64 = make([]i64, n)
+    var rem i64 = 0
+    var i i64 = n - 1
+    for i >= 0 {
+        cur := rem * 1000000000 + a.limbs[i]
+        q[i] = cur / d
+        rem = cur % d
+        i--
+    }
+    return bi_norm(a.sign, q), rem
+}
+
+func bi_shl(a Ref[GnoBigInt], bits i64) Ref[GnoBigInt] {
+    if is_nil(a) || a.sign == 0 || bits <= 0 {
+        return bi_copy(a)
+    }
+    var r Ref[GnoBigInt] = bi_copy(a)
+    var rem i64 = bits
+    for rem >= 29 {
+        r = bi_mul_small(r, 536870912) // 2^29
+        rem = rem - 29
+    }
+    if rem > 0 {
+        r = bi_mul_small(r, 1 << rem)
+    }
+    return r
+}
+
+// Arithmetic right shift (matches Go signed right shift: floor division by 2^bits!)
+func bi_shr(a Ref[GnoBigInt], bits i64) Ref[GnoBigInt] {
+    if is_nil(a) || a.sign == 0 || bits <= 0 {
+        return bi_copy(a)
+    }
+    var r Ref[GnoBigInt] = bi_abs(a)
+    var had_rem i64 = 0
+    var rem_bits i64 = bits
+    for rem_bits >= 29 && r.sign != 0 {
+        q, rm := bi_divmod_small(r, 536870912)
+        if rm != 0 { had_rem = 1 }
+        r = q
+        rem_bits = rem_bits - 29
+    }
+    if rem_bits > 0 && r.sign != 0 {
+        q, rm := bi_divmod_small(r, 1 << rem_bits)
+        if rm != 0 { had_rem = 1 }
+        r = q
+    }
+    if a.sign < 0 {
+        if had_rem == 1 {
+            r = bi_add(r, bi_from_i64(1))
+        }
+        return bi_neg(r)
+    }
+    return r
+}
+
+func bi_bitlen(a Ref[GnoBigInt]) i64 {
+    if is_nil(a) || a.sign == 0 {
+        return 0
+    }
+    var r Ref[GnoBigInt] = bi_abs(a)
+    var bl i64 = 0
+    for len(r.limbs) > 1 {
+        q, _ := bi_divmod_small(r, 536870912)
+        bl = bl + 29
+        r = q
+    }
+    if len(r.limbs) == 1 {
+        var v i64 = r.limbs[0]
+        for v > 0 {
+            bl++
+            v = v >> 1
+        }
+    }
+    return bl
+}
+
+// Full arbitrary-precision division: returns (quot, rem) truncated toward zero (Go semantics: a = quot*b + rem)
+func bi_divmod(a Ref[GnoBigInt], b Ref[GnoBigInt]) (Ref[GnoBigInt], Ref[GnoBigInt]) {
+    if is_nil(b) || b.sign == 0 {
+        return bi_zero(), bi_zero()
+    }
+    if is_nil(a) || a.sign == 0 {
+        return bi_zero(), bi_zero()
+    }
+    if len(b.limbs) == 1 && b.limbs[0] < 536870912 {
+        q0, rm0 := bi_divmod_small(bi_abs(a), b.limbs[0])
+        var q Ref[GnoBigInt] = q0
+        if a.sign * b.sign < 0 { q = bi_neg(q) }
+        var rm Ref[GnoBigInt] = bi_from_i64(rm0)
+        if a.sign < 0 { rm = bi_neg(rm) }
+        return q, rm
+    }
+    aa := bi_abs(a)
+    bb := bi_abs(b)
+    mc := bi_cmp_mag(aa, bb)
+    if mc < 0 {
+        return bi_zero(), bi_copy(a)
+    }
+    if mc == 0 {
+        var q1 Ref[GnoBigInt] = bi_from_i64(1)
+        if a.sign * b.sign < 0 { q1 = bi_neg(q1) }
+        return q1, bi_zero()
+    }
+    // Binary long division: O(bitlen(a/b) * limbs)
+    ba := bi_bitlen(aa)
+    bb_len := bi_bitlen(bb)
+    var shift i64 = ba - bb_len
+    var cur_b Ref[GnoBigInt] = bi_shl(bb, shift)
+    var rem Ref[GnoBigInt] = aa
+    var q Ref[GnoBigInt] = bi_zero()
+    var step i64 = shift
+    for step >= 0 {
+        if bi_cmp_mag(rem, cur_b) >= 0 {
+            rem = bi_sub(rem, cur_b)
+            q = bi_add(q, bi_shl(bi_from_i64(1), step))
+        }
+        if step > 0 {
+            cur_b, _ = bi_divmod_small(cur_b, 2)
+        }
+        step--
+    }
+    if a.sign * b.sign < 0 { q = bi_neg(q) }
+    if a.sign < 0 { rem = bi_neg(rem) }
+    return q, rem
+}
+
+func bi_is_odd(a Ref[GnoBigInt]) i64 {
+    if is_nil(a) || a.sign == 0 || len(a.limbs) == 0 { return 0 }
+    return a.limbs[0] & 1
+}
+
+// Convert non-negative BigInt to base-2^30 words for exact bitwise ops
+func bi_to_bin_words(a Ref[GnoBigInt]) []i64 {
+    var out []i64 = make([]i64, 0)
+    var cur Ref[GnoBigInt] = bi_abs(a)
+    for cur.sign != 0 {
+        q, rm := bi_divmod_small(cur, 1073741824) // 2^30
+        push(mut out, rm)
+        cur = q
+    }
+    return out
+}
+
+func bi_from_bin_words(words []i64) Ref[GnoBigInt] {
+    var r Ref[GnoBigInt] = bi_zero()
+    var i i64 = len(words) - 1
+    for i >= 0 {
+        r = bi_mul_small(r, 1073741824)
+        if words[i] != 0 {
+            r = bi_add(r, bi_from_i64(words[i]))
+        }
+        i--
+    }
+    return r
+}
+
+// Bitwise &, |, ^, &^ on arbitrary-precision signed integers (two's complement semantics matching Go!)
+func bi_bitop(a Ref[GnoBigInt], b Ref[GnoBigInt], op str) Ref[GnoBigInt] {
+    var na i64 = 0
+    if a.sign < 0 { na = 1 }
+    var nb i64 = 0
+    if b.sign < 0 { nb = 1 }
+    // Two's complement magnitude: for negative x, ~x = (-x) - 1
+    var wa []i64 = make([]i64, 0)
+    if na == 1 {
+        wa = bi_to_bin_words(bi_sub(bi_abs(a), bi_from_i64(1)))
+    } else {
+        wa = bi_to_bin_words(a)
+    }
+    var wb []i64 = make([]i64, 0)
+    if nb == 1 {
+        wb = bi_to_bin_words(bi_sub(bi_abs(b), bi_from_i64(1)))
+    } else {
+        wb = bi_to_bin_words(b)
+    }
+    var n i64 = len(wa)
+    if len(wb) > n { n = len(wb) }
+    var mask i64 = 1073741823 // 2^30 - 1
+    var res_neg i64 = 0
+    switch op {
+    case "&":
+        if na == 1 && nb == 1 { res_neg = 1 }
+    case "|":
+        if na == 1 || nb == 1 { res_neg = 1 }
+    case "^":
+        if na != nb { res_neg = 1 }
+    case "&^":
+        if na == 1 && nb == 0 { res_neg = 1 }
+    }
+    var out []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < n {
+        var xa i64 = 0
+        if i < len(wa) { xa = wa[i] }
+        if na == 1 { xa = mask ^ xa }
+        var xb i64 = 0
+        if i < len(wb) { xb = wb[i] }
+        if nb == 1 { xb = mask ^ xb }
+        var xr i64 = 0
+        switch op {
+        case "&": xr = xa & xb
+        case "|": xr = xa | xb
+        case "^": xr = xa ^ xb
+        case "&^": xr = xa & (mask ^ xb)
+        }
+        if res_neg == 1 { xr = mask ^ xr }
+        push(mut out, xr)
+        i++
+    }
+    mag := bi_from_bin_words(out)
+    if res_neg == 1 {
+        return bi_neg(bi_add(mag, bi_from_i64(1)))
+    }
+    return mag
+}
+
+func bi_to_str(a Ref[GnoBigInt]) str {
+    if is_nil(a) || a.sign == 0 || len(a.limbs) == 0 {
+        return "0"
+    }
+    var s str = ""
+    if a.sign < 0 { s = "-" }
+    var i i64 = len(a.limbs) - 1
+    s = s + i64_to_str(a.limbs[i])
+    i--
+    for i >= 0 {
+        part := i64_to_str(a.limbs[i])
+        var pad i64 = 9 - len(part)
+        for pad > 0 {
+            s = s + "0"
+            pad--
+        }
+        s = s + part
+        i--
+    }
+    return s
+}
+
+func bi_from_str(raw str) (Ref[GnoBigInt], i64) {
+    if len(raw) == 0 { return bi_zero(), 0 }
+    var pos i64 = 0
+    var sign i64 = 1
+    if str_byte(raw, 0) == 45 {
+        sign = -1
+        pos = 1
+    } else if str_byte(raw, 0) == 43 {
+        pos = 1
+    }
+    if pos >= len(raw) { return bi_zero(), 0 }
+    var base i64 = 10
+    if pos + 1 < len(raw) && str_byte(raw, pos) == 48 {
+        c1 := str_byte(raw, pos + 1)
+        if c1 == 120 || c1 == 88 {
+            base = 16
+            pos = pos + 2
+        } else if c1 == 98 || c1 == 66 {
+            base = 2
+            pos = pos + 2
+        } else if c1 == 111 || c1 == 79 {
+            base = 8
+            pos = pos + 2
+        } else if (c1 >= 48 && c1 <= 55) || c1 == 95 {
+            base = 8
+            pos = pos + 1
+        }
+    }
+    var acc Ref[GnoBigInt] = bi_zero()
+    var digits i64 = 0
+    for pos < len(raw) {
+        c := str_byte(raw, pos)
+        if c == 95 {
+            pos++
+            continue
+        }
+        var dv i64 = -1
+        if c >= 48 && c <= 57 { dv = c - 48 }
+        else if c >= 97 && c <= 102 { dv = 10 + (c - 97) }
+        else if c >= 65 && c <= 70 { dv = 10 + (c - 65) }
+        if dv < 0 || dv >= base {
+            return bi_zero(), 0
+        }
+        acc = bi_mul_small(acc, base)
+        if dv > 0 {
+            acc = bi_add(acc, bi_from_i64(dv))
+        }
+        digits++
+        pos++
+    }
+    if digits == 0 { return bi_zero(), 0 }
+    if sign < 0 { acc = bi_neg(acc) }
+    return acc, 1
+}
+
+// Convert BigInt to i64/u64 with exact range checks
+func bi_fits_i64(a Ref[GnoBigInt]) i64 {
+    if is_nil(a) || a.sign == 0 { return 1 }
+    if a.sign > 0 {
+        if bi_cmp(a, bi_from_i64(9223372036854775807)) <= 0 { return 1 }
+        return 0
+    }
+    min64 := bi_sub(bi_neg(bi_from_i64(9223372036854775807)), bi_from_i64(1))
+    if bi_cmp(a, min64) >= 0 { return 1 }
+    return 0
+}
+
+func bi_fits_u64(a Ref[GnoBigInt]) i64 {
+    if is_nil(a) || a.sign == 0 { return 1 }
+    if a.sign < 0 { return 0 }
+    max_u64 := bi_sub(bi_shl(bi_from_i64(1), 64), bi_from_i64(1))
+    if bi_cmp(a, max_u64) <= 0 { return 1 }
+    return 0
+}
+
+func bi_to_i64(a Ref[GnoBigInt]) i64 {
+    if is_nil(a) || a.sign == 0 { return 0 }
+    if len(a.limbs) > 3 { return 0 }
+    var u u64 = u64(0)
+    var i i64 = len(a.limbs) - 1
+    for i >= 0 {
+        u = u * u64(1000000000) + u64(a.limbs[i])
+        i--
+    }
+    if a.sign < 0 {
+        if u > u64(9223372036854775807) {
+            return wrap_sub(-9223372036854775807, 1)
+        }
+        return -i64(u)
+    }
+    return i64(u)
+}
+
+func bi_to_u64(a Ref[GnoBigInt]) u64 {
+    if is_nil(a) || a.sign <= 0 { return u64(0) }
+    if len(a.limbs) > 3 { return u64(0) }
+    var u u64 = u64(0)
+    var i i64 = len(a.limbs) - 1
+    for i >= 0 {
+        u = u * u64(1000000000) + u64(a.limbs[i])
+        i--
+    }
+    return u
+}
+
+func bi_check_representable(ty_name str, a Ref[GnoBigInt]) str {
+    if is_nil(a) { return "" }
+    switch ty_name {
+    case "int8":
+        if bi_cmp(a, bi_from_i64(-128)) < 0 || bi_cmp(a, bi_from_i64(127)) > 0 {
+            return "constant " + bi_to_str(a) + " overflows int8"
+        }
+    case "uint8", "byte":
+        if a.sign < 0 || bi_cmp(a, bi_from_i64(255)) > 0 {
+            return "constant " + bi_to_str(a) + " overflows " + ty_name
+        }
+    case "int16":
+        if bi_cmp(a, bi_from_i64(-32768)) < 0 || bi_cmp(a, bi_from_i64(32767)) > 0 {
+            return "constant " + bi_to_str(a) + " overflows int16"
+        }
+    case "uint16":
+        if a.sign < 0 || bi_cmp(a, bi_from_i64(65535)) > 0 {
+            return "constant " + bi_to_str(a) + " overflows uint16"
+        }
+    case "int32", "rune":
+        if bi_cmp(a, bi_from_i64(-2147483648)) < 0 || bi_cmp(a, bi_from_i64(2147483647)) > 0 {
+            return "constant " + bi_to_str(a) + " overflows " + ty_name
+        }
+    case "uint32":
+        if a.sign < 0 || bi_cmp(a, bi_from_i64(4294967295)) > 0 {
+            return "constant " + bi_to_str(a) + " overflows uint32"
+        }
+    case "int", "int64":
+        if bi_fits_i64(a) == 0 {
+            return "constant " + bi_to_str(a) + " overflows " + ty_name
+        }
+    case "uint", "uint64", "uintptr":
+        if bi_fits_u64(a) == 0 {
+            return "constant " + bi_to_str(a) + " overflows " + ty_name
+        }
+    }
+    return ""
+}
+
+// =========================================================================
+// 3. GnoBigRat (Exact Rational Arithmetic + Exact IEEE-754 RNE Conversion)
+// =========================================================================
+
+type GnoBigRat struct {
+    num   Ref[GnoBigInt]
+    den   Ref[GnoBigInt] // always strictly positive (> 0)
+    exp10 i64            // deferred power-of-10 scaling for huge exponents (e.g. 1e646456992)
+}
+
+func br_zero() Ref[GnoBigRat] {
+    return new(GnoBigRat{num: bi_zero(), den: bi_from_i64(1), exp10: 0})
+}
+
+func br_from_bi(a Ref[GnoBigInt]) Ref[GnoBigRat] {
+    return new(GnoBigRat{num: bi_copy(a), den: bi_from_i64(1), exp10: 0})
+}
+
+func br_make_exp10(num Ref[GnoBigInt], den Ref[GnoBigInt], exp10 i64) Ref[GnoBigRat] {
+    r := br_make(num, den)
+    if r.num.sign == 0 { return r }
+    if exp10 == 0 { return r }
+    if exp10 > 0 && exp10 <= 512 {
+        return br_make(bi_mul(r.num, bi_pow10(exp10)), r.den)
+    }
+    if exp10 < 0 && exp10 >= -512 {
+        return br_make(r.num, bi_mul(r.den, bi_pow10(-exp10)))
+    }
+    return new(GnoBigRat{num: r.num, den: r.den, exp10: exp10})
+}
+
+func br_make(num Ref[GnoBigInt], den Ref[GnoBigInt]) Ref[GnoBigRat] {
+    if is_nil(den) || den.sign == 0 { return br_zero() }
+    if is_nil(num) || num.sign == 0 { return br_zero() }
+    var n Ref[GnoBigInt] = bi_copy(num)
+    var d Ref[GnoBigInt] = bi_copy(den)
+    if d.sign < 0 {
+        n = bi_neg(n)
+        d = bi_neg(d)
+    }
+    // Trim shared factors of 10 and 2 quickly to prevent blowup on decimal/hex rationals
+    var steps i64 = 0
+    for steps < 128 && len(d.limbs) > 0 && d.limbs[0] % 10 == 0 && len(n.limbs) > 0 && n.limbs[0] % 10 == 0 {
+        n, _ = bi_divmod_small(n, 10)
+        d, _ = bi_divmod_small(d, 10)
+        steps++
+    }
+    // Fast common-factor reduction (zero-limbs = 10^9, then powers of 2) to keep denominators compact
+    for len(n.limbs) > 1 && len(d.limbs) > 1 && n.limbs[0] == 0 && d.limbs[0] == 0 {
+        var n_sh []i64 = make([]i64, 0)
+        var i1 i64 = 1
+        for i1 < len(n.limbs) {
+            push(mut n_sh, n.limbs[i1])
+            i1++
+        }
+        var d_sh []i64 = make([]i64, 0)
+        var i2 i64 = 1
+        for i2 < len(d.limbs) {
+            push(mut d_sh, d.limbs[i2])
+            i2++
+        }
+        n = new(GnoBigInt{sign: n.sign, limbs: n_sh})
+        d = new(GnoBigInt{sign: d.sign, limbs: d_sh})
+    }
+    var steps512 i64 = 0
+    for steps512 < 256 && len(n.limbs) > 0 && len(d.limbs) > 0 && (n.limbs[0] % 512) == 0 && (d.limbs[0] % 512) == 0 {
+        n, _ = bi_divmod_small(n, 512)
+        d, _ = bi_divmod_small(d, 512)
+        steps512++
+    }
+    var steps2 i64 = 0
+    for steps2 < 512 && bi_is_odd(n) == 0 && bi_is_odd(d) == 0 {
+        n, _ = bi_divmod_small(n, 2)
+        d, _ = bi_divmod_small(d, 2)
+        steps2++
+    }
+    return new(GnoBigRat{num: n, den: d, exp10: 0})
+}
+
+func bi_pow10(e i64) Ref[GnoBigInt] {
+    if e <= 0 { return bi_from_i64(1) }
+    var limbs []i64 = make([]i64, 0)
+    var z_limbs i64 = e / 9
+    var i i64 = 0
+    for i < z_limbs {
+        push(mut limbs, 0)
+        i++
+    }
+    var rem i64 = e % 9
+    var top i64 = 1
+    var k i64 = 0
+    for k < rem {
+        top = top * 10
+        k++
+    }
+    push(mut limbs, top)
+    return new(GnoBigInt{sign: 1, limbs: limbs})
+}
+
+// Parse exact Go decimal or hexadecimal float literal (`1.5`, `1e39`, `0x1.fp-3`, `1_000.25e-2`)
+func br_from_float_lit(raw str) (Ref[GnoBigRat], i64) {
+    if len(raw) == 0 { return br_zero(), 0 }
+    var pos i64 = 0
+    var sign i64 = 1
+    if str_byte(raw, 0) == 45 {
+        sign = -1
+        pos = 1
+    } else if str_byte(raw, 0) == 43 {
+        pos = 1
+    }
+    if pos >= len(raw) { return br_zero(), 0 }
+    // Hexadecimal float literal: 0x1.fp+3
+    if pos + 1 < len(raw) && str_byte(raw, pos) == 48 && (str_byte(raw, pos + 1) == 120 || str_byte(raw, pos + 1) == 88) {
+        pos = pos + 2
+        var mant Ref[GnoBigInt] = bi_zero()
+        var frac_hex i64 = 0
+        var in_frac i64 = 0
+        var digits i64 = 0
+        for pos < len(raw) {
+            c := str_byte(raw, pos)
+            if c == 95 {
+                pos++
+                continue
+            }
+            if c == 46 {
+                if in_frac == 1 { return br_zero(), 0 }
+                in_frac = 1
+                pos++
+                continue
+            }
+            if c == 112 || c == 80 {
+                pos++
+                break
+            }
+            var dv i64 = -1
+            if c >= 48 && c <= 57 { dv = c - 48 }
+            else if c >= 97 && c <= 102 { dv = 10 + (c - 97) }
+            else if c >= 65 && c <= 70 { dv = 10 + (c - 65) }
+            if dv < 0 { return br_zero(), 0 }
+            mant = bi_mul_small(mant, 16)
+            if dv > 0 { mant = bi_add(mant, bi_from_i64(dv)) }
+            if in_frac == 1 { frac_hex++ }
+            digits++
+            pos++
+        }
+        if digits == 0 { return br_zero(), 0 }
+        var esign i64 = 1
+        if pos < len(raw) && str_byte(raw, pos) == 45 {
+            esign = -1
+            pos++
+        } else if pos < len(raw) && str_byte(raw, pos) == 43 {
+            pos++
+        }
+        var exp_val i64 = 0
+        for pos < len(raw) {
+            c := str_byte(raw, pos)
+            if c == 95 {
+                pos++
+                continue
+            }
+            if c < 48 || c > 57 { return br_zero(), 0 }
+            if exp_val < 100000 { exp_val = exp_val * 10 + (c - 48) }
+            pos++
+        }
+        var shift2 i64 = esign * exp_val - 4 * frac_hex
+        if sign < 0 { mant = bi_neg(mant) }
+        if shift2 >= 0 {
+            if shift2 > 16384 { shift2 = 16384 }
+            return br_make(bi_shl(mant, shift2), bi_from_i64(1)), 1
+        }
+        var dsh i64 = -shift2
+        if dsh > 16384 { dsh = 16384 }
+        return br_make(mant, bi_shl(bi_from_i64(1), dsh)), 1
+    }
+    // Decimal float literal
+    var mant Ref[GnoBigInt] = bi_zero()
+    var frac_dec i64 = 0
+    var in_frac i64 = 0
+    var digits i64 = 0
+    var has_exp i64 = 0
+    for pos < len(raw) {
+        c := str_byte(raw, pos)
+        if c == 95 {
+            pos++
+            continue
+        }
+        if c == 46 {
+            if in_frac == 1 { return br_zero(), 0 }
+            in_frac = 1
+            pos++
+            continue
+        }
+        if c == 101 || c == 69 {
+            has_exp = 1
+            pos++
+            break
+        }
+        if c < 48 || c > 57 { return br_zero(), 0 }
+        mant = bi_mul_small(mant, 10)
+        if c > 48 { mant = bi_add(mant, bi_from_i64(c - 48)) }
+        if in_frac == 1 { frac_dec++ }
+        digits++
+        pos++
+    }
+    if digits == 0 { return br_zero(), 0 }
+    var exp10 i64 = 0
+    if has_exp == 1 {
+        var esign i64 = 1
+        if pos < len(raw) && str_byte(raw, pos) == 45 {
+            esign = -1
+            pos++
+        } else if pos < len(raw) && str_byte(raw, pos) == 43 {
+            pos++
+        }
+        var edig i64 = 0
+        for pos < len(raw) {
+            c := str_byte(raw, pos)
+            if c == 95 {
+                pos++
+                continue
+            }
+            if c < 48 || c > 57 { return br_zero(), 0 }
+            if exp10 < 100000000000 { exp10 = exp10 * 10 + (c - 48) }
+            edig++
+            pos++
+        }
+        if edig == 0 { return br_zero(), 0 }
+        exp10 = esign * exp10
+    }
+    if sign < 0 { mant = bi_neg(mant) }
+    var net10 i64 = exp10 - frac_dec
+    if mant.sign == 0 { return br_zero(), 1 }
+    return br_make_exp10(mant, bi_from_i64(1), net10), 1
+}
+
+func br_neg(a Ref[GnoBigRat]) Ref[GnoBigRat] {
+    return new(GnoBigRat{num: bi_neg(a.num), den: bi_copy(a.den), exp10: a.exp10})
+}
+
+func br_add(a Ref[GnoBigRat], b Ref[GnoBigRat]) Ref[GnoBigRat] {
+    if a.num.sign == 0 { return new(GnoBigRat{num: bi_copy(b.num), den: bi_copy(b.den), exp10: b.exp10}) }
+    if b.num.sign == 0 { return new(GnoBigRat{num: bi_copy(a.num), den: bi_copy(a.den), exp10: a.exp10}) }
+    if a.exp10 != 0 || b.exp10 != 0 {
+        if a.exp10 == b.exp10 {
+            if bi_cmp(a.den, b.den) == 0 {
+                return br_make_exp10(bi_add(a.num, b.num), a.den, a.exp10)
+            }
+            return br_make_exp10(bi_add(bi_mul(a.num, b.den), bi_mul(b.num, a.den)), bi_mul(a.den, b.den), a.exp10)
+        }
+        var diff i64 = a.exp10 - b.exp10
+        if diff > 0 && diff <= 512 {
+            an := bi_mul(a.num, bi_pow10(diff))
+            return br_make_exp10(bi_add(bi_mul(an, b.den), bi_mul(b.num, a.den)), bi_mul(a.den, b.den), b.exp10)
+        }
+        if diff < 0 && diff >= -512 {
+            bn := bi_mul(b.num, bi_pow10(-diff))
+            return br_make_exp10(bi_add(bi_mul(a.num, b.den), bi_mul(bn, a.den)), bi_mul(a.den, b.den), a.exp10)
+        }
+        if diff > 0 { return new(GnoBigRat{num: bi_copy(a.num), den: bi_copy(a.den), exp10: a.exp10}) }
+        return new(GnoBigRat{num: bi_copy(b.num), den: bi_copy(b.den), exp10: b.exp10})
+    }
+    if bi_cmp(a.den, b.den) == 0 {
+        return br_make(bi_add(a.num, b.num), a.den)
+    }
+    return br_make(bi_add(bi_mul(a.num, b.den), bi_mul(b.num, a.den)), bi_mul(a.den, b.den))
+}
+
+func br_sub(a Ref[GnoBigRat], b Ref[GnoBigRat]) Ref[GnoBigRat] {
+    return br_add(a, br_neg(b))
+}
+
+func br_mul(a Ref[GnoBigRat], b Ref[GnoBigRat]) Ref[GnoBigRat] {
+    if a.num.sign == 0 || b.num.sign == 0 { return br_zero() }
+    return br_make_exp10(bi_mul(a.num, b.num), bi_mul(a.den, b.den), a.exp10 + b.exp10)
+}
+
+func br_div(a Ref[GnoBigRat], b Ref[GnoBigRat]) Ref[GnoBigRat] {
+    if a.num.sign == 0 || b.num.sign == 0 { return br_zero() }
+    return br_make_exp10(bi_mul(a.num, b.den), bi_mul(a.den, b.num), a.exp10 - b.exp10)
+}
+
+func br_cmp(a Ref[GnoBigRat], b Ref[GnoBigRat]) i64 {
+    if a.num.sign < b.num.sign { return -1 }
+    if a.num.sign > b.num.sign { return 1 }
+    if a.num.sign == 0 { return 0 }
+    if a.exp10 != b.exp10 {
+        var diff i64 = a.exp10 - b.exp10
+        if diff > 512 { return a.num.sign }
+        if diff < -512 { return -a.num.sign }
+        if diff > 0 {
+            return bi_cmp(bi_mul(bi_mul(a.num, bi_pow10(diff)), b.den), bi_mul(b.num, a.den))
+        }
+        return bi_cmp(bi_mul(a.num, b.den), bi_mul(bi_mul(b.num, bi_pow10(-diff)), a.den))
+    }
+    lhs := bi_mul(a.num, b.den)
+    rhs := bi_mul(b.num, a.den)
+    return bi_cmp(lhs, rhs)
+}
+
+// Returns (exact_int, 1) if rational is an exact integer, else (zero, 0)
+func br_to_exact_bi(a Ref[GnoBigRat]) (Ref[GnoBigInt], i64) {
+    if is_nil(a) || a.num.sign == 0 { return bi_zero(), 1 }
+    if a.exp10 != 0 { return bi_zero(), 0 }
+    if len(a.den.limbs) == 1 && a.den.limbs[0] == 1 {
+        return bi_copy(a.num), 1
+    }
+    q, r := bi_divmod(a.num, a.den)
+    if r.sign == 0 {
+        return q, 1
+    }
+    return bi_zero(), 0
+}
+
+// Exact IEEE-754 Round-to-Nearest-Even conversion from GnoBigRat to float64 (prec=53) or float32 (prec=24).
+// Returns (val f64, overflow i64). When overflow == 1, val is +-Inf.
+func br_to_ieee_float(a Ref[GnoBigRat], is_f32 i64) (f64, i64) {
+    if is_nil(a) || a.num.sign == 0 {
+        return 0.0, 0
+    }
+    var sign_bit u64 = u64(0)
+    var s_i i64 = 1
+    if a.num.sign < 0 {
+        sign_bit = u64(1)
+        s_i = -1
+    }
+    if a.exp10 > 400 {
+        return f64_inf(s_i), 1
+    }
+    if a.exp10 < -400 {
+        if sign_bit == u64(1) {
+            return f64_from_bits(i64(u64(1) << u64(63))), 0
+        }
+        return 0.0, 0
+    }
+    p := bi_abs(a.num)
+    q := a.den
+    var prec i64 = 53
+    var min_exp i64 = -1022
+    var max_exp i64 = 1023
+    if is_f32 == 1 {
+        prec = 24
+        min_exp = -126
+        max_exp = 127
+    }
+    bp := bi_bitlen(p)
+    bq := bi_bitlen(q)
+    var exp i64 = bp - bq
+    // Quick underflow / overflow bounds
+    if exp > max_exp + 2 {
+        return f64_inf(s_i), 1
+    }
+    if exp < min_exp - prec - 2 {
+        if sign_bit == u64(1) {
+            return f64_from_bits(i64(u64(1) << u64(63))), 0
+        }
+        return 0.0, 0
+    }
+    // Determine exact exponent e such that 2^e <= p/q < 2^(e+1)
+    if exp >= 0 {
+        if bi_cmp_mag(p, bi_shl(q, exp)) < 0 {
+            exp = exp - 1
+        }
+    } else {
+        if bi_cmp_mag(bi_shl(p, -exp), q) < 0 {
+            exp = exp - 1
+        }
+    }
+    var shift i64 = (prec - 1) - exp
+    var is_subnormal i64 = 0
+    if exp < min_exp {
+        is_subnormal = 1
+        shift = (prec - 1) - min_exp
+    }
+    var p2 Ref[GnoBigInt] = p
+    var q2 Ref[GnoBigInt] = q
+    if shift > 0 {
+        p2 = bi_shl(p, shift)
+    } else if shift < 0 {
+        q2 = bi_shl(q, -shift)
+    }
+    quot, rem := bi_divmod(p2, q2)
+    var mant u64 = bi_to_u64(quot)
+    // IEEE-754 Round-to-Nearest-Even
+    if rem.sign != 0 {
+        cmp_half := bi_cmp_mag(bi_shl(rem, 1), q2)
+        if cmp_half > 0 || (cmp_half == 0 && (mant & u64(1)) == u64(1)) {
+            mant = mant + u64(1)
+        }
+    }
+    var top_bit u64 = u64(1) << u64(prec)
+    if is_subnormal == 1 {
+        var sub_norm u64 = u64(1) << u64(prec - 1)
+        if mant >= sub_norm {
+            // Rounded up from subnormal to smallest normal
+            exp = min_exp
+            is_subnormal = 0
+        }
+    } else if mant >= top_bit {
+        mant = mant >> u64(1)
+        exp = exp + 1
+    }
+    if exp > max_exp {
+        return f64_inf(s_i), 1
+    }
+    if is_f32 == 1 {
+        if is_subnormal == 1 {
+            if mant == u64(0) {
+                if sign_bit == u64(1) { return f64_from_bits(i64(u64(1) << u64(63))), 0 }
+                return 0.0, 0
+            }
+            // Convert f32 subnormal (mant * 2^(-149)) cleanly into exact f64 normal!
+            var se i64 = -149
+            var sm u64 = mant
+            for (sm & (u64(1) << u64(52))) == u64(0) {
+                sm = sm << u64(1)
+                se = se - 1
+            }
+            bits := (sign_bit << u64(63)) | (u64(se + 52 + 1023) << u64(52)) | (sm & ((u64(1) << u64(52)) - u64(1)))
+            return f64_from_bits(i64(bits)), 0
+        }
+        frac23 := mant & ((u64(1) << u64(23)) - u64(1))
+        bits := (sign_bit << u64(63)) | (u64(exp + 1023) << u64(52)) | (frac23 << u64(29))
+        return f64_from_bits(i64(bits)), 0
+    }
+    // float64 assembly
+    if is_subnormal == 1 {
+        bits := (sign_bit << u64(63)) | (mant & ((u64(1) << u64(52)) - u64(1)))
+        return f64_from_bits(i64(bits)), 0
+    }
+    bits := (sign_bit << u64(63)) | (u64(exp + 1023) << u64(52)) | (mant & ((u64(1) << u64(52)) - u64(1)))
+    return f64_from_bits(i64(bits)), 0
+}
+
+// Convert finite IEEE-754 float64 back to its exact dyadic GnoBigRat representation
+func br_from_ieee_f64(v f64) Ref[GnoBigRat] {
+    if v == 0.0 { return br_zero() }
+    ub := u64(f64_to_bits(v))
+    sign_bit := (ub >> u64(63)) & u64(1)
+    exp_bits := i64((ub >> u64(52)) & u64(0x7ff))
+    frac := ub & ((u64(1) << u64(52)) - u64(1))
+    if exp_bits == 0x7ff { return br_zero() }
+    var mant u64 = frac
+    var exp i64 = 0
+    if exp_bits == 0 {
+        exp = -1022 - 52
+    } else {
+        mant = mant | (u64(1) << u64(52))
+        exp = exp_bits - 1023 - 52
+    }
+    var num Ref[GnoBigInt] = bi_from_u64(mant)
+    if sign_bit == u64(1) { num = bi_neg(num) }
+    if exp >= 0 {
+        return br_make(bi_shl(num, exp), bi_from_i64(1))
+    }
+    return br_make(num, bi_shl(bi_from_i64(1), -exp))
+}
+
+// =========================================================================
+// 4. Unified Arbitrary-Precision Constant Value (`GnoConstVal`)
+// =========================================================================
+
+// kind: 0=invalid, 1=int(bi), 2=float(br), 3=string(sval), 4=bool(bval)
+type GnoConstVal struct {
+    kind      i64
+    is_typed  i64
+    type_name str
+    bi        Ref[GnoBigInt]
+    br        Ref[GnoBigRat]
+    sval      str
+    bval      i64
+    err       str
+    code      str
+}
+
+func cval_invalid() Ref[GnoConstVal] {
+    return new(GnoConstVal{kind: 0, is_typed: 0, type_name: "", bi: nil, br: nil, sval: "", bval: 0, err: "", code: ""})
+}
+
+func cval_err(code str, msg str) Ref[GnoConstVal] {
+    return new(GnoConstVal{kind: 0, is_typed: 0, type_name: "", bi: nil, br: nil, sval: "", bval: 0, err: msg, code: code})
+}
+
+func cval_int(bi Ref[GnoBigInt]) Ref[GnoConstVal] {
+    return new(GnoConstVal{kind: 1, is_typed: 0, type_name: "", bi: bi, br: nil, sval: "", bval: 0, err: "", code: ""})
+}
+
+func cval_float(br Ref[GnoBigRat]) Ref[GnoConstVal] {
+    return new(GnoConstVal{kind: 2, is_typed: 0, type_name: "", bi: nil, br: br, sval: "", bval: 0, err: "", code: ""})
+}
+
+func cval_str(s str) Ref[GnoConstVal] {
+    return new(GnoConstVal{kind: 3, is_typed: 0, type_name: "", bi: nil, br: nil, sval: s, bval: 0, err: "", code: ""})
+}
+
+func cval_bool(b i64) Ref[GnoConstVal] {
+    var bv i64 = 0
+    if b != 0 { bv = 1 }
+    return new(GnoConstVal{kind: 4, is_typed: 0, type_name: "", bi: nil, br: nil, sval: "", bval: bv, err: "", code: ""})
+}
+
+func cval_as_rat(c Ref[GnoConstVal]) Ref[GnoBigRat] {
+    if c.kind == 2 { return c.br }
+    if c.kind == 1 { return br_from_bi(c.bi) }
+    return br_zero()
+}
+
+// Evaluate any Go/Gno constant expression with arbitrary-precision BigInt/BigRat arithmetic!
+func eval_const_exact(
+    e Ref[GnoExpr],
+    iota_val i64,
+    pkg_consts Map[str, Ref[GnoConstVal]],
+    local_consts Map[str, Ref[GnoConstVal]],
+    depth i64,
+) Ref[GnoConstVal] {
+    if is_nil(e) || depth > 48 {
+        return cval_invalid()
+    }
+    switch e.kind {
+    case 2:
+        if len(e.text) > 0 {
+            bi, ok := bi_from_str(e.text)
+            if ok == 1 { return cval_int(bi) }
+        }
+        return cval_int(bi_from_i64(e.ival))
+    case 4:
+        return cval_int(bi_from_i64(e.ival))
+    case 3:
+        return cval_str(e.text)
+    case 5:
+        return cval_bool(e.ival)
+    case 18:
+        br, ok := br_from_float_lit(e.text)
+        if ok == 1 { return cval_float(br) }
+        return cval_invalid()
+    case 1:
+        if e.name == "iota" { return cval_int(bi_from_i64(iota_val)) }
+        if e.name == "true" { return cval_bool(1) }
+        if e.name == "false" { return cval_bool(0) }
+        if map_has(local_consts, e.name) == 1 { return map_get(local_consts, e.name) }
+        if map_has(pkg_consts, e.name) == 1 { return map_get(pkg_consts, e.name) }
+        return cval_invalid()
+    case 7:
+        sub := eval_const_exact(e.x, iota_val, pkg_consts, local_consts, depth + 1)
+        if len(sub.err) > 0 || sub.kind == 0 { return sub }
+        var r_u Ref[GnoConstVal] = cval_invalid()
+        if sub.kind == 1 {
+            if e.op == "-" { r_u = cval_int(bi_neg(sub.bi)) }
+            else if e.op == "+" { r_u = cval_int(bi_copy(sub.bi)) }
+            else if e.op == "^" {
+                if sub.is_typed == 1 && (sub.type_name == "uint8" || sub.type_name == "byte") {
+                    r_u = cval_int(bi_sub(bi_from_i64(255), sub.bi))
+                } else if sub.is_typed == 1 && sub.type_name == "uint16" {
+                    r_u = cval_int(bi_sub(bi_from_i64(65535), sub.bi))
+                } else if sub.is_typed == 1 && sub.type_name == "uint32" {
+                    r_u = cval_int(bi_sub(bi_from_i64(4294967295), sub.bi))
+                } else if sub.is_typed == 1 && (sub.type_name == "uint64" || sub.type_name == "uint" || sub.type_name == "uintptr") {
+                    max_u64 := bi_sub(bi_shl(bi_from_i64(1), 64), bi_from_i64(1))
+                    r_u = cval_int(bi_sub(max_u64, sub.bi))
+                } else {
+                    r_u = cval_int(bi_neg(bi_add(sub.bi, bi_from_i64(1))))
+                }
+            }
+        } else if sub.kind == 2 {
+            if e.op == "-" { r_u = cval_float(br_neg(sub.br)) }
+            else if e.op == "+" { r_u = cval_float(new(GnoBigRat{num: bi_copy(sub.br.num), den: bi_copy(sub.br.den), exp10: sub.br.exp10})) }
+        } else if sub.kind == 4 && e.op == "!" {
+            if sub.bval == 0 { r_u = cval_bool(1) } else { r_u = cval_bool(0) }
+        }
+        if r_u.kind != 0 && sub.is_typed == 1 {
+            r_u.is_typed = 1
+            r_u.type_name = sub.type_name
+        }
+        return r_u
+    case 8:
+        lv := eval_const_exact(e.x, iota_val, pkg_consts, local_consts, depth + 1)
+        if len(lv.err) > 0 { return lv }
+        rv := eval_const_exact(e.y, iota_val, pkg_consts, local_consts, depth + 1)
+        if len(rv.err) > 0 { return rv }
+        if lv.kind == 0 || rv.kind == 0 { return cval_invalid() }
+        // Boolean ops
+        if lv.kind == 4 && rv.kind == 4 {
+            if e.op == "&&" {
+                if lv.bval == 1 && rv.bval == 1 { return cval_bool(1) }
+                return cval_bool(0)
+            }
+            if e.op == "||" {
+                if lv.bval == 1 || rv.bval == 1 { return cval_bool(1) }
+                return cval_bool(0)
+            }
+            if e.op == "==" {
+                if lv.bval == rv.bval { return cval_bool(1) }
+                return cval_bool(0)
+            }
+            if e.op == "!=" {
+                if lv.bval != rv.bval { return cval_bool(1) }
+                return cval_bool(0)
+            }
+        }
+        // String ops
+        if lv.kind == 3 && rv.kind == 3 {
+            if e.op == "+" { return cval_str(lv.sval + rv.sval) }
+            cmp_s := str_cmp(lv.sval, rv.sval)
+            switch e.op {
+            case "==": if cmp_s == 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case "!=": if cmp_s != 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case "<":  if cmp_s < 0  { return cval_bool(1) } else { return cval_bool(0) }
+            case "<=": if cmp_s <= 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case ">":  if cmp_s > 0  { return cval_bool(1) } else { return cval_bool(0) }
+            case ">=": if cmp_s >= 0 { return cval_bool(1) } else { return cval_bool(0) }
+            }
+        }
+        // Shifts: LHS may be exact-integer float (`1.0 << 3`), RHS must be non-negative integer
+        if e.op == "<<" || e.op == ">>" {
+            var lbi Ref[GnoBigInt] = nil
+            if lv.kind == 1 {
+                lbi = lv.bi
+            } else if lv.kind == 2 {
+                eb, eok := br_to_exact_bi(lv.br)
+                if eok == 0 {
+                    return cval_err("CodeConstOverflow", "constant truncated to integer")
+                }
+                lbi = eb
+            } else {
+                return cval_invalid()
+            }
+            var rbi Ref[GnoBigInt] = nil
+            if rv.kind == 1 {
+                rbi = rv.bi
+            } else if rv.kind == 2 {
+                eb2, eok2 := br_to_exact_bi(rv.br)
+                if eok2 == 0 {
+                    return cval_err("CodeConstOverflow", "constant truncated to integer")
+                }
+                rbi = eb2
+            } else {
+                return cval_invalid()
+            }
+            if rbi.sign < 0 {
+                return cval_err("CodeConstOverflow", "invalid operation: negative shift count: invalid shift count " + bi_to_str(rbi) + " (must not be negative)")
+            }
+            if bi_cmp(rbi, bi_from_i64(4096)) > 0 {
+                if e.op == "<<" && lbi.sign != 0 {
+                    return cval_err("CodeConstOverflow", "constant shift overflow")
+                }
+                if e.op == ">>" {
+                    if lbi.sign < 0 { return cval_int(bi_from_i64(-1)) }
+                    return cval_int(bi_zero())
+                }
+                return cval_int(bi_zero())
+            }
+            sh := bi_to_i64(rbi)
+            var sres Ref[GnoConstVal] = nil
+            if e.op == "<<" {
+                if lbi.sign != 0 && bi_bitlen(lbi) + sh > 512 {
+                    return cval_err("CodeConstOverflow", "constant shift overflow")
+                }
+                sres = cval_int(bi_shl(lbi, sh))
+            } else {
+                sres = cval_int(bi_shr(lbi, sh))
+            }
+            if lv.is_typed == 1 {
+                sres.is_typed = 1
+                sres.type_name = lv.type_name
+            }
+            return sres
+        }
+        // Pure integer ops
+        if lv.kind == 1 && rv.kind == 1 {
+            if lv.is_typed == 1 && rv.is_typed == 1 && lv.type_name != rv.type_name {
+                return cval_err("CodeInvalidOp", "invalid operation: (mismatched types " + lv.type_name + " and " + rv.type_name + ")")
+            }
+            var ires Ref[GnoConstVal] = nil
+            switch e.op {
+            case "+":
+                ab_i := bi_add(lv.bi, rv.bi)
+                if bi_bitlen(ab_i) > 512 { return cval_err("CodeConstOverflow", "constant addition overflow") }
+                ires = cval_int(ab_i)
+            case "-": ires = cval_int(bi_sub(lv.bi, rv.bi))
+            case "*":
+                mb_i := bi_mul(lv.bi, rv.bi)
+                if bi_bitlen(mb_i) > 512 { return cval_err("CodeConstOverflow", "constant multiplication overflow") }
+                ires = cval_int(mb_i)
+            case "/":
+                if rv.bi.sign == 0 { return cval_err("CodeDivZero", "invalid operation: division by zero") }
+                q, _ := bi_divmod(lv.bi, rv.bi)
+                ires = cval_int(q)
+            case "%":
+                if rv.bi.sign == 0 { return cval_err("CodeDivZero", "invalid operation: division by zero") }
+                _, r := bi_divmod(lv.bi, rv.bi)
+                ires = cval_int(r)
+            case "&", "|", "^", "&^":
+                ires = cval_int(bi_bitop(lv.bi, rv.bi, e.op))
+            case "==": if bi_cmp(lv.bi, rv.bi) == 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case "!=": if bi_cmp(lv.bi, rv.bi) != 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case "<":  if bi_cmp(lv.bi, rv.bi) < 0  { return cval_bool(1) } else { return cval_bool(0) }
+            case "<=": if bi_cmp(lv.bi, rv.bi) <= 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case ">":  if bi_cmp(lv.bi, rv.bi) > 0  { return cval_bool(1) } else { return cval_bool(0) }
+            case ">=": if bi_cmp(lv.bi, rv.bi) >= 0 { return cval_bool(1) } else { return cval_bool(0) }
+            }
+            if !is_nil(ires) {
+                if lv.is_typed == 1 {
+                    ires.is_typed = 1
+                    ires.type_name = lv.type_name
+                } else if rv.is_typed == 1 {
+                    ires.is_typed = 1
+                    ires.type_name = rv.type_name
+                }
+                return ires
+            }
+        }
+        // Rational / mixed int+float ops
+        if (lv.kind == 1 || lv.kind == 2) && (rv.kind == 1 || rv.kind == 2) {
+            if lv.is_typed == 1 && rv.is_typed == 1 && lv.type_name != rv.type_name {
+                return cval_err("CodeInvalidOp", "invalid operation: (mismatched types " + lv.type_name + " and " + rv.type_name + ")")
+            }
+            var lr Ref[GnoBigRat] = cval_as_rat(lv)
+            var rr Ref[GnoBigRat] = cval_as_rat(rv)
+            var fl_ty str = ""
+            if lv.is_typed == 1 && (lv.type_name == "float32" || lv.type_name == "float64") { fl_ty = lv.type_name }
+            else if rv.is_typed == 1 && (rv.type_name == "float32" || rv.type_name == "float64") { fl_ty = rv.type_name }
+            if len(fl_ty) > 0 {
+                var is32b i64 = 0
+                if fl_ty == "float32" { is32b = 1 }
+                lfv, lov := br_to_ieee_float(lr, is32b)
+                rfv, rov := br_to_ieee_float(rr, is32b)
+                if lov == 0 && rov == 0 {
+                    lr = br_from_ieee_f64(lfv)
+                    rr = br_from_ieee_f64(rfv)
+                }
+            }
+            var fres Ref[GnoConstVal] = nil
+            switch e.op {
+            case "+": fres = cval_float(br_add(lr, rr))
+            case "-": fres = cval_float(br_sub(lr, rr))
+            case "*": fres = cval_float(br_mul(lr, rr))
+            case "/":
+                if rr.num.sign == 0 { return cval_err("CodeDivZero", "invalid operation: division by zero") }
+                fres = cval_float(br_div(lr, rr))
+            case "==": if br_cmp(lr, rr) == 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case "!=": if br_cmp(lr, rr) != 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case "<":  if br_cmp(lr, rr) < 0  { return cval_bool(1) } else { return cval_bool(0) }
+            case "<=": if br_cmp(lr, rr) <= 0 { return cval_bool(1) } else { return cval_bool(0) }
+            case ">":  if br_cmp(lr, rr) > 0  { return cval_bool(1) } else { return cval_bool(0) }
+            case ">=": if br_cmp(lr, rr) >= 0 { return cval_bool(1) } else { return cval_bool(0) }
+            }
+            if !is_nil(fres) {
+                if len(fl_ty) > 0 {
+                    var is32r i64 = 0
+                    if fl_ty == "float32" { is32r = 1 }
+                    rfv2, rov2 := br_to_ieee_float(fres.br, is32r)
+                    if rov2 == 0 {
+                        fres = cval_float(br_from_ieee_f64(rfv2))
+                    }
+                    fres.is_typed = 1
+                    fres.type_name = fl_ty
+                } else if lv.is_typed == 1 {
+                    fres.is_typed = 1
+                    fres.type_name = lv.type_name
+                } else if rv.is_typed == 1 {
+                    fres.is_typed = 1
+                    fres.type_name = rv.type_name
+                }
+                return fres
+            }
+        }
+        return cval_invalid()
+    case 9:
+        if !is_nil(e.x) && e.x.kind == 1 && e.x.name == "len" && len(e.args) == 1 {
+            av := eval_const_exact(e.args[0], iota_val, pkg_consts, local_consts, depth + 1)
+            if av.kind == 3 {
+                return cval_int(bi_from_i64(len(av.sval)))
+            }
+        }
+        if !is_nil(e.x) && e.x.kind == 1 && len(e.args) == 1 {
+            tn := e.x.name
+            if tn == "int" || tn == "int8" || tn == "int16" || tn == "int32" || tn == "int64" ||
+               tn == "uint" || tn == "uint8" || tn == "uint16" || tn == "uint32" || tn == "uint64" ||
+               tn == "uintptr" || tn == "byte" || tn == "rune" {
+                av := eval_const_exact(e.args[0], iota_val, pkg_consts, local_consts, depth + 1)
+                if len(av.err) > 0 || av.kind == 0 { return av }
+                var abi Ref[GnoBigInt] = nil
+                if av.kind == 1 {
+                    abi = av.bi
+                } else if av.kind == 2 {
+                    eb, eok := br_to_exact_bi(av.br)
+                    if eok == 0 {
+                        return cval_err("CodeConstOverflow", "constant truncated to integer")
+                    }
+                    abi = eb
+                } else {
+                    return cval_invalid()
+                }
+                ov := bi_check_representable(tn, abi)
+                if len(ov) > 0 { return cval_err("CodeConstOverflow", ov) }
+                var rc Ref[GnoConstVal] = cval_int(abi)
+                rc.is_typed = 1
+                rc.type_name = tn
+                return rc
+            }
+            if tn == "float32" || tn == "float64" {
+                av := eval_const_exact(e.args[0], iota_val, pkg_consts, local_consts, depth + 1)
+                if len(av.err) > 0 || av.kind == 0 { return av }
+                if av.kind == 1 || av.kind == 2 {
+                    ar := cval_as_rat(av)
+                    var is32 i64 = 0
+                    if tn == "float32" { is32 = 1 }
+                    fv, fl_ov := br_to_ieee_float(ar, is32)
+                    if fl_ov == 1 {
+                        return cval_err("CodeConstOverflow", "constant overflows " + tn)
+                    }
+                    var rc Ref[GnoConstVal] = cval_float(br_from_ieee_f64(fv))
+                    rc.is_typed = 1
+                    rc.type_name = tn
+                    return rc
+                }
+            }
+        }
+        return cval_invalid()
+    default:
+        return cval_invalid()
+    }
+}
+
+// Convert an arbitrary-precision GnoConstVal into a runtime GnoVal for a given target & underlying type.
+// Returns (val, ok) where ok == 1 if conversion succeeded cleanly.
+func cval_to_gnoval(cv Ref[GnoConstVal], target_ty str, underlying_ty str) (Ref[GnoVal], i64) {
+    if is_nil(cv) || cv.kind == 0 || len(cv.err) > 0 {
+        return val_nil(), 0
+    }
+    var tn str = target_ty
+    var utn str = underlying_ty
+    if len(tn) == 0 && cv.is_typed == 1 {
+        tn = cv.type_name
+    }
+    if len(utn) == 0 {
+        utn = tn
+    }
+    if cv.kind == 1 {
+        if utn == "float32" || utn == "float64" {
+            var is32 i64 = 0
+            if utn == "float32" { is32 = 1 }
+            fv, ov := br_to_ieee_float(br_from_bi(cv.bi), is32)
+            if ov == 1 { return val_nil(), 0 }
+            return val_float(fv, tn), 1
+        }
+        if utn == "uint64" || utn == "uint" || utn == "uintptr" {
+            if bi_fits_u64(cv.bi) == 1 {
+                v := val_int(i64(bi_to_u64(cv.bi)), tn)
+                return v, 1
+            }
+            return val_nil(), 0
+        }
+        if len(utn) == 0 {
+            if bi_fits_i64(cv.bi) == 1 {
+                return val_int(bi_to_i64(cv.bi), "int"), 1
+            }
+            if bi_fits_u64(cv.bi) == 1 {
+                return val_int(i64(bi_to_u64(cv.bi)), "uint64"), 1
+            }
+            return val_nil(), 0
+        }
+        if bi_fits_i64(cv.bi) == 1 {
+            return val_int(apply_int_clamp(bi_to_i64(cv.bi), utn), tn), 1
+        }
+        if bi_fits_u64(cv.bi) == 1 {
+            return val_int(apply_int_clamp(i64(bi_to_u64(cv.bi)), utn), tn), 1
+        }
+        return val_nil(), 0
+    }
+    if cv.kind == 2 {
+        if utn == "int" || utn == "int8" || utn == "int16" || utn == "int32" || utn == "int64" ||
+           utn == "uint" || utn == "uint8" || utn == "uint16" || utn == "uint32" || utn == "uint64" ||
+           utn == "uintptr" || utn == "byte" || utn == "rune" {
+            ebi, eok := br_to_exact_bi(cv.br)
+            if eok == 0 { return val_nil(), 0 }
+            if utn == "uint64" || utn == "uint" || utn == "uintptr" {
+                if bi_fits_u64(ebi) == 1 { return val_int(i64(bi_to_u64(ebi)), tn), 1 }
+                return val_nil(), 0
+            }
+            if bi_fits_i64(ebi) == 1 {
+                return val_int(apply_int_clamp(bi_to_i64(ebi), utn), tn), 1
+            }
+            return val_nil(), 0
+        }
+        var is32 i64 = 0
+        var ftn str = tn
+        if len(ftn) == 0 { ftn = "float64" }
+        if utn == "float32" || ftn == "float32" { is32 = 1 }
+        fv, ov := br_to_ieee_float(cv.br, is32)
+        if ov == 1 { return val_nil(), 0 }
+        return val_float(fv, ftn), 1
+    }
+    if cv.kind == 3 {
+        var vs Ref[GnoVal] = val_str(cv.sval)
+        if len(tn) > 0 { vs.type_name = tn }
+        return vs, 1
+    }
+    if cv.kind == 4 {
+        var vb Ref[GnoVal] = val_bool(cv.bval)
+        if len(tn) > 0 { vb.type_name = tn }
+        return vb, 1
+    }
+    return val_nil(), 0
+}

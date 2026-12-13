@@ -1,0 +1,573 @@
+package hd
+
+import "../../crypto"
+
+// 1:1 pure-Aion, zero-GC implementation of gnolang/gno/tm2/pkg/crypto/hd & bip39:
+// - Pure-Aion FIPS 180-4 SHA-512 (overflow-free 32-bit (hi, lo) word pairs)
+// - Pure-Aion RFC 2104 HMAC-SHA512 (128-byte block)
+// - Pure-Aion RFC 2898 PBKDF2-HMAC-SHA512 (2048 rounds -> BIP-39 64-byte seed)
+// - Pure-Aion BIP-32 hierarchical deterministic key derivation (m/44'/118'/account'/0/index)
+
+const BIP32_HARDENED_OFFSET i64 = 2147483648 // 0x80000000
+const BIP32_MAX_CHILD_INDEX i64 = 2147483647 // 2^31 - 1
+const GNO_COIN_TYPE         i64 = 118        // Cosmos / Gno standard SLIP-44 coin type
+
+// Formally verified BIP-32 index & seed bounds (nopanic).
+func hd_child_index_valid(idx i64) bool
+    nopanic
+    ensures result ==> (idx >= 0 && idx <= BIP32_MAX_CHILD_INDEX)
+    ensures (idx < 0) ==> !result
+    ensures (idx > BIP32_MAX_CHILD_INDEX) ==> !result
+{
+    if idx < 0 {
+        return false
+    }
+    if idx > BIP32_MAX_CHILD_INDEX {
+        return false
+    }
+    return true
+}
+
+func hd_hardened_index(idx i64) i64
+    nopanic
+    requires idx >= 0 && idx <= BIP32_MAX_CHILD_INDEX
+    ensures result == idx + BIP32_HARDENED_OFFSET
+    ensures result >= BIP32_HARDENED_OFFSET
+{
+    return idx + BIP32_HARDENED_OFFSET
+}
+
+func hd_seed_len_valid(n i64) bool
+    nopanic
+    ensures result ==> (n >= 16 && n <= 64)
+    ensures (n < 16) ==> !result
+    ensures (n > 64) ==> !result
+{
+    if n < 16 {
+        return false
+    }
+    if n > 64 {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 1. Overflow-Free 64-bit Word Arithmetic (hi/lo 32-bit halves in u64)
+// =========================================================================
+
+type W64 struct {
+    hi u64
+    lo u64
+}
+
+func w64_mask(x u64) u64 {
+    return x & 4294967295
+}
+
+func w64_add(a W64, b W64) W64 {
+    lo_s := a.lo + b.lo
+    carry := lo_s >> 32
+    return W64{hi: w64_mask(a.hi + b.hi + carry), lo: w64_mask(lo_s)}
+}
+
+func w64_xor(a W64, b W64) W64 {
+    return W64{hi: a.hi ^ b.hi, lo: a.lo ^ b.lo}
+}
+
+func w64_and(a W64, b W64) W64 {
+    return W64{hi: a.hi & b.hi, lo: a.lo & b.lo}
+}
+
+func w64_not(a W64) W64 {
+    return W64{hi: w64_mask(4294967295 ^ a.hi), lo: w64_mask(4294967295 ^ a.lo)}
+}
+
+// Right rotate by n in [1, 63]
+func w64_rotr(a W64, n u64) W64 {
+    if n < 32 {
+        nh := w64_mask((a.hi >> n) | (a.lo << (32 - n)))
+        nl := w64_mask((a.lo >> n) | (a.hi << (32 - n)))
+        return W64{hi: nh, lo: nl}
+    }
+    if n == 32 {
+        return W64{hi: a.lo, lo: a.hi}
+    }
+    m := n - 32
+    nh := w64_mask((a.lo >> m) | (a.hi << (32 - m)))
+    nl := w64_mask((a.hi >> m) | (a.lo << (32 - m)))
+    return W64{hi: nh, lo: nl}
+}
+
+// Logical right shift by n in [1, 31]
+func w64_shr(a W64, n u64) W64 {
+    nh := a.hi >> n
+    nl := w64_mask((a.lo >> n) | (a.hi << (32 - n)))
+    return W64{hi: nh, lo: nl}
+}
+
+func sha512_k_hi() []i64 {
+    var t []i64 = make([]i64, 80)
+    t[0] = 1116352408
+    t[1] = 1899447441
+    t[2] = 3049323471
+    t[3] = 3921009573
+    t[4] = 961987163
+    t[5] = 1508970993
+    t[6] = 2453635748
+    t[7] = 2870763221
+    t[8] = 3624381080
+    t[9] = 310598401
+    t[10] = 607225278
+    t[11] = 1426881987
+    t[12] = 1925078388
+    t[13] = 2162078206
+    t[14] = 2614888103
+    t[15] = 3248222580
+    t[16] = 3835390401
+    t[17] = 4022224774
+    t[18] = 264347078
+    t[19] = 604807628
+    t[20] = 770255983
+    t[21] = 1249150122
+    t[22] = 1555081692
+    t[23] = 1996064986
+    t[24] = 2554220882
+    t[25] = 2821834349
+    t[26] = 2952996808
+    t[27] = 3210313671
+    t[28] = 3336571891
+    t[29] = 3584528711
+    t[30] = 113926993
+    t[31] = 338241895
+    t[32] = 666307205
+    t[33] = 773529912
+    t[34] = 1294757372
+    t[35] = 1396182291
+    t[36] = 1695183700
+    t[37] = 1986661051
+    t[38] = 2177026350
+    t[39] = 2456956037
+    t[40] = 2730485921
+    t[41] = 2820302411
+    t[42] = 3259730800
+    t[43] = 3345764771
+    t[44] = 3516065817
+    t[45] = 3600352804
+    t[46] = 4094571909
+    t[47] = 275423344
+    t[48] = 430227734
+    t[49] = 506948616
+    t[50] = 659060556
+    t[51] = 883997877
+    t[52] = 958139571
+    t[53] = 1322822218
+    t[54] = 1537002063
+    t[55] = 1747873779
+    t[56] = 1955562222
+    t[57] = 2024104815
+    t[58] = 2227730452
+    t[59] = 2361852424
+    t[60] = 2428436474
+    t[61] = 2756734187
+    t[62] = 3204031479
+    t[63] = 3329325298
+    t[64] = 3391569614
+    t[65] = 3515267271
+    t[66] = 3940187606
+    t[67] = 4118630271
+    t[68] = 116418474
+    t[69] = 174292421
+    t[70] = 289380356
+    t[71] = 460393269
+    t[72] = 685471733
+    t[73] = 852142971
+    t[74] = 1017036298
+    t[75] = 1126000580
+    t[76] = 1288033470
+    t[77] = 1501505948
+    t[78] = 1607167915
+    t[79] = 1816402316
+    return t
+}
+
+func sha512_k_lo() []i64 {
+    var t []i64 = make([]i64, 80)
+    t[0] = 3609767458
+    t[1] = 602891725
+    t[2] = 3964484399
+    t[3] = 2173295548
+    t[4] = 4081628472
+    t[5] = 3053834265
+    t[6] = 2937671579
+    t[7] = 3664609560
+    t[8] = 2734883394
+    t[9] = 1164996542
+    t[10] = 1323610764
+    t[11] = 3590304994
+    t[12] = 4068182383
+    t[13] = 991336113
+    t[14] = 633803317
+    t[15] = 3479774868
+    t[16] = 2666613458
+    t[17] = 944711139
+    t[18] = 2341262773
+    t[19] = 2007800933
+    t[20] = 1495990901
+    t[21] = 1856431235
+    t[22] = 3175218132
+    t[23] = 2198950837
+    t[24] = 3999719339
+    t[25] = 766784016
+    t[26] = 2566594879
+    t[27] = 3203337956
+    t[28] = 1034457026
+    t[29] = 2466948901
+    t[30] = 3758326383
+    t[31] = 168717936
+    t[32] = 1188179964
+    t[33] = 1546045734
+    t[34] = 1522805485
+    t[35] = 2643833823
+    t[36] = 2343527390
+    t[37] = 1014477480
+    t[38] = 1206759142
+    t[39] = 344077627
+    t[40] = 1290863460
+    t[41] = 3158454273
+    t[42] = 3505952657
+    t[43] = 106217008
+    t[44] = 3606008344
+    t[45] = 1432725776
+    t[46] = 1467031594
+    t[47] = 851169720
+    t[48] = 3100823752
+    t[49] = 1363258195
+    t[50] = 3750685593
+    t[51] = 3785050280
+    t[52] = 3318307427
+    t[53] = 3812723403
+    t[54] = 2003034995
+    t[55] = 3602036899
+    t[56] = 1575990012
+    t[57] = 1125592928
+    t[58] = 2716904306
+    t[59] = 442776044
+    t[60] = 593698344
+    t[61] = 3733110249
+    t[62] = 2999351573
+    t[63] = 3815920427
+    t[64] = 3928383900
+    t[65] = 566280711
+    t[66] = 3454069534
+    t[67] = 4000239992
+    t[68] = 1914138554
+    t[69] = 2731055270
+    t[70] = 3203993006
+    t[71] = 320620315
+    t[72] = 587496836
+    t[73] = 1086792851
+    t[74] = 365543100
+    t[75] = 2618297676
+    t[76] = 3409855158
+    t[77] = 4234509866
+    t[78] = 987167468
+    t[79] = 1246189591
+    return t
+}
+
+func sha512_load_be(buf []u8, off i64) W64 {
+    hi := (u64(buf[off]) << 24) | (u64(buf[off + 1]) << 16) | (u64(buf[off + 2]) << 8) | u64(buf[off + 3])
+    lo := (u64(buf[off + 4]) << 24) | (u64(buf[off + 5]) << 16) | (u64(buf[off + 6]) << 8) | u64(buf[off + 7])
+    return W64{hi: hi, lo: lo}
+}
+
+func sha512_store_be(mut out []u8, off i64, w W64) {
+    out[off] = u8((w.hi >> 24) & 255)
+    out[off + 1] = u8((w.hi >> 16) & 255)
+    out[off + 2] = u8((w.hi >> 8) & 255)
+    out[off + 3] = u8(w.hi & 255)
+    out[off + 4] = u8((w.lo >> 24) & 255)
+    out[off + 5] = u8((w.lo >> 16) & 255)
+    out[off + 6] = u8((w.lo >> 8) & 255)
+    out[off + 7] = u8(w.lo & 255)
+}
+
+// Exact FIPS 180-4 SHA-512 (returns 64-byte digest).
+func sha512(msg []u8) []u8 {
+    mlen := len(msg)
+    var pad []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < mlen {
+        push(mut pad, msg[i])
+        i++
+    }
+    push(mut pad, 128)
+    for (len(pad) % 128) != 112 {
+        push(mut pad, 0)
+    }
+    // 128-bit big-endian bit length (high 64 bits = 0 for all practical inputs)
+    i = 0
+    for i < 8 {
+        push(mut pad, 0)
+        i++
+    }
+    bit_len := u64(mlen) * 8
+    push(mut pad, u8((bit_len >> 56) & 255))
+    push(mut pad, u8((bit_len >> 48) & 255))
+    push(mut pad, u8((bit_len >> 40) & 255))
+    push(mut pad, u8((bit_len >> 32) & 255))
+    push(mut pad, u8((bit_len >> 24) & 255))
+    push(mut pad, u8((bit_len >> 16) & 255))
+    push(mut pad, u8((bit_len >> 8) & 255))
+    push(mut pad, u8(bit_len & 255))
+
+    var h []W64 = make([]W64, 8)
+    h[0] = W64{hi: 1779033703, lo: 4089235720}
+    h[1] = W64{hi: 3144134277, lo: 2227873595}
+    h[2] = W64{hi: 1013904242, lo: 4271175723}
+    h[3] = W64{hi: 2773480762, lo: 1595750129}
+    h[4] = W64{hi: 1359893119, lo: 2917565137}
+    h[5] = W64{hi: 2600822924, lo: 725511199}
+    h[6] = W64{hi: 528734635, lo: 4215389547}
+    h[7] = W64{hi: 1541459225, lo: 327033209}
+    khi := sha512_k_hi()
+    klo := sha512_k_lo()
+
+    var off i64 = 0
+    for off < len(pad) {
+        var w []W64 = make([]W64, 80)
+        var t i64 = 0
+        for t < 16 {
+            w[t] = sha512_load_be(pad, off + t * 8)
+            t++
+        }
+        for t < 80 {
+            w15 := w[t - 15]
+            s0 := w64_xor(w64_xor(w64_rotr(w15, 1), w64_rotr(w15, 8)), w64_shr(w15, 7))
+            w2 := w[t - 2]
+            s1 := w64_xor(w64_xor(w64_rotr(w2, 19), w64_rotr(w2, 61)), w64_shr(w2, 6))
+            w[t] = w64_add(w64_add(w[t - 16], s0), w64_add(w[t - 7], s1))
+            t++
+        }
+        var a W64 = h[0]
+        var b W64 = h[1]
+        var c W64 = h[2]
+        var d W64 = h[3]
+        var e W64 = h[4]
+        var f W64 = h[5]
+        var g W64 = h[6]
+        var hv W64 = h[7]
+
+        t = 0
+        for t < 80 {
+            big_s1 := w64_xor(w64_xor(w64_rotr(e, 14), w64_rotr(e, 18)), w64_rotr(e, 41))
+            ch := w64_xor(w64_and(e, f), w64_and(w64_not(e), g))
+            kt := W64{hi: u64(khi[t]), lo: u64(klo[t])}
+            t1 := w64_add(w64_add(w64_add(hv, big_s1), ch), w64_add(kt, w[t]))
+            big_s0 := w64_xor(w64_xor(w64_rotr(a, 28), w64_rotr(a, 34)), w64_rotr(a, 39))
+            maj := w64_xor(w64_xor(w64_and(a, b), w64_and(a, c)), w64_and(b, c))
+            t2 := w64_add(big_s0, maj)
+
+            hv = g
+            g = f
+            f = e
+            e = w64_add(d, t1)
+            d = c
+            c = b
+            b = a
+            a = w64_add(t1, t2)
+            t++
+        }
+        h[0] = w64_add(h[0], a)
+        h[1] = w64_add(h[1], b)
+        h[2] = w64_add(h[2], c)
+        h[3] = w64_add(h[3], d)
+        h[4] = w64_add(h[4], e)
+        h[5] = w64_add(h[5], f)
+        h[6] = w64_add(h[6], g)
+        h[7] = w64_add(h[7], hv)
+        off = off + 128
+    }
+
+    var out []u8 = make([]u8, 64)
+    i = 0
+    for i < 8 {
+        sha512_store_be(mut out, i * 8, h[i])
+        i++
+    }
+    return out
+}
+
+// Exact RFC 2104 HMAC-SHA512 (block size 128 bytes, digest 64 bytes).
+func hmac_sha512(key []u8, msg []u8) []u8 {
+    var k []u8 = make([]u8, 128)
+    if len(key) > 128 {
+        kh := sha512(key)
+        var i i64 = 0
+        for i < 64 {
+            k[i] = kh[i]
+            i++
+        }
+    } else {
+        var i i64 = 0
+        for i < len(key) {
+            k[i] = key[i]
+            i++
+        }
+    }
+    var ipad []u8 = make([]u8, 128 + len(msg))
+    var opad []u8 = make([]u8, 192)
+    var i i64 = 0
+    for i < 128 {
+        ipad[i] = k[i] ^ 54
+        opad[i] = k[i] ^ 92
+        i++
+    }
+    i = 0
+    for i < len(msg) {
+        ipad[128 + i] = msg[i]
+        i++
+    }
+    inner := sha512(ipad)
+    i = 0
+    for i < 64 {
+        opad[128 + i] = inner[i]
+        i++
+    }
+    return sha512(opad)
+}
+
+// Exact BIP-39 Seed Derivation: PBKDF2-HMAC-SHA512(mnemonic, "mnemonic" + passphrase, 2048, 64).
+func bip39_new_seed(mnemonic str, passphrase str) []u8 {
+    pw := str_to_bytes(mnemonic)
+    salt_base := str_to_bytes("mnemonic" + passphrase)
+    // Only 1 block (dkLen = 64 == hLen) with block index INT(1) = 0x00000001
+    var salt1 []u8 = make([]u8, len(salt_base) + 4)
+    var i i64 = 0
+    for i < len(salt_base) {
+        salt1[i] = salt_base[i]
+        i++
+    }
+    salt1[len(salt_base)] = 0
+    salt1[len(salt_base) + 1] = 0
+    salt1[len(salt_base) + 2] = 0
+    salt1[len(salt_base) + 3] = 1
+
+    var u []u8 = hmac_sha512(pw, salt1)
+    var acc []u8 = make([]u8, 64)
+    i = 0
+    for i < 64 {
+        acc[i] = u[i]
+        i++
+    }
+    var r i64 = 1
+    for r < 2048 {
+        u = hmac_sha512(pw, u)
+        var j i64 = 0
+        for j < 64 {
+            acc[j] = acc[j] ^ u[j]
+            j++
+        }
+        r++
+    }
+    return acc
+}
+
+// =========================================================================
+// 2. BIP-32 Master & Child Key Derivation (1:1 gnolang/gno/tm2/pkg/crypto/hd)
+// =========================================================================
+
+// Computes BIP-32 master (priv32, chain_code32) via HMAC-SHA512("Bitcoin seed", seed).
+func compute_masters_from_seed(seed []u8) ([]u8, []u8, str) {
+    if !hd_seed_len_valid(len(seed)) {
+        return make([]u8, 0), make([]u8, 0), "invalid BIP-39 seed length"
+    }
+    mac := hmac_sha512(str_to_bytes("Bitcoin seed"), seed)
+    var priv []u8 = make([]u8, 32)
+    var ch []u8 = make([]u8, 32)
+    var i i64 = 0
+    for i < 32 {
+        priv[i] = mac[i]
+        ch[i] = mac[32 + i]
+        i++
+    }
+    return priv, ch, ""
+}
+
+// Derives one BIP-32 child private key (hardened if `hardened == true`, else normal).
+func derive_child_privkey(priv32 []u8, chain32 []u8, index i64, hardened bool) ([]u8, []u8, str) {
+    if len(priv32) != 32 || len(chain32) != 32 {
+        return make([]u8, 0), make([]u8, 0), "invalid BIP-32 key/chain length"
+    }
+    if index < 0 || index > BIP32_MAX_CHILD_INDEX {
+        return make([]u8, 0), make([]u8, 0), "invalid BIP-32 child index"
+    }
+    var data []u8 = make([]u8, 37)
+    var idx_u i64 = index
+    if hardened {
+        idx_u = hd_hardened_index(index)
+        data[0] = 0
+        var i i64 = 0
+        for i < 32 {
+            data[1 + i] = priv32[i]
+            i++
+        }
+    } else {
+        pub, perr := crypto.secp256k1_privkey_pubkey(priv32)
+        if perr != "" {
+            return make([]u8, 0), make([]u8, 0), perr
+        }
+        var i i64 = 0
+        for i < 33 {
+            data[i] = pub.data[i]
+            i++
+        }
+    }
+    u := u64(idx_u)
+    data[33] = u8((u >> 24) & 255)
+    data[34] = u8((u >> 16) & 255)
+    data[35] = u8((u >> 8) & 255)
+    data[36] = u8(u & 255)
+
+    mac := hmac_sha512(chain32, data)
+    var il []u8 = make([]u8, 32)
+    var ir []u8 = make([]u8, 32)
+    var i i64 = 0
+    for i < 32 {
+        il[i] = mac[i]
+        ir[i] = mac[32 + i]
+        i++
+    }
+    child_priv, ok := crypto.secp256k1_scalar_add_mod_n(il, priv32)
+    if !ok {
+        return make([]u8, 0), make([]u8, 0), "invalid derived BIP-32 scalar"
+    }
+    return child_priv, ir, ""
+}
+
+// Derives exact Cosmos/GnoLand HD path `m/44'/coin_type'/account'/0/index` (default coin_type=118).
+func derive_privkey_cosmos(mnemonic str, passphrase str, coin_type i64, account i64, index i64) ([]u8, str) {
+    if !hd_child_index_valid(coin_type) || !hd_child_index_valid(account) || !hd_child_index_valid(index) {
+        return make([]u8, 0), "invalid HD derivation path component"
+    }
+    seed := bip39_new_seed(mnemonic, passphrase)
+    k0, c0, e0 := compute_masters_from_seed(seed)
+    if e0 != "" { return make([]u8, 0), e0 }
+    // 44'
+    k1, c1, e1 := derive_child_privkey(k0, c0, 44, true)
+    if e1 != "" { return make([]u8, 0), e1 }
+    // coin_type' (118')
+    k2, c2, e2 := derive_child_privkey(k1, c1, coin_type, true)
+    if e2 != "" { return make([]u8, 0), e2 }
+    // account'
+    k3, c3, e3 := derive_child_privkey(k2, c2, account, true)
+    if e3 != "" { return make([]u8, 0), e3 }
+    // 0 (external chain)
+    k4, c4, e4 := derive_child_privkey(k3, c3, 0, false)
+    if e4 != "" { return make([]u8, 0), e4 }
+    // index
+    k5, _, e5 := derive_child_privkey(k4, c4, index, false)
+    if e5 != "" { return make([]u8, 0), e5 }
+    return k5, ""
+}

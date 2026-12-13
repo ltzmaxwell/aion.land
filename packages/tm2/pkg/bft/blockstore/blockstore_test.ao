@@ -1,0 +1,53 @@
+package blockstore
+
+import "../../crypto"
+import "../types"
+
+func test_blockstore_continuity_and_loads() {
+    var bs Ref[BlockStore] = new_block_store()
+    assert(bs_height(bs) == 0 && bs_base(bs) == 0, "empty blockstore")
+
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("bs-val"))
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    v := types.new_validator(pk, 10)
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, v)
+    vs, _ := types.new_validator_set(vals)
+
+    hdr1 := Header{
+        version: "0.1", chain_id: "bs-chain", height: 1, time_sec: 100,
+        num_txs: 0, total_txs: 0, app_version: "1",
+        last_block_id: types.zero_block_id(), last_commit_hash: make([]u8, 0),
+        data_hash: make([]u8, 0), validators_hash: types.valset_hash(vs),
+        next_validators_hash: types.valset_hash(vs), consensus_hash: make([]u8, 0),
+        app_hash: make([]u8, 0), last_results_hash: make([]u8, 0),
+        proposer_address: v.address,
+    }
+    b1 := types.make_block(hdr1, make([]Bytes, 0), types.empty_commit())
+    ps1 := types.new_part_set_from_data(types.block_hash(b1), 65536)
+    assert(bs_save_block(mut bs, b1, ps1, types.empty_commit()) == "", "save height 1")
+    assert(bs_base(bs) == 1 && bs_height(bs) == 1, "base=1 height=1")
+
+    // Skipping height 2 (trying height 3) MUST be rejected!
+    var hdr3 Header = hdr1
+    hdr3.height = 3
+    b3 := types.make_block(hdr3, make([]Bytes, 0), types.empty_commit())
+    assert(bs_save_block(mut bs, b3, ps1, types.empty_commit()) != "", "gap height 3 rejected")
+
+    // Overwriting height 1 MUST be rejected!
+    assert(bs_save_block(mut bs, b1, ps1, types.empty_commit()) != "", "duplicate height 1 rejected")
+
+    // Saving height 2 succeeds and loads cleanly
+    var hdr2 Header = hdr1
+    hdr2.height = 2
+    b2 := types.make_block(hdr2, make([]Bytes, 0), types.empty_commit())
+    ps2 := types.new_part_set_from_data(types.block_hash(b2), 65536)
+    assert(bs_save_block(mut bs, b2, ps2, types.empty_commit()) == "", "save height 2")
+
+    lb2, ok2 := bs_load_block(bs, 2)
+    assert(ok2 && lb2.header.height == 2, "load block 2")
+    lm1, okm1 := bs_load_block_meta(bs, 1)
+    assert(okm1 && crypto.bytes_eq_ct(lm1.block_id.hash, types.block_hash(b1)), "load meta 1")
+    _, okp := bs_load_block_part(bs, 1, 0)
+    assert(okp, "load part 0 of block 1")
+}

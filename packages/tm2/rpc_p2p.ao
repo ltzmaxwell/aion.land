@@ -1,0 +1,100 @@
+package tm2
+
+import "std/avl"
+
+// Production Tendermint2 P2P wire framing & JSON-RPC endpoint handlers in pure zero-GC Aion.
+
+func split_pipe_fields(s str) []str {
+    var out []str = make([]str, 0)
+    n := len(s)
+    var pos i64 = 0
+    for pos <= n {
+        var end i64 = pos
+        for end < n && str_byte(s, end) != 124 {
+            end++
+        }
+        push(mut out, str_slice(s, pos, end))
+        if end == n {
+            break
+        }
+        pos = end + 1
+    }
+    return out
+}
+
+func p2p_encode_proposal(p BftProposal) str {
+    return "PROPOSE|" + i64_to_str(p.height) + "|" + i64_to_str(p.round) + "|" + p.prev_hash + "|" + p.txs_payload + "|" + p.app_hash + "|" + p.block_hash + "|" + p.proposer_id + "|" + p.pub_hex + "|" + p.sig_hex
+}
+
+func p2p_decode_proposal(raw str) (BftProposal, i64) {
+    fs := split_pipe_fields(raw)
+    if len(fs) < 10 || fs[0] != "PROPOSE" {
+        return BftProposal{
+            height: 0, round: 0, prev_hash: "", txs_payload: "", app_hash: "",
+            block_hash: "", proposer_id: "", pub_hex: "", sig_hex: "",
+        }, 0
+    }
+    return BftProposal{
+        height: str_to_i64(fs[1]),
+        round: str_to_i64(fs[2]),
+        prev_hash: fs[3],
+        txs_payload: fs[4],
+        app_hash: fs[5],
+        block_hash: fs[6],
+        proposer_id: fs[7],
+        pub_hex: fs[8],
+        sig_hex: fs[9],
+    }, 1
+}
+
+func p2p_encode_vote(v BftVote) str {
+    return "VOTE|" + i64_to_str(v.vote_type) + "|" + i64_to_str(v.height) + "|" + i64_to_str(v.round) + "|" + v.block_hash + "|" + v.val_id + "|" + v.pub_hex + "|" + v.sig_hex
+}
+
+func p2p_decode_vote(raw str) (BftVote, i64) {
+    fs := split_pipe_fields(raw)
+    if len(fs) < 8 || fs[0] != "VOTE" {
+        return BftVote{
+            vote_type: 0, height: 0, round: 0, block_hash: "", val_id: "", pub_hex: "", sig_hex: "",
+        }, 0
+    }
+    return BftVote{
+        vote_type: str_to_i64(fs[1]),
+        height: str_to_i64(fs[2]),
+        round: str_to_i64(fs[3]),
+        block_hash: fs[4],
+        val_id: fs[5],
+        pub_hex: fs[6],
+        sig_hex: fs[7],
+    }, 1
+}
+
+// Tendermint2 JSON-RPC handler supporting `status`, `abci_query`, and `block`.
+func rpc_handle_json(nd Ref[BftNode], method str, param str) str {
+    ah := iavl_root_hash(nd.store)
+    switch method {
+    case "status":
+        return "{\"jsonrpc\":\"2.0\",\"result\":{\"node_info\":{\"network\":\"" + nd.chain_id + "\",\"moniker\":\"" + nd.val_id + "\"},\"sync_info\":{\"latest_block_height\":" + i64_to_str(nd.height) + ",\"latest_app_hash\":\"" + ah + "\"}}}"
+    case "abci_query":
+        val, ok := iavl_get(nd.store, param)
+        steps, p_ok := iavl_prove(nd.store, param)
+        var verified i64 = 0
+        if ok == 1 && p_ok == 1 && avl.verify_proof(ah, param, val, steps) == 1 {
+            verified = 1
+        }
+        return "{\"jsonrpc\":\"2.0\",\"result\":{\"response\":{\"key\":\"" + param + "\",\"value\":\"" + val + "\",\"exists\":" + i64_to_str(ok) + ",\"proof_ok\":" + i64_to_str(verified) + ",\"height\":" + i64_to_str(nd.height) + "}}}"
+    case "block":
+        want_h := str_to_i64(param)
+        var i i64 = 0
+        for i < len(nd.commits) {
+            c := nd.commits[i]
+            if c.height == want_h {
+                return "{\"jsonrpc\":\"2.0\",\"result\":{\"block\":{\"header\":{\"chain_id\":\"" + nd.chain_id + "\",\"height\":" + i64_to_str(c.height) + ",\"app_hash\":\"" + c.app_hash + "\"},\"block_hash\":\"" + c.block_hash + "\",\"precommits\":" + i64_to_str(len(c.precommits)) + ",\"commit_power\":" + i64_to_str(c.commit_power) + "}}}"
+            }
+            i++
+        }
+        return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"block not found\"}}"
+    default:
+        return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+    }
+}

@@ -1,0 +1,147 @@
+package crypto
+
+func test_empty_address_and_prefix_errors() {
+    // Exact upstream TestEmptyAddresses golden vector!
+    za := zero_address()
+    assert(address_is_zero(za), "zero_address is zero")
+    assert(address_to_bech32(za) == "g1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqluuxe", "exact zero address bech32")
+
+    parsed, err := address_from_bech32("g1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqluuxe")
+    assert(err == "" && address_is_zero(parsed), "parse zero address ok")
+
+    _, err_empty := address_from_bech32("")
+    assert(err_empty != "", "empty address rejected")
+
+    // Exact upstream TestPrefixErrorNamesOnlyShortPrefix!
+    short_bech := address_to_bech32_with_prefix(za, "x")
+    _, err_short := address_from_bech32(short_bech)
+    assert(err_short == "invalid Bech32 prefix; expected g, got x", "short prefix error exact")
+
+    var long_hrp_bs []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < 257 {
+        push(mut long_hrp_bs, u8(120)) // 'x'
+        i++
+    }
+    long_bech := address_to_bech32_with_prefix(za, bytes_to_str(long_hrp_bs))
+    _, err_long := address_from_bech32(long_bech)
+    assert(err_long == "invalid Bech32 prefix; expected g, got a 257-byte prefix", "long prefix error truncated to byte count")
+}
+
+func test_ed25519_sign_verify_and_small_order_rejection() {
+    pv := ed25519_gen_privkey_from_secret(str_to_bytes("tm2-deterministic-validator-secret"))
+    pk := ed25519_privkey_pubkey(pv)
+    assert(ed25519_pubkey_len_valid(len(pk.data)), "32-byte ed25519 pubkey")
+    assert(!ed25519_is_small_order(pk.data), "honest key is prime order")
+
+    // Binary message including embedded 0x00 bytes
+    var msg []u8 = make([]u8, 0)
+    push(mut msg, u8(0))
+    push(mut msg, u8(1))
+    push(mut msg, u8(0))
+    push(mut msg, u8(255))
+    push(mut msg, u8(65))
+
+    sig, err := ed25519_privkey_sign(pv, msg)
+    assert(err == "" && ed25519_sig_len_valid(len(sig)), "64-byte signature")
+    assert(ed25519_pubkey_verify(pk, msg, sig), "valid ed25519 signature verifies")
+
+    // Tampered message rejected
+    var bad_msg []u8 = msg
+    bad_msg[1] = u8(2)
+    assert(!ed25519_pubkey_verify(pk, bad_msg, sig), "tampered msg rejected")
+
+    // Address roundtrip
+    addr := ed25519_pubkey_address(pk)
+    assert(!address_is_zero(addr), "derived address non-zero")
+    b32 := address_to_bech32(addr)
+    addr2, err2 := address_from_bech32(b32)
+    assert(err2 == "" && address_equals(addr, addr2), "address bech32 roundtrip")
+
+    // PR #6504 small-order pubkeys MUST be rejected (even with high bit set!)
+    var bad_keys []str = make([]str, 0)
+    push(mut bad_keys, "0000000000000000000000000000000000000000000000000000000000000000")
+    push(mut bad_keys, "0100000000000000000000000000000000000000000000000000000000000000")
+    push(mut bad_keys, "0100000000000000000000000000000000000000000000000000000000000080")
+    push(mut bad_keys, "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05")
+    push(mut bad_keys, "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a")
+    push(mut bad_keys, "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    push(mut bad_keys, "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+    push(mut bad_keys, "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+
+    var zero_sig []u8 = make([]u8, 0)
+    var j i64 = 0
+    for j < 64 {
+        push(mut zero_sig, u8(0))
+        j++
+    }
+    var k i64 = 0
+    for k < len(bad_keys) {
+        bpk := PubKeyEd25519{data: hex_to_bytes(bad_keys[k])}
+        assert(ed25519_is_small_order(bpk.data), "small-order detected")
+        assert(!ed25519_pubkey_verify(bpk, msg, zero_sig), "small-order key verify rejected")
+        k++
+    }
+}
+
+func test_secp256k1_bech32_golden_vector() {
+    // End-to-end Secp256k1 raw 33B -> Amino Any -> Bech32 gpub1... golden parity!
+    raw33 := hex_to_bytes("02284f70b14045c444f6504f03c54a105bb2e96fc5cfee98e780f3564f1f12a582")
+    assert(secp256k1_pubkey_len_valid(len(raw33)), "33-byte compressed secp256k1")
+    pk := PubKeySecp256k1{data: raw33}
+    got := secp256k1_pubkey_to_bech32(pk)
+    want := "gpub1pgfj7ard9eg82cjtv4u4xetrwqer2dntxyfzxz3pqg5y7u93gpzug38k2p8s8322zpdm96t0ch87ax88sre4vnclz2jcy8uyhst"
+    assert(got == want, "exact end-to-end Secp256k1 Amino+Bech32 golden parity!")
+}
+
+func test_secp256k1_and_ripemd160_upstream_go_golden_vectors() {
+    // 1. Official RIPEMD-160 test vectors ("", "abc")
+    assert(bytes_to_hex(ripemd160(make([]u8, 0))) == "9c1185a5c5e9fc54612808977ee8f548b2258d31")
+    assert(bytes_to_hex(ripemd160(str_to_bytes("abc"))) == "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc")
+
+    // 2. Generator point G (privkey = 1)
+    one32 := hex_to_bytes("0000000000000000000000000000000000000000000000000000000000000001")
+    pk_g, ge := secp256k1_privkey_pubkey(one32)
+    assert(ge == "")
+    assert(bytes_to_hex(pk_g.data) == "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+
+    // 3. Exact GnoLand test1 BIP-32 derived secp256k1 privkey -> pubkey -> RIPEMD-160(SHA-256) -> Bech32!
+    priv := hex_to_bytes("ea97b9fddb7e6bf6867090a7a819657047949fbb9466d617f940538efd888605")
+    pub, pe := secp256k1_privkey_pubkey(priv)
+    assert(pe == "")
+    assert(bytes_to_hex(pub.data) == "03e16136db171e32df489935941f056e22f89863e3739d0ab7cd49ec42839c9db2")
+
+    addr := secp256k1_pubkey_address(pub)
+    assert(bytes_to_hex(addr.data) == "920fb5f17c2daf74bb1599b7cbe0295a5e1ec9b7")
+    assert(address_to_bech32(addr) == "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5")
+
+    // 4. Exact RFC 6979 deterministic low-S ECDSA signature parity with upstream Go TM2!
+    msg := str_to_bytes("hello gnoland tm2 secp256k1")
+    sig, se := secp256k1_privkey_sign(priv, msg)
+    assert(se == "")
+    assert(bytes_to_hex(sig) == "c5b7a9ce731c377c39496ad70756b0f566540df880af6ac620976d278f9da85b2c029e1f192f380e61823b7aefea5b4368e742977d68cfd8a2e308d4e09e73de")
+    assert(secp256k1_pubkey_verify(pub, msg, sig))
+    assert(!secp256k1_pubkey_verify(pub, str_to_bytes("tampered"), sig))
+
+    // 5. High-S malleable signature MUST be rejected!
+    var high_s_sig []u8 = make([]u8, 64)
+    var i i64 = 0
+    for i < 32 {
+        high_s_sig[i] = sig[i]
+        i++
+    }
+    var sb []u8 = make([]u8, 32)
+    i = 0
+    for i < 32 {
+        sb[i] = sig[32 + i]
+        i++
+    }
+    s_high := fn_sub(secp_n(), u256_from_be_bytes(sb))
+    shb := u256_to_be_bytes(s_high)
+    i = 0
+    for i < 32 {
+        high_s_sig[32 + i] = shb[i]
+        i++
+    }
+    assert(!secp256k1_pubkey_verify(pub, msg, high_s_sig))
+}

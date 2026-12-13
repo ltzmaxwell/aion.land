@@ -1,0 +1,250 @@
+package log
+
+// 1:1 pure-Aion implementation of gnolang/gno/gno.land/pkg/log
+// (structured logger with console & JSON encoders, level filtering, and deterministic ring sink).
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `log_level_valid`: enforces valid severity in [LEVEL_DEBUG, LEVEL_ERROR]
+// - `log_level_allows`: proves monotone level filtering (msg_lvl >= min_lvl)
+// - `log_ring_cap_valid`: enforces bounded ring buffer capacity [1, MAX_LOG_RING]
+
+const LEVEL_DEBUG i64 = 0
+const LEVEL_INFO  i64 = 1
+const LEVEL_WARN  i64 = 2
+const LEVEL_ERROR i64 = 3
+
+const FORMAT_CONSOLE i64 = 0
+const FORMAT_JSON    i64 = 1
+
+const MAX_LOG_RING i64 = 100000
+
+type LogField struct {
+    key str
+    val str
+}
+
+type LogRecord struct {
+    level   i64
+    ts_sec  i64
+    module  str
+    msg     str
+    fields  []LogField
+}
+
+type Logger struct {
+    min_level i64
+    format    i64
+    module    str
+    max_ring  i64
+    entries   []str
+}
+
+// =========================================================================
+// 1. Formally Verified Level & Ring-Capacity Kernels (nopanic)
+// =========================================================================
+
+func log_level_valid(lvl i64) bool
+    nopanic
+    ensures result ==> (lvl >= LEVEL_DEBUG && lvl <= LEVEL_ERROR)
+    ensures (lvl < LEVEL_DEBUG) ==> !result
+    ensures (lvl > LEVEL_ERROR) ==> !result
+{
+    if lvl < LEVEL_DEBUG {
+        return false
+    }
+    if lvl > LEVEL_ERROR {
+        return false
+    }
+    return true
+}
+
+func log_level_allows(msg_lvl i64, min_lvl i64) bool
+    nopanic
+    requires msg_lvl >= LEVEL_DEBUG && msg_lvl <= LEVEL_ERROR
+    requires min_lvl >= LEVEL_DEBUG && min_lvl <= LEVEL_ERROR
+    ensures result ==> (msg_lvl >= min_lvl)
+    ensures (msg_lvl < min_lvl) ==> !result
+{
+    if msg_lvl < min_lvl {
+        return false
+    }
+    return true
+}
+
+func log_ring_cap_valid(cap i64) bool
+    nopanic
+    ensures result ==> (cap >= 1 && cap <= MAX_LOG_RING)
+    ensures (cap < 1) ==> !result
+    ensures (cap > MAX_LOG_RING) ==> !result
+{
+    if cap < 1 {
+        return false
+    }
+    if cap > MAX_LOG_RING {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 2. Formatting & Logger Implementation
+// =========================================================================
+
+func level_name(lvl i64) str {
+    if lvl == LEVEL_DEBUG { return "DEBUG" }
+    if lvl == LEVEL_INFO  { return "INFO" }
+    if lvl == LEVEL_WARN  { return "WARN" }
+    if lvl == LEVEL_ERROR { return "ERROR" }
+    return "UNKNOWN"
+}
+
+func parse_level(s str) (i64, bool) {
+    if s == "debug" || s == "DEBUG" { return LEVEL_DEBUG, true }
+    if s == "info"  || s == "INFO"  { return LEVEL_INFO, true }
+    if s == "warn"  || s == "WARN" || s == "warning" { return LEVEL_WARN, true }
+    if s == "error" || s == "ERROR" { return LEVEL_ERROR, true }
+    return LEVEL_INFO, false
+}
+
+func json_escape_log(s str) str {
+    var out str = ""
+    var i i64 = 0
+    n := len(s)
+    for i < n {
+        b := str_byte(s, i)
+        if b == 34 {
+            out = out + "\\\""
+        } else if b == 92 {
+            out = out + "\\\\"
+        } else if b == 10 {
+            out = out + "\\n"
+        } else if b == 13 {
+            out = out + "\\r"
+        } else if b == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + str_slice(s, i, i + 1)
+        }
+        i++
+    }
+    return out
+}
+
+func format_console(rec LogRecord) str {
+    var line str = level_name(rec.level) + " ts=" + i64_to_str(rec.ts_sec)
+    if rec.module != "" {
+        line = line + " module=" + rec.module
+    }
+    line = line + " msg=\"" + json_escape_log(rec.msg) + "\""
+    var i i64 = 0
+    for i < len(rec.fields) {
+        f := rec.fields[i]
+        line = line + " " + f.key + "=" + f.val
+        i++
+    }
+    return line
+}
+
+func format_json(rec LogRecord) str {
+    var out str = "{\"level\":\"" + level_name(rec.level) + "\",\"ts\":" + i64_to_str(rec.ts_sec)
+    if rec.module != "" {
+        out = out + ",\"module\":\"" + json_escape_log(rec.module) + "\""
+    }
+    out = out + ",\"msg\":\"" + json_escape_log(rec.msg) + "\""
+    var i i64 = 0
+    for i < len(rec.fields) {
+        f := rec.fields[i]
+        out = out + ",\"" + json_escape_log(f.key) + "\":\"" + json_escape_log(f.val) + "\""
+        i++
+    }
+    out = out + "}"
+    return out
+}
+
+func new_logger(min_level i64, format i64, module str) Ref[Logger] {
+    var ml i64 = min_level
+    if !log_level_valid(ml) {
+        ml = LEVEL_INFO
+    }
+    var fmt i64 = format
+    if fmt != FORMAT_CONSOLE && fmt != FORMAT_JSON {
+        fmt = FORMAT_CONSOLE
+    }
+    return new(Logger{
+        min_level: ml,
+        format: fmt,
+        module: module,
+        max_ring: 1024,
+        entries: make([]str, 0),
+    })
+}
+
+func logger_with_module(lg Ref[Logger], module str) Ref[Logger] {
+    if is_nil(lg) {
+        return new_logger(LEVEL_INFO, FORMAT_CONSOLE, module)
+    }
+    return new(Logger{
+        min_level: lg.min_level,
+        format: lg.format,
+        module: module,
+        max_ring: lg.max_ring,
+        entries: make([]str, 0),
+    })
+}
+
+func logger_emit(mut lg Ref[Logger], lvl i64, ts_sec i64, msg str, fields []LogField) bool {
+    if is_nil(lg) {
+        return false
+    }
+    ml := lg.min_level
+    if lvl < LEVEL_DEBUG || lvl > LEVEL_ERROR {
+        return false
+    }
+    if ml < LEVEL_DEBUG || ml > LEVEL_ERROR {
+        return false
+    }
+    if !log_level_allows(lvl, ml) {
+        return false
+    }
+    rec := LogRecord{level: lvl, ts_sec: ts_sec, module: lg.module, msg: msg, fields: fields}
+    var line str = ""
+    if lg.format == FORMAT_JSON {
+        line = format_json(rec)
+    } else {
+        line = format_console(rec)
+    }
+    if log_ring_cap_valid(lg.max_ring) && len(lg.entries) >= lg.max_ring {
+        var trimmed []str = make([]str, 0)
+        var i i64 = 1
+        for i < len(lg.entries) {
+            push(mut trimmed, lg.entries[i])
+            i++
+        }
+        lg.entries = trimmed
+    }
+    push(mut lg.entries, line)
+    return true
+}
+
+func logger_info(mut lg Ref[Logger], ts_sec i64, msg str, fields []LogField) bool {
+    return logger_emit(mut lg, LEVEL_INFO, ts_sec, msg, fields)
+}
+
+func logger_warn(mut lg Ref[Logger], ts_sec i64, msg str, fields []LogField) bool {
+    return logger_emit(mut lg, LEVEL_WARN, ts_sec, msg, fields)
+}
+
+func logger_error(mut lg Ref[Logger], ts_sec i64, msg str, fields []LogField) bool {
+    return logger_emit(mut lg, LEVEL_ERROR, ts_sec, msg, fields)
+}
+
+func logger_debug(mut lg Ref[Logger], ts_sec i64, msg str, fields []LogField) bool {
+    return logger_emit(mut lg, LEVEL_DEBUG, ts_sec, msg, fields)
+}
+
+func logger_count(lg Ref[Logger]) i64 {
+    if is_nil(lg) {
+        return 0
+    }
+    return len(lg.entries)
+}

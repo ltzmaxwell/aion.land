@@ -1,0 +1,432 @@
+package main
+
+import "std/avl"
+import "std/crypto"
+
+// Phase 3: 4-Validator Tendermint2 BFT2 Chaos Simulation (`aionc sim`)
+// Exercises real Ed25519 signatures, Merkle AVL app_hash commitments, Net P2P
+// message passing under packet drops / latency / partitions, virtual Clock
+// round timeouts, Spawn fibers, and checksummed WAL recovery under torn writes.
+
+func has_bft_quorum(power i64, total i64) bool
+    requires total > 0 && power >= 0 && power <= total
+    ensures  !result || power * 3 > total * 2
+{
+    return power * 3 > total * 2
+}
+
+func wal_frame(h i64, bh str, ah str) str {
+    body := "H=" + i64_to_str(h) + "|BH=" + bh + "|AH=" + ah
+    chk := str_slice(crypto.hash_hex("WAL:" + body), 0, 8)
+    return "AWAL|" + body + "|C=" + chk + "\n"
+}
+
+// Replays a WAL file, returning the highest height with a valid checksummed frame
+// and safely discarding any truncated/corrupted crash tail injected by --crash-wal.
+func wal_recover_valid_frames(raw str) i64 {
+    n := len(raw)
+    var pos i64 = 0
+    var valid i64 = 0
+    for pos < n {
+        var end i64 = pos
+        for end < n && str_byte(raw, end) != 10 {
+            end = end + 1
+        }
+        // Only lines terminated by '\n' can be complete frames; truncated tails lack '\n' or fail checksum.
+        if end < n {
+            line := str_slice(raw, pos, end)
+            if len(line) > 16 && str_slice(line, 0, 5) == "AWAL|" {
+                cpos := str_find(line, "|C=")
+                if cpos > 5 && cpos + 11 == len(line) {
+                    body := str_slice(line, 5, cpos)
+                    got_chk := str_slice(line, cpos + 3, len(line))
+                    want_chk := str_slice(crypto.hash_hex("WAL:" + body), 0, 8)
+                    if got_chk == want_chk {
+                        valid = valid + 1
+                    }
+                }
+            }
+        }
+        pos = end + 1
+    }
+    return valid
+}
+
+// Independent BFT Safety Oracle #1: re-verifies every Ed25519 signature in a committed
+// block's quorum certificate against `pubs` and requires strictly > 2/3 voting power.
+// Never inspects any bug-injection flag.
+func verify_commit_cert_oracle(pubs []str, h i64, round i64, bh str, vote_vids []i64, vote_sigs []str) i64 {
+    var counted []i64 = make([]i64, 4)
+    var verified_power i64 = 0
+    var i i64 = 0
+    for i < len(vote_vids) && i < len(vote_sigs) {
+        vid := vote_vids[i]
+        vsig := vote_sigs[i]
+        if vid >= 0 && vid < 4 && counted[vid] == 0 {
+            vmsg := "PRECOMMIT:" + i64_to_str(h) + ":" + i64_to_str(round) + ":" + bh + ":" + i64_to_str(vid)
+            if crypto.verify_sig(pubs[vid], vmsg, vsig) == 1 {
+                counted[vid] = 1
+                verified_power = verified_power + 10
+            }
+        }
+        i = i + 1
+    }
+    // Independent BFT +2/3 supermajority check (does NOT call protocol's has_bft_quorum).
+    if verified_power >= 0 && verified_power <= 40 && verified_power * 3 > 40 * 2 {
+        return verified_power
+    }
+    return -1 - verified_power
+}
+
+// Independent BFT Safety Oracle #2: extracts the committed `BH|AH` body for height `target_h`
+// from a validator's checksummed WAL (returns "" if missing or corrupted).
+func wal_extract_height_body(raw str, target_h i64) str {
+    n := len(raw)
+    want_prefix := "AWAL|H=" + i64_to_str(target_h) + "|"
+    var pos i64 = 0
+    var found str = ""
+    for pos < n {
+        var end i64 = pos
+        for end < n && str_byte(raw, end) != 10 {
+            end = end + 1
+        }
+        if end < n {
+            line := str_slice(raw, pos, end)
+            if len(line) > 16 && str_slice(line, 0, 5) == "AWAL|" {
+                cpos := str_find(line, "|C=")
+                if cpos > 5 && cpos + 11 == len(line) {
+                    body := str_slice(line, 5, cpos)
+                    got_chk := str_slice(line, cpos + 3, len(line))
+                    want_chk := str_slice(crypto.hash_hex("WAL:" + body), 0, 8)
+                    if got_chk == want_chk && len(line) > len(want_prefix) && str_slice(line, 0, len(want_prefix)) == want_prefix {
+                        found = body
+                    }
+                }
+            }
+        }
+        pos = end + 1
+    }
+    return found
+}
+
+func run_validator(net Net, clk Clock, d Dir, val_id i64, seed str, pubs []str, lfd i64) i64 {
+    var wal_buf str = ""
+    var wal_file str = "wal_v" + i64_to_str(val_id) + ".log"
+    var running i64 = 1
+    for running == 1 {
+        cfd := net.accept_timeout(lfd, 2000)
+        if cfd < 0 {
+            continue
+        }
+        req := net.read(cfd, 2048)
+        if len(req) == 0 {
+            _ = net.close(cfd)
+            continue
+        }
+        if req == "STOP" {
+            _ = net.write(cfd, "BYE")
+            _ = net.close(cfd)
+            _ = net.close(lfd)
+            running = 0
+            continue
+        }
+        // Format: VOTE|<h>|<r>|<prop_idx>|<bh>|<sig>
+        if len(req) > 5 && str_slice(req, 0, 5) == "VOTE|" {
+            rest := str_slice(req, 5, len(req))
+            p1 := str_find(rest, "|")
+            if p1 > 0 {
+                h_str := str_slice(rest, 0, p1)
+                r1 := str_slice(rest, p1 + 1, len(rest))
+                p2 := str_find(r1, "|")
+                if p2 > 0 {
+                    rnd_str := str_slice(r1, 0, p2)
+                    r2 := str_slice(r1, p2 + 1, len(r1))
+                    p3 := str_find(r2, "|")
+                    if p3 > 0 {
+                        pi := str_to_i64(str_slice(r2, 0, p3))
+                        r3 := str_slice(r2, p3 + 1, len(r2))
+                        p4 := str_find(r3, "|")
+                        if p4 > 0 && pi >= 0 && pi < len(pubs) {
+                            bh := str_slice(r3, 0, p4)
+                            psig := str_slice(r3, p4 + 1, len(r3))
+                            prop_msg := "PROP:" + h_str + ":" + rnd_str + ":" + bh
+                            if crypto.verify_sig(pubs[pi], prop_msg, psig) == 1 {
+                                vote_msg := "PRECOMMIT:" + h_str + ":" + rnd_str + ":" + bh + ":" + i64_to_str(val_id)
+                                vsig := crypto.sign_msg(seed, vote_msg)
+                                _ = net.write(cfd, "OK|" + i64_to_str(val_id) + "|" + vsig)
+                            } else {
+                                _ = net.write(cfd, "BADSIG")
+                            }
+                        }
+                    }
+                }
+            }
+            _ = net.close(cfd)
+            continue
+        }
+        // Format: COMMIT|<h>|<bh>|<ah>
+        if len(req) > 7 && str_slice(req, 0, 7) == "COMMIT|" {
+            rest := str_slice(req, 7, len(req))
+            p1 := str_find(rest, "|")
+            if p1 > 0 {
+                h := str_to_i64(str_slice(rest, 0, p1))
+                r1 := str_slice(rest, p1 + 1, len(rest))
+                p2 := str_find(r1, "|")
+                if p2 > 0 {
+                    bh := str_slice(r1, 0, p2)
+                    ah := str_slice(r1, p2 + 1, len(r1))
+                    frame := wal_frame(h, bh, ah)
+                    next_buf := wal_buf + frame
+                    _ = d.write_str(wal_file, next_buf)
+                    // Crash-recovery check: if --crash-wal tore the tail, verify recovery cleanly discards torn tail and rewrite durable copy.
+                    on_disk := d.read_str(wal_file)
+                    valid_cnt := wal_recover_valid_frames(on_disk)
+                    if valid_cnt < h {
+                        // Simulated restart recovered prior valid frames safely; re-persist durable frame.
+                        _ = d.write_str(wal_file, next_buf)
+                    }
+                    wal_buf = next_buf
+                    _ = net.write(cfd, "COMMITTED|" + i64_to_str(h))
+                }
+            }
+            _ = net.close(cfd)
+            continue
+        }
+        _ = net.close(cfd)
+    }
+    _ = clk.now_ms()
+    return 0
+}
+
+func main(os OS) i64 {
+    io := os.io()
+    net := os.net()
+    clk := os.clock()
+    sp := os.spawn()
+    d := os.dir("sim_tm2_wal")
+
+    var inject_skip_quorum i64 = 0
+    var ai i64 = 1
+    for ai < io.args_len() {
+        if io.args_get(ai) == "--inject-bug=skip-quorum" {
+            inject_skip_quorum = 1
+        }
+        ai = ai + 1
+    }
+
+    // 4 deterministic Ed25519 validators (power 10 each, total 40, Byzantine quorum >= 30)
+    var seeds []str = make([]str, 4)
+    seeds[0] = "1111111111111111111111111111111111111111111111111111111111111111"
+    seeds[1] = "2222222222222222222222222222222222222222222222222222222222222222"
+    seeds[2] = "3333333333333333333333333333333333333333333333333333333333333333"
+    seeds[3] = "4444444444444444444444444444444444444444444444444444444444444444"
+
+    var pubs []str = make([]str, 4)
+    var k i64 = 0
+    for k < 4 {
+        pubs[k] = crypto.derive_pubkey(seeds[k])
+        k = k + 1
+    }
+
+    var lfds []i64 = make([]i64, 4)
+    var ports []i64 = make([]i64, 4)
+    var handles []i64 = make([]i64, 4)
+
+    var v i64 = 0
+    for v < 4 {
+        lfds[v] = net.listen(0)
+        ports[v] = net.port(lfds[v])
+        v = v + 1
+    }
+
+    // Spawn 4 concurrent validator fibers
+    p0 := pubs
+    s0 := seeds[0]
+    l0 := lfds[0]
+    handles[0] = sp.run(func() i64 { return run_validator(net, clk, d, 0, s0, p0, l0) })
+    p1 := pubs
+    s1 := seeds[1]
+    l1 := lfds[1]
+    handles[1] = sp.run(func() i64 { return run_validator(net, clk, d, 1, s1, p1, l1) })
+    p2 := pubs
+    s2 := seeds[2]
+    l2 := lfds[2]
+    handles[2] = sp.run(func() i64 { return run_validator(net, clk, d, 2, s2, p2, l2) })
+    p3 := pubs
+    s3 := seeds[3]
+    l3 := lfds[3]
+    handles[3] = sp.run(func() i64 { return run_validator(net, clk, d, 3, s3, p3, l3) })
+
+    var state_root Ref[AvlNode] = nil
+    var prev_hash str = "0000000000000000000000000000000000000000000000000000000000000000"
+    var safety_failed i64 = 0
+
+    // Run 5 heights of BFT2 consensus under simulated network faults
+    var h i64 = 1
+    for h <= 5 && safety_failed == 0 {
+        tx_k := "acct_" + i64_to_str(h)
+        tx_v := "bal_" + i64_to_str(h * 100)
+        next_root := avl.set(state_root, tx_k, tx_v)
+        ah := avl.tree_hash(next_root)
+        bh := crypto.hash_hex("BLOCK:" + i64_to_str(h) + ":" + prev_hash + ":" + ah)
+
+        var committed i64 = 0
+        var round i64 = 0
+        for committed == 0 && round < 40 {
+            prop_idx := (h + round) % 4
+            prop_msg := "PROP:" + i64_to_str(h) + ":" + i64_to_str(round) + ":" + bh
+            psig := crypto.sign_msg(seeds[prop_idx], prop_msg)
+            req := "VOTE|" + i64_to_str(h) + "|" + i64_to_str(round) + "|" + i64_to_str(prop_idx) + "|" + bh + "|" + psig
+
+            var commit_power i64 = 0
+            var seen []i64 = make([]i64, 4)
+            var vote_vids []i64 = make([]i64, 0)
+            var vote_sigs []str = make([]str, 0)
+            var peer i64 = 0
+            for peer < 4 {
+                fd := net.connect("127.0.0.1", ports[peer])
+                if fd >= 0 {
+                    _ = net.write(fd, req)
+                    resp := net.read(fd, 2048)
+                    _ = net.close(fd)
+                    if len(resp) > 3 && str_slice(resp, 0, 3) == "OK|" {
+                        r1 := str_slice(resp, 3, len(resp))
+                        sep := str_find(r1, "|")
+                        if sep > 0 {
+                            vid := str_to_i64(str_slice(r1, 0, sep))
+                            vsig := str_slice(r1, sep + 1, len(r1))
+                            if vid >= 0 && vid < 4 && seen[vid] == 0 {
+                                vmsg := "PRECOMMIT:" + i64_to_str(h) + ":" + i64_to_str(round) + ":" + bh + ":" + i64_to_str(vid)
+                                if crypto.verify_sig(pubs[vid], vmsg, vsig) == 1 {
+                                    seen[vid] = 1
+                                    commit_power = commit_power + 10
+                                    push(mut vote_vids, vid)
+                                    push(mut vote_sigs, vsig)
+                                }
+                            }
+                        }
+                    }
+                }
+                peer = peer + 1
+            }
+
+            // Protocol decision under test: healthy protocol requires +2/3 Byzantine quorum;
+            // `--inject-bug=skip-quorum` genuinely weakens the protocol's commit check (does NOT self-report!).
+            var should_commit i64 = 0
+            if inject_skip_quorum == 1 {
+                if commit_power >= 10 {
+                    should_commit = 1
+                }
+            } else if has_bft_quorum(commit_power, 40) {
+                should_commit = 1
+            }
+
+            if should_commit == 1 {
+                // Persist commit to all validators (with retry on drops)
+                cmsg := "COMMIT|" + i64_to_str(h) + "|" + bh + "|" + ah
+                var p i64 = 0
+                for p < 4 {
+                    var acked i64 = 0
+                    var tries i64 = 0
+                    for acked == 0 && tries < 20 {
+                        cfd := net.connect("127.0.0.1", ports[p])
+                        if cfd >= 0 {
+                            _ = net.write(cfd, cmsg)
+                            cresp := net.read(cfd, 256)
+                            _ = net.close(cfd)
+                            if len(cresp) > 9 && str_slice(cresp, 0, 9) == "COMMITTED" {
+                                acked = 1
+                            }
+                        }
+                        if acked == 0 {
+                            _ = clk.sleep_ms(20)
+                        }
+                        tries = tries + 1
+                    }
+                    p = p + 1
+                }
+                // Independent BFT Safety Oracle: independently re-verifies the Ed25519 commit certificate!
+                oracle_res := verify_commit_cert_oracle(pubs, h, round, bh, vote_vids, vote_sigs)
+                if oracle_res < 0 {
+                    bad_power := -1 - oracle_res
+                    io.println("BFT SAFETY VIOLATION at height " + i64_to_str(h) + " round " + i64_to_str(round) + ": oracle rejected commit certificate with verified power " + i64_to_str(bad_power) + "/40 (< +2/3 quorum)")
+                    safety_failed = 1
+                }
+                state_root = next_root
+                prev_hash = bh
+                committed = 1
+            } else {
+                // Quorum not reached due to packet drops/partition -> advance round and retry!
+                _ = clk.sleep_ms(30)
+                round = round + 1
+            }
+        }
+        if committed == 0 {
+            io.println("BFT LIVENESS VIOLATION: failed to commit height " + i64_to_str(h))
+            safety_failed = 1
+        }
+        h = h + 1
+    }
+
+    // Stop all 4 validator fibers cleanly (retry STOP in case of packet drop!)
+    var s i64 = 0
+    for s < 4 {
+        var stopped i64 = 0
+        var tries i64 = 0
+        for stopped == 0 && tries < 40 {
+            sfd := net.connect("127.0.0.1", ports[s])
+            if sfd < 0 {
+                stopped = 1
+            } else {
+                _ = net.write(sfd, "STOP")
+                sr := net.read(sfd, 64)
+                _ = net.close(sfd)
+                if sr == "BYE" {
+                    stopped = 1
+                }
+            }
+            if stopped == 0 {
+                _ = clk.sleep_ms(20)
+            }
+            tries = tries + 1
+        }
+        _ = sp.join(handles[s])
+        s = s + 1
+    }
+
+    if safety_failed == 1 {
+        return 1
+    }
+
+    // Final WAL durability & cross-validator equivocation oracle: every validator's WAL
+    // must have valid frames on disk and agree on identical (BH, AH) at every height 1..5.
+    var wal_raws []str = make([]str, 4)
+    var w i64 = 0
+    for w < 4 {
+        raw := d.read_str("wal_v" + i64_to_str(w) + ".log")
+        wal_raws[w] = raw
+        vc := wal_recover_valid_frames(raw)
+        if vc < 1 {
+            io.println("WAL RECOVERY VIOLATION on validator " + i64_to_str(w))
+            return 1
+        }
+        w = w + 1
+    }
+    var ch i64 = 1
+    for ch <= 5 {
+        ref_body := wal_extract_height_body(wal_raws[0], ch)
+        var w2 i64 = 1
+        for w2 < 4 {
+            cur_body := wal_extract_height_body(wal_raws[w2], ch)
+            if len(ref_body) > 0 && len(cur_body) > 0 && cur_body != ref_body {
+                io.println("BFT SAFETY VIOLATION: equivocation across validators at height " + i64_to_str(ch))
+                return 1
+            }
+            w2 = w2 + 1
+        }
+        ch = ch + 1
+    }
+
+    io.println("BFT2_SIM_OK height=5 app_hash=" + str_slice(avl.tree_hash(state_root), 0, 16) + " t=" + i64_to_str(clk.now_ms()))
+    return 0
+}

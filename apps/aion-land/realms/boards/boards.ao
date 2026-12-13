@@ -1,0 +1,39 @@
+package boards
+
+import "../bank"
+
+// aion.land realm: r/boards — deterministic discussion board paying posting fees
+// across realm boundaries to `r/bank` with explicit `mut` (`E104_MUT_BOUNDARY`).
+
+func create_post(
+    mut posts Map[str, str],
+    mut balances Map[str, i64],
+    author str,
+    treasury str,
+    id str,
+    body str,
+    fee i64,
+) i64
+    requires fee >= 0
+{
+    ok := bank.transfer(mut balances, author, treasury, fee)
+    if ok == 0 {
+        return 0
+    }
+    map_set(mut posts, id, author + ": " + body)
+    return 1
+}
+
+func render(posts Map[str, str]) str {
+    var out str = "# r/boards\n"
+    ks := map_keys(posts)
+    var i i64 = 0
+    for i < len(ks)
+        invariant i >= 0 && i <= len(ks)
+    {
+        k := ks[i]
+        out = out + "- [" + k + "] " + map_get(posts, k) + "\n"
+        i++
+    }
+    return out
+}

@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+AION_ROOT="${AION_ROOT:-../aion}"
+AIONC="${AIONC:-$AION_ROOT/bin/aionc}"
+STDLIB="${STDLIB:-$AION_ROOT/src/stdlib}"
+CERTS="./bin/.certs"
+mkdir -p "$CERTS"
+
+# Helper: checks a package with --report + --emit-cert, asserts status=proven & unknown=0,
+# verifies clean Tier-2 gnoprove lowering via emit-gno, and runs aionc test asserting 0 leaks.
+verify_pkg() {
+    local pkg_dir="$1"
+    local cert_out="$2"
+    local run_tests="$3"
+    shift 3
+    local dep_flags=("$@")
+
+    echo "--- Verifying $pkg_dir ---"
+    local check_out
+    if [ "${#dep_flags[@]}" -gt 0 ]; then
+        check_out="$("$AIONC" check --report "${dep_flags[@]}" --emit-cert "$cert_out" "$pkg_dir")"
+    else
+        check_out="$("$AIONC" check --report --emit-cert "$cert_out" "$pkg_dir")"
+    fi
+    echo "  check: $check_out"
+    if [[ "$check_out" != *"status=proven"* ]] || [[ "$check_out" != *"unknown=0"* ]]; then
+        echo "FAIL: $pkg_dir did not achieve status=proven unknown=0!" >&2
+        exit 1
+    fi
+
+    if [ "${#dep_flags[@]}" -gt 0 ]; then
+        "$AIONC" emit-gno "${dep_flags[@]}" "$pkg_dir" >/dev/null
+    else
+        "$AIONC" emit-gno "$pkg_dir" >/dev/null
+    fi
+    echo "  emit-gno: OK"
+
+    if [ "$run_tests" = "yes" ]; then
+        local test_out
+        test_out="$("$AIONC" test "$pkg_dir")"
+        echo "  test:  $test_out"
+        if [[ "$test_out" != *"0 leaks"* ]]; then
+            echo "FAIL: $pkg_dir reported memory leaks!" >&2
+            exit 1
+        fi
+    fi
+}
+
+echo "========================================================================="
+echo " Aion.land (1:1 gno.land) Pure-Aion Full Verification Gate (Phases 1-5)"
+echo "========================================================================="
+
+TM2_SDK_DEPS=(
+    --dep-cert "$CERTS/avl.cert.json"
+    --dep-cert "$CERTS/binary.cert.json"
+    --dep-cert "$CERTS/crypto.cert.json"
+    --dep-cert "$CERTS/gnovm.cert.json"
+    --dep-cert "$CERTS/tm2_overflow.cert.json"
+    --dep-cert "$CERTS/tm2_bech32.cert.json"
+    --dep-cert "$CERTS/tm2_amino.cert.json"
+    --dep-cert "$CERTS/tm2_tmhash.cert.json"
+    --dep-cert "$CERTS/tm2_merkle.cert.json"
+    --dep-cert "$CERTS/tm2_crypto.cert.json"
+    --dep-cert "$CERTS/tm2_std.cert.json"
+    --dep-cert "$CERTS/tm2_db.cert.json"
+    --dep-cert "$CERTS/tm2_iavl.cert.json"
+    --dep-cert "$CERTS/tm2_store.cert.json"
+    --dep-cert "$CERTS/tm2_abci.cert.json"
+    --dep-cert "$CERTS/tm2_sdk.cert.json"
+)
+
+TM2_FULL_DEPS=(
+    "${TM2_SDK_DEPS[@]}"
+    --dep-cert "$CERTS/tm2_bitarray.cert.json"
+    --dep-cert "$CERTS/tm2_p2p.cert.json"
+    --dep-cert "$CERTS/tm2_bft_types.cert.json"
+    --dep-cert "$CERTS/tm2_privval.cert.json"
+    --dep-cert "$CERTS/tm2_wal.cert.json"
+    --dep-cert "$CERTS/tm2_blockstore.cert.json"
+    --dep-cert "$CERTS/tm2_mempool.cert.json"
+    --dep-cert "$CERTS/tm2_bft_state.cert.json"
+    --dep-cert "$CERTS/tm2_consensus.cert.json"
+    --dep-cert "$CERTS/tm2_blockchain.cert.json"
+    --dep-cert "$CERTS/tm2_rpc.cert.json"
+)
+
+# -------------------------------------------------------------------------
+# Phase 1: Denom, Logging, Upgrades Ledger & VM SDK (4 packages)
+# -------------------------------------------------------------------------
+verify_pkg packages/aionland/pkg/gnoland/ugnot "$CERTS/al_ugnot.cert.json"    yes
+verify_pkg packages/aionland/pkg/log           "$CERTS/al_log.cert.json"      yes
+verify_pkg packages/aionland/pkg/upgrades      "$CERTS/al_upgrades.cert.json" yes
+verify_pkg packages/aionland/pkg/sdk/vm        "$CERTS/al_sdk_vm.cert.json"   yes \
+    "${TM2_SDK_DEPS[@]}" \
+    --dep-cert "$CERTS/al_ugnot.cert.json"
+
+# -------------------------------------------------------------------------
+# Phase 2: Full GnoLand App, Genesis & Node (1 package)
+# -------------------------------------------------------------------------
+verify_pkg packages/aionland/pkg/gnoland "$CERTS/al_gnoland.cert.json" yes \
+    "${TM2_FULL_DEPS[@]}" \
+    --dep-cert "$CERTS/al_ugnot.cert.json" \
+    --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_sdk_vm.cert.json"
+
+# -------------------------------------------------------------------------
+# Phase 3: GnoClient & KeysCLI (2 packages)
+# -------------------------------------------------------------------------
+verify_pkg packages/aionland/pkg/gnoclient "$CERTS/al_gnoclient.cert.json" yes \
+    "${TM2_FULL_DEPS[@]}" \
+    --dep-cert "$CERTS/al_ugnot.cert.json" \
+    --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_sdk_vm.cert.json" \
+    --dep-cert "$CERTS/al_gnoland.cert.json"
+
+verify_pkg packages/aionland/pkg/keyscli "$CERTS/al_keyscli.cert.json" yes \
+    "${TM2_FULL_DEPS[@]}" \
+    --dep-cert "$CERTS/al_ugnot.cert.json" \
+    --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_sdk_vm.cert.json" \
+    --dep-cert "$CERTS/al_gnoland.cert.json" \
+    --dep-cert "$CERTS/al_gnoclient.cert.json"
+
+# -------------------------------------------------------------------------
+# Phase 4: Full GnoWeb / AionWeb Server Stack (5 packages)
+# -------------------------------------------------------------------------
+verify_pkg packages/aionland/pkg/gnoweb/weburl     "$CERTS/al_gnoweb_weburl.cert.json"     yes
+verify_pkg packages/aionland/pkg/gnoweb/markdown   "$CERTS/al_gnoweb_markdown.cert.json"   yes
+verify_pkg packages/aionland/pkg/gnoweb/components "$CERTS/al_gnoweb_components.cert.json" yes \
+    --dep-cert "$CERTS/al_gnoweb_markdown.cert.json"
+
+verify_pkg packages/aionland/pkg/gnoweb/indexer "$CERTS/al_gnoweb_indexer.cert.json" yes \
+    "${TM2_FULL_DEPS[@]}" \
+    --dep-cert "$CERTS/al_ugnot.cert.json" \
+    --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_sdk_vm.cert.json" \
+    --dep-cert "$CERTS/al_gnoland.cert.json"
+
+verify_pkg packages/aionland/pkg/gnoweb "$CERTS/al_gnoweb.cert.json" yes \
+    "${TM2_FULL_DEPS[@]}" \
+    --dep-cert "$CERTS/al_ugnot.cert.json" \
+    --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_sdk_vm.cert.json" \
+    --dep-cert "$CERTS/al_gnoland.cert.json" \
+    --dep-cert "$CERTS/al_gnoclient.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb_weburl.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb_markdown.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb_components.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb_indexer.cert.json"
+
+# -------------------------------------------------------------------------
+# Phase 5: End-to-End Integration Suite (1 package)
+# -------------------------------------------------------------------------
+verify_pkg packages/aionland/pkg/integration "$CERTS/al_integration.cert.json" yes \
+    "${TM2_FULL_DEPS[@]}" \
+    --dep-cert "$CERTS/al_ugnot.cert.json" \
+    --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_upgrades.cert.json" \
+    --dep-cert "$CERTS/al_sdk_vm.cert.json" \
+    --dep-cert "$CERTS/al_gnoland.cert.json" \
+    --dep-cert "$CERTS/al_gnoclient.cert.json" \
+    --dep-cert "$CERTS/al_keyscli.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb_weburl.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb_markdown.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb_components.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb_indexer.cert.json" \
+    --dep-cert "$CERTS/al_gnoweb.cert.json"
+
+# -------------------------------------------------------------------------
+# CLI Binaries (apps/gnoland, apps/gnokey, apps/gnoweb) Build + Smoke Tests
+# -------------------------------------------------------------------------
+ALL_AL_DEPS=(
+    "${TM2_FULL_DEPS[@]}"
+    --dep-cert "$CERTS/al_ugnot.cert.json"
+    --dep-cert "$CERTS/al_log.cert.json"
+    --dep-cert "$CERTS/al_upgrades.cert.json"
+    --dep-cert "$CERTS/al_sdk_vm.cert.json"
+    --dep-cert "$CERTS/al_gnoland.cert.json"
+    --dep-cert "$CERTS/al_gnoclient.cert.json"
+    --dep-cert "$CERTS/al_keyscli.cert.json"
+    --dep-cert "$CERTS/al_gnoweb_weburl.cert.json"
+    --dep-cert "$CERTS/al_gnoweb_markdown.cert.json"
+    --dep-cert "$CERTS/al_gnoweb_components.cert.json"
+    --dep-cert "$CERTS/al_gnoweb_indexer.cert.json"
+    --dep-cert "$CERTS/al_gnoweb.cert.json"
+)
+
+echo "--- Verifying packages/llm (Verifiable AI Judge Engine) ---"
+"$AIONC" check --strict-caps --emit-cert "$CERTS/nn.cert.json" "$AION_ROOT/packages/nn" >/dev/null
+"$AIONC" check --strict-caps --emit-cert "$CERTS/errors.cert.json" "$STDLIB/errors" >/dev/null
+"$AIONC" check --strict-caps --emit-cert "$CERTS/utf8.cert.json" "$STDLIB/utf8" >/dev/null
+"$AIONC" check --strict-caps --dep-cert "$CERTS/errors.cert.json" --dep-cert "$CERTS/utf8.cert.json" --emit-cert "$CERTS/json.cert.json" "$STDLIB/encoding/json" >/dev/null
+llm_check_out="$("$AIONC" check --strict-caps --report --dep-cert "$CERTS/nn.cert.json" --dep-cert "$CERTS/errors.cert.json" --dep-cert "$CERTS/utf8.cert.json" --dep-cert "$CERTS/json.cert.json" --emit-cert "$CERTS/llm.cert.json" "$AION_ROOT/packages/llm")"
+echo "  check: $llm_check_out"
+if [[ "$llm_check_out" != *"status=proven"* ]] || [[ "$llm_check_out" != *"unknown=0"* ]]; then
+    echo "FAIL: packages/llm did not achieve status=proven unknown=0!" >&2
+    exit 1
+fi
+
+echo "--- Building & Smoke-Testing CLI Binaries (gnoland, gnokey, gnoweb) ---"
+"$AIONC" build "${ALL_AL_DEPS[@]}" \
+    --dep-cert "$CERTS/nn.cert.json" \
+    --dep-cert "$CERTS/errors.cert.json" \
+    --dep-cert "$CERTS/utf8.cert.json" \
+    --dep-cert "$CERTS/json.cert.json" \
+    --dep-cert "$CERTS/llm.cert.json" \
+    -o ./bin/gnoland apps/gnoland/main.ao
+"$AIONC" build "${ALL_AL_DEPS[@]}" -o ./bin/gnokey  apps/gnokey/main.ao
+"$AIONC" build "${ALL_AL_DEPS[@]}" -o ./bin/gnoweb  apps/gnoweb/main.ao
+
+gnoland_out="$(./bin/gnoland start --chain-id aionland-smoke --smoke)"
+echo "  gnoland: $gnoland_out"
+[[ "$gnoland_out" == *"gnoland_smoke_ok"* ]] || { echo "FAIL: gnoland smoke"; exit 1; }
+
+gnokey_out="$(./bin/gnokey addr alice test-seed && ./bin/gnokey cla sign test-seed "Aion CLA v1")"
+echo "  gnokey:  $gnokey_out"
+[[ "$gnokey_out" == *"verified=1"* ]] || { echo "FAIL: gnokey smoke"; exit 1; }
+
+gnoweb_out="$(./bin/gnoweb --chain-id aionland-smoke --smoke)"
+echo "  gnoweb:  $gnoweb_out"
+[[ "$gnoweb_out" == *"gnoweb_smoke_ok home_status=200"* ]] || { echo "FAIL: gnoweb smoke"; exit 1; }
+
+# -------------------------------------------------------------------------
+# Existing packages/aionland Legacy Facade (zero regressions)
+# -------------------------------------------------------------------------
+echo "--- Verifying packages/aionland (existing facade) ---"
+facade_out="$("$AIONC" check --report \
+    --dep-cert "$CERTS/avl.cert.json" \
+    --dep-cert "$CERTS/binary.cert.json" \
+    --dep-cert "$CERTS/crypto.cert.json" \
+    --dep-cert "$CERTS/tm2.cert.json" \
+    --dep-cert "$CERTS/gnovm.cert.json" \
+    --emit-cert "$CERTS/aionland.cert.json" \
+    packages/aionland)"
+echo "  check: $facade_out"
+if [[ "$facade_out" != *"status=proven"* ]] || [[ "$facade_out" != *"unknown=0"* ]]; then
+    echo "FAIL: packages/aionland facade did not achieve status=proven unknown=0!" >&2
+    exit 1
+fi
+
+echo "========================================================================="
+echo "OK: ALL 14 Aion.land packages (13 pkg/* + facade) & 3 CLIs PASSED!"
+echo "========================================================================="

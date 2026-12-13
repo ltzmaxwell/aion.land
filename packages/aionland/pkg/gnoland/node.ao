@@ -1,0 +1,337 @@
+package gnoland
+
+import "../../../tm2/pkg/bft/abci"
+import "../../../tm2/pkg/bft/blockchain"
+import "../../../tm2/pkg/bft/blockstore"
+import "../../../tm2/pkg/bft/consensus"
+import "../../../tm2/pkg/bft/mempool"
+import "../../../tm2/pkg/bft/privval"
+import "../../../tm2/pkg/bft/rpc"
+import "../../../tm2/pkg/bft/state"
+import "../../../tm2/pkg/bft/types"
+import "../../../tm2/pkg/bft/wal"
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/crypto/tmhash"
+import "../../../tm2/pkg/p2p"
+import "../../../tm2/pkg/sdk"
+import "../../../tm2/pkg/std"
+import "../sdk/vm"
+
+// 1:1 pure-Aion implementation of gnolang/gno/gno.land/pkg/gnoland/node_inmemory.go & node_params.go:
+// Full GnoLandNode uniting Tendermint2 BFT2 stack (PrivVal, WAL, BlockStore, State,
+// CListMempool, ConsensusState, P2P Switch, BlockPool, JSON-RPC 2.0) with GnoLandApp (Auth+Bank+Params+GnoVM).
+
+type GnoTxResultEntry struct {
+    hash_hex str
+    height   i64
+    index    i64
+    code     i64
+    log      str
+    data     str
+}
+
+type CommittedBlockRecord struct {
+    height          i64
+    round           i64
+    ts_sec          i64
+    tx_count        i64
+    quorum_cnt      i64
+    app_hash_hex    str
+    block_hash_hex  str
+    prop_wire       str
+    precommits_wire str
+}
+
+type GnoLandNode struct {
+    chain_id         str
+    moniker          str
+    val_pv           PrivKeyEd25519
+    node_key         NodeKey
+    priv_val         Ref[FilePV]
+    wal              Ref[ConsensusWAL]
+    block_store      Ref[BlockStore]
+    mempool          Ref[CListMempool]
+    app              Ref[GnoLandApp]
+    cs               Ref[ConsensusState]
+    p2p_switch       Ref[Switch]
+    block_pool       Ref[BlockPool]
+    rpc_env          Ref[Environment]
+    tx_res_list      []GnoTxResultEntry
+    tx_res_idx       Map[str, i64]
+    last_prop_wire   str
+    committed_blocks []CommittedBlockRecord
+}
+
+// Constructs and initializes a complete GnoLandNode from GenesisDoc + GnoGenesisState.
+func new_gnoland_node(
+    gen_in GenesisDoc,
+    gs GnoGenesisState,
+    opts AppOptions,
+    val_pv PrivKeyEd25519,
+    p2p_nk NodeKey,
+    port i64
+) (Ref[GnoLandNode], ReplayReport, str) {
+    empty_rep := ReplayReport{txs_total: 0, txs_ok: 0, txs_failed: 0, first_err: ""}
+    if !node_port_valid(port) {
+        return nil, empty_rep, "invalid p2p port"
+    }
+    var app Ref[GnoLandApp] = new_gnoland_app(opts)
+    rep, ierr := gnoland_init_chain(mut app, gs)
+    if ierr != "" {
+        return nil, rep, "InitChain failed: " + ierr
+    }
+    var gen GenesisDoc = gen_in
+    gen.app_hash = app.app_hash
+
+    st, gerr := state.make_genesis_state(gen)
+    if gerr != "" {
+        return nil, rep, "MakeGenesisState failed: " + gerr
+    }
+    fpv := privval.new_file_pv(val_pv)
+    cw := wal.new_wal()
+    bs := blockstore.new_block_store()
+    mp := mempool.new_clist_mempool(mempool.default_config(), gen.initial_height)
+    cs := consensus.new_consensus_state(st, fpv, bs, cw)
+    sw := p2p.new_switch(p2p_nk, gen.chain_id, opts.moniker, "127.0.0.1", port, p2p.default_tm2_channels())
+    bp := blockchain.new_block_pool(gen.initial_height)
+    env := rpc.new_environment(gen, st, bs, mp, app.base, sw)
+
+    return new(GnoLandNode{
+        chain_id: gen.chain_id,
+        moniker: opts.moniker,
+        val_pv: val_pv,
+        node_key: p2p_nk,
+        priv_val: fpv,
+        wal: cw,
+        block_store: bs,
+        mempool: mp,
+        app: app,
+        cs: cs,
+        p2p_switch: sw,
+        block_pool: bp,
+        rpc_env: env,
+        tx_res_list: make([]GnoTxResultEntry, 0),
+        tx_res_idx: make(Map[str, i64]),
+        last_prop_wire: "",
+        committed_blocks: make([]CommittedBlockRecord, 0),
+    }), rep, ""
+}
+
+// Convenience 1-validator in-memory GnoLand node for tests, integration & local dev (mirrors node_inmemory.go).
+func new_inmemory_node(chain_id str, gs GnoGenesisState, opts AppOptions) (Ref[GnoLandNode], ReplayReport, str) {
+    val_pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("gnoland-inmem-val-" + chain_id))
+    val_pk := crypto.ed25519_privkey_pubkey(val_pv)
+    var p2p_seed []u8 = make([]u8, 32)
+    p2p_seed[0] = u8(77)
+    p2p_nk := p2p.node_key_from_seed(p2p_seed)
+
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, types.new_validator(val_pk, 10))
+    gen := GenesisDoc{
+        genesis_time_sec: 1700000000,
+        chain_id: chain_id,
+        initial_height: 1,
+        consensus_params: abci.default_consensus_params(),
+        validators: vals,
+        app_hash: make([]u8, 0),
+        app_state_json: "{}",
+    }
+    return new_gnoland_node(gen, gs, opts, val_pv, p2p_nk, 26656)
+}
+
+// Submits a raw signed Tx to CheckTx + Mempool.
+func gnoland_node_submit_tx(mut nd Ref[GnoLandNode], tx_bytes []u8) (ResponseCheckTx, str) {
+    if is_nil(nd) {
+        return ResponseCheckTx{base: abci.response_err(1, "nil node"), gas_wanted: 0, gas_used: 0}, "nil node"
+    }
+    var app Ref[GnoLandApp] = nd.app
+    chk := gnoland_check_tx(mut app, RequestCheckTx{tx: tx_bytes, check_typ: 0})
+    if chk.base.code != 0 {
+        return chk, chk.base.log
+    }
+    var mp Ref[CListMempool] = nd.mempool
+    merr := mempool.mp_check_tx(mut mp, tx_bytes, chk.gas_wanted)
+    if merr != "" {
+        return chk, merr
+    }
+    return chk, ""
+}
+
+// Executes a block's ABCI lifecycle (BeginBlock -> DeliverTx* -> EndBlock -> Commit) on GnoLandApp.
+func gnoland_execute_block_app(mut nd Ref[GnoLandNode], blk Block) ([]ResponseDeliverTx, ResponseEndBlock, []u8, str) {
+    var d_res []ResponseDeliverTx = make([]ResponseDeliverTx, 0)
+    empty_end := ResponseEndBlock{base: abci.response_ok(make([]u8, 0)), validator_updates: make([]ValidatorUpdate, 0)}
+    var app Ref[GnoLandApp] = nd.app
+    bh := types.block_hash(blk)
+    abci_hdr := ABCIHeader{
+        chain_id: blk.header.chain_id,
+        height: blk.header.height,
+        time_sec: blk.header.time_sec,
+        num_txs: blk.header.num_txs,
+        total_txs: blk.header.total_txs,
+        app_hash: blk.header.app_hash,
+        proposer_address: blk.header.proposer_address,
+    }
+    b_resp := gnoland_begin_block(mut app, RequestBeginBlock{hash: bh, header: abci_hdr})
+    if b_resp.base.code != 0 {
+        return d_res, empty_end, make([]u8, 0), b_resp.base.log
+    }
+    var i i64 = 0
+    for i < len(blk.txs) {
+        dr := gnoland_deliver_tx(mut app, RequestDeliverTx{tx: blk.txs[i].data})
+        push(mut d_res, dr)
+        txh := tmhash.sum_hex(blk.txs[i].data)
+        entry := GnoTxResultEntry{
+            hash_hex: txh, height: blk.header.height, index: i,
+            code: dr.base.code, log: dr.base.log, data: bytes_to_str(dr.base.data),
+        }
+        idx := len(nd.tx_res_list)
+        push(mut nd.tx_res_list, entry)
+        map_set(mut nd.tx_res_idx, txh, idx)
+        i++
+    }
+    e_resp := gnoland_end_block(mut app, RequestEndBlock{height: blk.header.height})
+    c_resp := gnoland_commit(mut app)
+    if c_resp.base.code != 0 {
+        return d_res, e_resp, make([]u8, 0), c_resp.base.log
+    }
+    return d_res, e_resp, c_resp.data, ""
+}
+
+// Produces and commits one full BFT2 block with all queued mempool txs through GnoLandApp.
+func gnoland_node_produce_block(mut nd Ref[GnoLandNode], ts_sec i64) (Block, []ResponseDeliverTx, str) {
+    empty_blk := consensus.empty_block_val()
+    if is_nil(nd) {
+        return empty_blk, make([]ResponseDeliverTx, 0), "nil node"
+    }
+    var cs Ref[ConsensusState] = nd.cs
+    var mp Ref[CListMempool] = nd.mempool
+
+    txs := mempool.mp_reap_max_bytes_max_gas(mp, 1048576, 50000000)
+
+    // Full Tendermint2 BFT2 single-validator round: NewRound -> Propose -> Prevote -> Precommit -> FinalizeCommit
+    err_r := consensus.cs_enter_new_round(mut cs, 0)
+    if err_r != "" {
+        return empty_blk, make([]ResponseDeliverTx, 0), err_r
+    }
+    _, blk, _, is_p, perr := consensus.cs_enter_propose(mut cs, 0, txs, ts_sec)
+    if perr != "" || !is_p {
+        return empty_blk, make([]ResponseDeliverTx, 0), "propose failed: " + perr
+    }
+    pv, did_pv, pverr := consensus.cs_enter_prevote(mut cs, 0, ts_sec)
+    if pverr != "" || !did_pv {
+        return empty_blk, make([]ResponseDeliverTx, 0), "prevote failed: " + pverr
+    }
+    _, _, av1 := consensus.cs_add_vote(mut cs, pv)
+    if av1 != "" {
+        return empty_blk, make([]ResponseDeliverTx, 0), av1
+    }
+    pc, did_pc, pcerr := consensus.cs_enter_precommit(mut cs, 0, ts_sec)
+    if pcerr != "" || !did_pc {
+        return empty_blk, make([]ResponseDeliverTx, 0), "precommit failed: " + pcerr
+    }
+    _, _, av2 := consensus.cs_add_vote(mut cs, pc)
+    if av2 != "" {
+        return empty_blk, make([]ResponseDeliverTx, 0), av2
+    }
+
+    // Execute ABCI block lifecycle on GnoLandApp
+    d_res, e_resp, app_hash, eerr := gnoland_execute_block_app(mut nd, blk)
+    if eerr != "" {
+        return blk, d_res, eerr
+    }
+
+    _, _, ferr := consensus.cs_finalize_commit(mut cs, 0, d_res, e_resp.validator_updates, app_hash)
+    if ferr != "" {
+        return blk, d_res, ferr
+    }
+    mempool.mp_update(mut mp, blk.header.height, blk.txs)
+
+    var env Ref[Environment] = nd.rpc_env
+    env.state = cs.state
+    rpc.env_index_block_results(mut env, blk.header.height, blk.txs, d_res, e_resp)
+    return blk, d_res, ""
+}
+
+type BroadcastCommitResult struct {
+    check_tx   ResponseCheckTx
+    deliver_tx ResponseDeliverTx
+    height     i64
+    err        str
+}
+
+// BroadcastTxCommit: CheckTx -> Mempool -> ProduceBlock -> return DeliverTx result!
+func gnoland_broadcast_tx_commit(mut nd Ref[GnoLandNode], tx_bytes []u8, ts_sec i64) BroadcastCommitResult {
+    empty_d := ResponseDeliverTx{base: abci.response_err(1, "not delivered"), gas_wanted: 0, gas_used: 0}
+    chk, err := gnoland_node_submit_tx(mut nd, tx_bytes)
+    if err != "" {
+        return BroadcastCommitResult{check_tx: chk, deliver_tx: empty_d, height: 0, err: err}
+    }
+    blk, dres, berr := gnoland_node_produce_block(mut nd, ts_sec)
+    if berr != "" {
+        return BroadcastCommitResult{check_tx: chk, deliver_tx: empty_d, height: 0, err: berr}
+    }
+    if len(dres) == 0 {
+        return BroadcastCommitResult{check_tx: chk, deliver_tx: empty_d, height: blk.header.height, err: "tx not included in block"}
+    }
+    return BroadcastCommitResult{check_tx: chk, deliver_tx: dres[0], height: blk.header.height, err: ""}
+}
+
+// Full GnoLand JSON-RPC 2.0 Dispatcher (wraps TM2 RPC + GnoLandApp ABCI queries + BroadcastTxCommit).
+func gnoland_rpc_dispatch(mut nd Ref[GnoLandNode], req RPCRequest) RPCResponse {
+    if is_nil(nd) {
+        return rpc.rpc_err(req.id, rpc.JSONRPC_ERR_INTERNAL, "nil GnoLandNode")
+    }
+    if req.method == "abci_query" {
+        var app Ref[GnoLandApp] = nd.app
+        qresp := gnoland_query(mut app, RequestQuery{
+            path: req.path, data: req.data, height: req.height, prove: req.prove,
+        })
+        js := "{\"response\":{\"code\":" + i64_to_str(qresp.base.code) + ",\"log\":\"" + vm.vm_json_escape(qresp.base.log) + "\",\"height\":" + i64_to_str(qresp.height) + ",\"value\":\"" + vm.vm_json_escape(bytes_to_str(qresp.value)) + "\"}}"
+        return rpc.rpc_ok(req.id, js)
+    }
+    if req.method == "broadcast_tx_sync" {
+        chk, err := gnoland_node_submit_tx(mut nd, req.tx_bytes)
+        txh := tmhash.sum_hex(req.tx_bytes)
+        if err != "" {
+            return rpc.rpc_ok(req.id, "{\"code\":" + i64_to_str(chk.base.code) + ",\"log\":\"" + vm.vm_json_escape(err) + "\",\"hash\":\"" + txh + "\"}")
+        }
+        return rpc.rpc_ok(req.id, "{\"code\":0,\"log\":\"\",\"hash\":\"" + txh + "\"}")
+    }
+    if req.method == "broadcast_tx_commit" {
+        bc := gnoland_broadcast_tx_commit(mut nd, req.tx_bytes, 1700000000 + nd.cs.state.last_block_height + 1)
+        txh := tmhash.sum_hex(req.tx_bytes)
+        if bc.err != "" {
+            return rpc.rpc_ok(req.id, "{\"check_tx\":{\"code\":" + i64_to_str(bc.check_tx.base.code) + ",\"log\":\"" + vm.vm_json_escape(bc.err) + "\"},\"deliver_tx\":{\"code\":1,\"log\":\"\"},\"hash\":\"" + txh + "\",\"height\":0}")
+        }
+        js := "{\"check_tx\":{\"code\":" + i64_to_str(bc.check_tx.base.code) + ",\"log\":\"" + vm.vm_json_escape(bc.check_tx.base.log) + "\"},\"deliver_tx\":{\"code\":" + i64_to_str(bc.deliver_tx.base.code) + ",\"log\":\"" + vm.vm_json_escape(bc.deliver_tx.base.log) + "\",\"data\":\"" + vm.vm_json_escape(bytes_to_str(bc.deliver_tx.base.data)) + "\"},\"hash\":\"" + txh + "\",\"height\":" + i64_to_str(bc.height) + "}"
+        return rpc.rpc_ok(req.id, js)
+    }
+    var env Ref[Environment] = nd.rpc_env
+    return rpc.rpc_dispatch(mut env, req)
+}
+
+func gnoland_node_height(nd Ref[GnoLandNode]) i64 {
+    if is_nil(nd) {
+        return 0
+    }
+    return blockstore.bs_height(nd.block_store)
+}
+
+// Helper: builds and Ed25519-signs any multi-message GnoLand Tx (Bank + VM).
+func build_signed_tx(
+    pv PrivKeyEd25519,
+    chain_id str,
+    acc_num i64,
+    seq i64,
+    msgs []MsgData,
+    fee Fee,
+    memo str
+) []u8 {
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    sdoc := sdk.tx_sign_doc_bytes(chain_id, acc_num, seq, fee, msgs, memo)
+    sig, _ := crypto.ed25519_privkey_sign(pv, sdoc)
+    var sigs []Signature = make([]Signature, 0)
+    push(mut sigs, Signature{pub_key: pk, signature: sig})
+    return sdk.encode_tx(Tx{msgs: msgs, fee: fee, signatures: sigs, memo: memo})
+}

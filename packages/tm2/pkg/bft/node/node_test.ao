@@ -1,0 +1,446 @@
+package node
+
+import "../../crypto"
+import "../../crypto/merkle"
+import "../../crypto/tmhash"
+import "../../p2p"
+import "../../sdk"
+import "../../std"
+import "../abci"
+import "../blockchain"
+import "../blockstore"
+import "../consensus"
+import "../rpc"
+import "../types"
+import "../wal"
+
+func make_rpc_req(id str, method str) RPCRequest {
+    return RPCRequest{
+        jsonrpc: "2.0",
+        id: id,
+        method: method,
+        height: 0,
+        min_height: 0,
+        max_height: 0,
+        page: 0,
+        per_page: 0,
+        path: "",
+        data: make([]u8, 0),
+        tx_bytes: make([]u8, 0),
+        hash_hex: "",
+        prove: true,
+    }
+}
+
+type NodeSlot struct {
+    nd Ref[TM2Node]
+}
+
+// Drives one full BFT2 consensus height across a 4-validator cluster (with optional offline proposer fault in round 0!).
+func run_cluster_height(mut nodes []NodeSlot, offline_r0 bool, ts i64) {
+    n := len(nodes)
+    assert(node_cluster_quorum_safe(n, n))
+    var round i64 = 0
+    if offline_r0 {
+        // Round 0: proposer is offline -> remaining 3/4 validators (> 2/3) prevote nil, precommit nil, advance to Round 1!
+        assert(node_cluster_quorum_safe(n, n - 1))
+        var prop_idx i64 = -1
+        var i i64 = 0
+        for i < n {
+            var cs Ref[ConsensusState] = nodes[i].nd.cs
+            assert(consensus.cs_enter_new_round(mut cs, 0) == "")
+            if consensus.cs_is_proposer(cs, 0) {
+                prop_idx = i
+            }
+            i++
+        }
+        assert(prop_idx >= 0)
+        // Non-proposer 3 validators prevote nil (timeoutPropose)
+        var pv_votes []Vote = make([]Vote, 0)
+        i = 0
+        for i < n {
+            if i != prop_idx {
+                var cs Ref[ConsensusState] = nodes[i].nd.cs
+                v, did_sign, err := consensus.cs_enter_prevote(mut cs, 0, ts)
+                assert(err == "" && did_sign)
+                push(mut pv_votes, v)
+            }
+            i++
+        }
+        // Broadcast nil prevotes to all 3 online validators
+        i = 0
+        for i < n {
+            if i != prop_idx {
+                var cs Ref[ConsensusState] = nodes[i].nd.cs
+                var j i64 = 0
+                for j < len(pv_votes) {
+                    _, _, e := consensus.cs_add_vote(mut cs, pv_votes[j])
+                    assert(e == "")
+                    j++
+                }
+            }
+            i++
+        }
+        // Online validators precommit nil
+        var pc_votes []Vote = make([]Vote, 0)
+        i = 0
+        for i < n {
+            if i != prop_idx {
+                var cs Ref[ConsensusState] = nodes[i].nd.cs
+                v, did_sign, err := consensus.cs_enter_precommit(mut cs, 0, ts)
+                assert(err == "" && did_sign)
+                push(mut pc_votes, v)
+            }
+            i++
+        }
+        // Broadcast nil precommits -> ready to move to Round 1
+        i = 0
+        for i < n {
+            if i != prop_idx {
+                var cs Ref[ConsensusState] = nodes[i].nd.cs
+                var j i64 = 0
+                for j < len(pc_votes) {
+                    _, _, e := consensus.cs_add_vote(mut cs, pc_votes[j])
+                    assert(e == "")
+                    j++
+                }
+            }
+            i++
+        }
+        round = 1
+    }
+
+    // Enter target round on all 4 validators
+    var i i64 = 0
+    for i < n {
+        var cs Ref[ConsensusState] = nodes[i].nd.cs
+        assert(consensus.cs_enter_new_round(mut cs, round) == "")
+        i++
+    }
+
+    // Proposer reaps mempool txs and proposes block
+    var got_prop bool = false
+    var prop Proposal = consensus.empty_proposal_val()
+    var blk Block = consensus.empty_block_val()
+    var ps Ref[PartSet] = nil
+    i = 0
+    for i < n {
+        var nd Ref[TM2Node] = nodes[i].nd
+        var cs Ref[ConsensusState] = nd.cs
+        if consensus.cs_is_proposer(cs, round) {
+            txs := node_reap_mempool_txs(nd)
+            p, b, parts, is_p, err := consensus.cs_enter_propose(mut cs, round, txs, ts)
+            assert(err == "" && is_p)
+            prop = p
+            blk = b
+            ps = parts
+            got_prop = true
+        }
+        i++
+    }
+    assert(got_prop)
+
+    // Broadcast Proposal + Block + PartSet to all validators
+    i = 0
+    for i < n {
+        var cs Ref[ConsensusState] = nodes[i].nd.cs
+        if !consensus.cs_is_proposer(cs, round) {
+            assert(consensus.cs_receive_proposal(mut cs, prop, blk, ps) == "")
+        }
+        i++
+    }
+
+    // All 4 validators prevote for the proposed block
+    var prevotes []Vote = make([]Vote, 0)
+    i = 0
+    for i < n {
+        var cs Ref[ConsensusState] = nodes[i].nd.cs
+        v, did_sign, err := consensus.cs_enter_prevote(mut cs, round, ts)
+        assert(err == "" && did_sign)
+        push(mut prevotes, v)
+        i++
+    }
+    i = 0
+    for i < n {
+        var cs Ref[ConsensusState] = nodes[i].nd.cs
+        var j i64 = 0
+        for j < len(prevotes) {
+            _, _, e := consensus.cs_add_vote(mut cs, prevotes[j])
+            assert(e == "")
+            j++
+        }
+        i++
+    }
+
+    // All 4 validators lock & precommit for the block
+    var precommits []Vote = make([]Vote, 0)
+    i = 0
+    for i < n {
+        var cs Ref[ConsensusState] = nodes[i].nd.cs
+        v, did_sign, err := consensus.cs_enter_precommit(mut cs, round, ts)
+        assert(err == "" && did_sign)
+        push(mut precommits, v)
+        i++
+    }
+    i = 0
+    for i < n {
+        var cs Ref[ConsensusState] = nodes[i].nd.cs
+        var j i64 = 0
+        for j < len(precommits) {
+            _, _, e := consensus.cs_add_vote(mut cs, precommits[j])
+            assert(e == "")
+            j++
+        }
+        i++
+    }
+
+    // All 4 validators execute BaseApp ABCI + FinalizeCommit + Mempool update + RPC indexing!
+    i = 0
+    for i < n {
+        var nd Ref[TM2Node] = nodes[i].nd
+        assert(node_finalize_consensus_block(mut nd, blk, round) == "")
+        i++
+    }
+}
+
+func test_full_tm2_5node_bft2_sdk_rpc_fastsync_e2e() {
+    // 1. Generate 4 validator keys + 3 user accounts (Alice, Bob, Charlie)
+    var val_pvs []PrivKeyEd25519 = make([]PrivKeyEd25519, 0)
+    var vals []Validator = make([]Validator, 0)
+    var i i64 = 0
+    for i < 4 {
+        var s []u8 = make([]u8, 32)
+        s[0] = u8(100 + i)
+        pv := crypto.ed25519_gen_privkey_from_secret(s)
+        push(mut val_pvs, pv)
+        push(mut vals, types.new_validator(crypto.ed25519_privkey_pubkey(pv), 10))
+        i++
+    }
+
+    pv_alice := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("alice-e2e-seed-00000000000000001"))
+    pv_bob := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("bob-e2e-seed-0000000000000000002"))
+    pv_charlie := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("charlie-e2e-seed-000000000000003"))
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_alice))
+    bob := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_bob))
+    charlie := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_charlie))
+
+    var init_addrs []Address = make([]Address, 0)
+    push(mut init_addrs, alice)
+    var init_coins []str = make([]str, 0)
+    push(mut init_coins, "1000000ugnot")
+
+    gen := GenesisDoc{
+        genesis_time_sec: 1700000000,
+        chain_id: "gnoland-e2e",
+        initial_height: 1,
+        consensus_params: abci.default_consensus_params(),
+        validators: vals,
+        app_hash: make([]u8, 0),
+        app_state_json: "{}",
+    }
+
+    // 2. Boot 4 full TM2 Validator Nodes
+    var nodes []NodeSlot = make([]NodeSlot, 0)
+    i = 0
+    for i < 4 {
+        var p2p_seed []u8 = make([]u8, 32)
+        p2p_seed[0] = u8(200 + i)
+        nd, err := new_node(gen, init_addrs, init_coins, val_pvs[i], p2p.node_key_from_seed(p2p_seed), "val-" + i64_to_str(i), 26656 + i)
+        assert(err == "")
+        push(mut nodes, NodeSlot{nd: nd})
+        i++
+    }
+
+    // 3. Submit did_sign MsgSend Tx #1 (Alice -> Bob 250_000ugnot, fee 1_000ugnot, seq 0) via RPC broadcast_tx_sync!
+    var cs1 []Coin = make([]Coin, 0)
+    push(mut cs1, Coin{denom: "ugnot", amount: 250000})
+    tx1 := sdk.build_signed_send_tx(pv_alice, "gnoland-e2e", 0, 0, bob, cs1, Fee{gas_wanted: 50000, gas_fee: Coin{denom: "ugnot", amount: 1000}}, "tx1")
+    // Broadcast to all 4 validators' mempools via RPC
+    var tx1_hash str = ""
+    i = 0
+    for i < 4 {
+        var nd Ref[TM2Node] = nodes[i].nd
+        var req RPCRequest = make_rpc_req("bc1", "broadcast_tx_sync")
+        req.tx_bytes = tx1
+        resp := node_rpc(mut nd, req)
+        assert(!resp.has_error && resp.code == 0)
+        tx1_hash = resp.tx_hash_hex
+        i++
+    }
+
+    // Bad-signature tx MUST be rejected by RPC CheckTx!
+    var bad_tx []u8 = make([]u8, len(tx1))
+    var k i64 = 0
+    for k < len(tx1) {
+        bad_tx[k] = tx1[k]
+        k++
+    }
+    bad_tx[len(bad_tx) - 3] = bad_tx[len(bad_tx) - 3] ^ 255
+    var nd0 Ref[TM2Node] = nodes[0].nd
+    var bad_req RPCRequest = make_rpc_req("bad", "broadcast_tx_sync")
+    bad_req.tx_bytes = bad_tx
+    bad_resp := node_rpc(mut nd0, bad_req)
+    assert(!bad_resp.has_error && bad_resp.code != 0)
+
+    // 4. Height 1: Normal BFT2 Consensus committing Tx #1
+    run_cluster_height(mut nodes, false, 1700000001)
+
+    // 5. Submit Tx #2 (Alice -> Charlie 100_000ugnot, fee 1_000ugnot, seq 1) AND
+    //    Overspend Tx #3 (Bob -> Charlie 999_999_999ugnot, fee 0, seq 0 — passes CheckTx Ante, MUST atomically rollback in DeliverTx!)
+    var cs2 []Coin = make([]Coin, 0)
+    push(mut cs2, Coin{denom: "ugnot", amount: 100000})
+    tx2 := sdk.build_signed_send_tx(pv_alice, "gnoland-e2e", 0, 1, charlie, cs2, Fee{gas_wanted: 50000, gas_fee: Coin{denom: "ugnot", amount: 1000}}, "tx2")
+
+    var cs3 []Coin = make([]Coin, 0)
+    push(mut cs3, Coin{denom: "ugnot", amount: 999999999})
+    tx3 := sdk.build_signed_send_tx(pv_bob, "gnoland-e2e", 1, 0, charlie, cs3, Fee{gas_wanted: 50000, gas_fee: Coin{denom: "ugnot", amount: 1000}}, "overspend")
+    tx3_hash := tmhash.sum_hex(tx3)
+
+    i = 0
+    for i < 4 {
+        var nd Ref[TM2Node] = nodes[i].nd
+        var r2 RPCRequest = make_rpc_req("bc2", "broadcast_tx_sync")
+        r2.tx_bytes = tx2
+        assert(node_rpc(mut nd, r2).code == 0)
+        var r3 RPCRequest = make_rpc_req("bc3", "broadcast_tx_sync")
+        r3.tx_bytes = tx3
+        assert(node_rpc(mut nd, r3).code == 0)
+        i++
+    }
+
+    // 6. Height 2: Normal BFT2 Consensus committing Tx #2 (ok) + Tx #3 (atomic rollback!)
+    run_cluster_height(mut nodes, false, 1700000002)
+
+    // 7. Height 3: OFFLINE PROPOSER FAULT -> Round-0 nil timeout -> Round-1 recovery!
+    run_cluster_height(mut nodes, true, 1700000003)
+
+    // 8. Height 4: Normal BFT2 Consensus (provides Height 4 LastCommit sealing Height 3!)
+    run_cluster_height(mut nodes, false, 1700000004)
+
+    // 9. Verify ALL 4 validators agree byte-for-byte on Height=4 & AppHash & WAL EndHeight records!
+    expected_app_hash := node_app_hash(nodes[0].nd)
+    assert(len(expected_app_hash) == 32)
+    i = 0
+    for i < 4 {
+        assert(node_height(nodes[i].nd) == 4)
+        assert(crypto.bytes_eq_ct(node_app_hash(nodes[i].nd), expected_app_hash))
+        _, w_ok := wal.wal_search_for_end_height(nodes[i].nd.wal, 4)
+        assert(w_ok)
+        i++
+    }
+
+    // 10. Verify RPC queries (status, tx index, verified IAVL+ Merkle proofs for Alice/Bob/Charlie)!
+    var q_tx1 RPCRequest = make_rpc_req("tx1", "tx")
+    q_tx1.hash_hex = tx1_hash
+    r_tx1 := node_rpc(mut nd0, q_tx1)
+    assert(!r_tx1.has_error && r_tx1.height == 1 && r_tx1.code == 0)
+
+    var q_tx3 RPCRequest = make_rpc_req("tx3", "tx")
+    q_tx3.hash_hex = tx3_hash
+    r_tx3 := node_rpc(mut nd0, q_tx3)
+    assert(!r_tx3.has_error && r_tx3.height == 2 && r_tx3.code != 0) // overspend failed & rolled back!
+
+    // IAVL+ Merkle-proved balances on Validator 0:
+    // Alice = 1_000_000 - 250_000 - 1_000 - 100_000 - 1_000 = 648_000
+    // Bob   = 250_000 (unchanged after overspend rollback!)
+    // Charlie = 100_000
+    var qa RPCRequest = make_rpc_req("qa", "abci_query")
+    qa.path = "auth"
+    qa.data = sdk.auth_acct_key(alice)
+    ra := node_rpc(mut nd0, qa)
+    assert(!ra.has_error && ra.code == 0 && ra.proof_ok)
+    acc_a, ea := sdk.decode_account(ra.value)
+    assert(ea == "" && std.coins_amount_of(acc_a.coins, "ugnot") == 648000 && acc_a.sequence == 2)
+
+    var qb RPCRequest = make_rpc_req("qb", "abci_query")
+    qb.path = "auth"
+    qb.data = sdk.auth_acct_key(bob)
+    rb := node_rpc(mut nd0, qb)
+    assert(!rb.has_error && rb.code == 0 && rb.proof_ok)
+    acc_b, eb := sdk.decode_account(rb.value)
+    assert(eb == "" && std.coins_amount_of(acc_b.coins, "ugnot") == 250000 && acc_b.sequence == 0)
+
+    var qc RPCRequest = make_rpc_req("qc", "abci_query")
+    qc.path = "auth"
+    qc.data = sdk.auth_acct_key(charlie)
+    rc := node_rpc(mut nd0, qc)
+    assert(!rc.has_error && rc.code == 0 && rc.proof_ok)
+    acc_c, ec := sdk.decode_account(rc.value)
+    assert(ec == "" && std.coins_amount_of(acc_c.coins, "ugnot") == 100000)
+
+    // 11. Boot 5th Catching-Up Full Node (`sync-node`) at Genesis & Fast-Sync Blocks 1..4 over Encrypted P2P!
+    var sync_val_seed []u8 = make([]u8, 32)
+    sync_val_seed[0] = 250
+    var sync_p2p_seed []u8 = make([]u8, 32)
+    sync_p2p_seed[0] = 251
+    nd_sync0, serr := new_node(gen, init_addrs, init_coins, crypto.ed25519_gen_privkey_from_secret(sync_val_seed), p2p.node_key_from_seed(sync_p2p_seed), "sync-node", 26699)
+    assert(serr == "")
+    var nd_sync Ref[TM2Node] = nd_sync0
+
+    // Encrypted STS SecretConnection + MConnection handshake between sync-node and val-0!
+    var eph_s []u8 = make([]u8, 32)
+    var eph_v []u8 = make([]u8, 32)
+    eph_s[0] = 31
+    eph_v[0] = 47
+    var sw_sync Ref[Switch] = nd_sync.p2p_switch
+    var sw_v0 Ref[Switch] = nd0.p2p_switch
+    assert(p2p.switch_connect_peers(mut sw_sync, eph_s, mut sw_v0, eph_v) == "")
+
+    // StatusRequest -> StatusResponse (val-0 reports height 4)
+    sreq := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_REQUEST, height: 0, block: blockchain.empty_block()})
+    assert(p2p.switch_send_to_peer(mut sw_sync, mut sw_v0, p2p.CH_BLOCKCHAIN, sreq) == "")
+    ev_sr, _ := p2p.switch_pop_inbox(mut sw_v0)
+    sresp_b, has_sr, sr_err := blockchain.reactor_handle_request(nd0.block_store, ev_sr.msg)
+    assert(sr_err == "" && has_sr)
+    assert(p2p.switch_send_to_peer(mut sw_v0, mut sw_sync, p2p.CH_BLOCKCHAIN, sresp_b) == "")
+    ev_sresp, _ := p2p.switch_pop_inbox(mut sw_sync)
+    swm, _ := blockchain.decode_bc_msg(ev_sresp.msg)
+    assert(swm.kind == blockchain.BC_MSG_STATUS_RESPONSE && swm.height == 4)
+
+    var bp Ref[BlockPool] = nd_sync.block_pool
+    blockchain.bp_set_peer_height(mut bp, ev_sresp.from_id, swm.height)
+    reqs := blockchain.bp_make_requests(mut bp)
+    assert(len(reqs) == 4)
+
+    // Download blocks 1..4 over encrypted P2P CH_BLOCKCHAIN
+    i = 0
+    for i < len(reqs) {
+        rq_b := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: reqs[i].height, block: blockchain.empty_block()})
+        assert(p2p.switch_send_to_peer(mut sw_sync, mut sw_v0, p2p.CH_BLOCKCHAIN, rq_b) == "")
+        ev_rq, _ := p2p.switch_pop_inbox(mut sw_v0)
+        rb_bytes, has_rb, rb_err := blockchain.reactor_handle_request(nd0.block_store, ev_rq.msg)
+        assert(rb_err == "" && has_rb)
+        assert(p2p.switch_send_to_peer(mut sw_v0, mut sw_sync, p2p.CH_BLOCKCHAIN, rb_bytes) == "")
+        ev_rb, _ := p2p.switch_pop_inbox(mut sw_sync)
+        bwm, bde := blockchain.decode_bc_msg(ev_rb.msg)
+        assert(bde == "" && bwm.kind == blockchain.BC_MSG_BLOCK_RESPONSE)
+        assert(blockchain.bp_add_block(mut bp, ev_rb.from_id, bwm.block) == "")
+        i++
+    }
+
+    // Verify & replay blocks 1..3 via PeekTwoBlocks (commit = block(H+1).last_commit) + block 4 via seen_commit!
+    var sh i64 = 1
+    for sh <= 3 {
+        first, second, _, ok2 := blockchain.bp_peek_two_blocks(bp)
+        assert(ok2)
+        assert(node_apply_fast_sync_block(mut nd_sync, first, second.last_commit) == "")
+        assert(blockchain.bp_pop_request(mut bp) == "")
+        sh++
+    }
+    b4, _, ok4 := blockchain.bp_peek_first(bp)
+    assert(ok4)
+    cm4, has_cm4 := blockstore.bs_load_seen_commit(nd0.block_store, 4)
+    assert(has_cm4)
+    assert(node_apply_fast_sync_block(mut nd_sync, b4, cm4) == "")
+    assert(blockchain.bp_pop_request(mut bp) == "")
+
+    // 12. ULTIMATE CONVERGENCE CHECK: 5th fast-synced node has BYTE-FOR-BYTE IDENTICAL Height & IAVL+ AppHash!
+    assert(node_height(nd_sync) == 4)
+    assert(crypto.bytes_eq_ct(node_app_hash(nd_sync), expected_app_hash))
+
+    // And sync-node serves independently verified IAVL+ Merkle proofs via RPC!
+    ra_sync := node_rpc(mut nd_sync, qa)
+    assert(!ra_sync.has_error && ra_sync.code == 0 && ra_sync.proof_ok)
+    acc_as, _ := sdk.decode_account(ra_sync.value)
+    assert(std.coins_amount_of(acc_as.coins, "ugnot") == 648000)
+}

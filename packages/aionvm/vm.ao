@@ -1,0 +1,849 @@
+package aionvm
+
+import "std/avl"
+
+// Certified deterministic GnoVM-class smart-contract VM written in pure Aion:
+// - Lexer + recursive-descent AST/token evaluator with deterministic gas metering
+// - Persistent realm `state` variables & `sget`/`sset` backed by Merkle `std/avl`
+// - Atomic O(1) persistent AVL rollback on Out-Of-Gas or runtime error
+// - Dynamic realm deployment (`deploy_realm`), calls (`call_realm`), `Render(path)` (`query_render`),
+//   and cryptographic Merkle AVL inclusion proofs (`prove_key`).
+
+type VmTok struct {
+    kind i64
+    text str
+    ival i64
+}
+
+type VmFunc struct {
+    name       str
+    params     []str
+    body_start i64
+    body_end   i64
+}
+
+type VmVal struct {
+    is_str i64
+    iv     i64
+    sv     str
+}
+
+type Machine struct {
+    store  Ref[AvlNode]
+    realms []str
+}
+
+type VmCtx struct {
+    toks       []VmTok
+    pos        i64
+    funcs      []VmFunc
+    state_vars Map[str, i64]
+    locals     Map[str, str]
+    store      Ref[AvlNode]
+    pkg        str
+    caller     str
+    gas_used   i64
+    gas_limit  i64
+    returned   i64
+    ret_val    VmVal
+    err        str
+}
+
+// Token kinds:
+// 0=EOF 1=IDENT 2=INT 3=STR 4=( 5=) 6={ 7=} 8=, 9== 10=+ 11=- 12=* 13=/ 14=%
+// 15=== 16=!= 17=< 18=<= 19=> 20=>= 21=;
+
+func val_int(n i64) VmVal {
+    return VmVal{is_str: 0, iv: n, sv: ""}
+}
+
+func val_str(s str) VmVal {
+    return VmVal{is_str: 1, iv: 0, sv: s}
+}
+
+func val_to_str(v VmVal) str {
+    if v.is_str == 1 {
+        return v.sv
+    }
+    return i64_to_str(v.iv)
+}
+
+func val_is_true(v VmVal) i64 {
+    if v.is_str == 1 {
+        if len(v.sv) > 0 {
+            return 1
+        }
+        return 0
+    }
+    if v.iv != 0 {
+        return 1
+    }
+    return 0
+}
+
+func encode_local(v VmVal) str {
+    if v.is_str == 1 {
+        return "s:" + v.sv
+    }
+    return "i:" + i64_to_str(v.iv)
+}
+
+func decode_local(raw str) VmVal {
+    if len(raw) >= 2 && raw[0] == 105 && raw[1] == 58 {
+        return val_int(str_to_i64(raw[2:]))
+    }
+    if len(raw) >= 2 && raw[0] == 115 && raw[1] == 58 {
+        return val_str(raw[2:])
+    }
+    return val_str(raw)
+}
+
+func is_alpha(ch i64) i64 {
+    if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 {
+        return 1
+    }
+    return 0
+}
+
+func is_digit(ch i64) i64 {
+    if ch >= 48 && ch <= 57 {
+        return 1
+    }
+    return 0
+}
+
+func is_int_str(s str) i64 {
+    if len(s) == 0 {
+        return 0
+    }
+    var i i64 = 0
+    if s[0] == 45 {
+        if len(s) == 1 {
+            return 0
+        }
+        i = 1
+    }
+    for i < len(s) {
+        if is_digit(s[i]) == 0 {
+            return 0
+        }
+        i++
+    }
+    return 1
+}
+
+func tokenize(src str) []VmTok {
+    var out []VmTok = make([]VmTok, 0)
+    var i i64 = 0
+    n := len(src)
+    for i < n {
+        ch := src[i]
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            i++
+            continue
+        }
+        if ch == 47 && i + 1 < n && src[i + 1] == 47 {
+            i = i + 2
+            for i < n && src[i] != 10 {
+                i++
+            }
+            continue
+        }
+        if is_alpha(ch) == 1 {
+            start := i
+            for i < n && (is_alpha(src[i]) == 1 || is_digit(src[i]) == 1) {
+                i++
+            }
+            push(mut out, VmTok{kind: 1, text: src[start:i], ival: 0})
+            continue
+        }
+        if is_digit(ch) == 1 {
+            start := i
+            for i < n && is_digit(src[i]) == 1 {
+                i++
+            }
+            s := src[start:i]
+            push(mut out, VmTok{kind: 2, text: s, ival: str_to_i64(s)})
+            continue
+        }
+        if ch == 34 {
+            i++
+            var buf str = ""
+            for i < n && src[i] != 34 {
+                if src[i] == 92 && i + 1 < n {
+                    nxt := src[i + 1]
+                    if nxt == 110 {
+                        buf = buf + "\n"
+                    } else if nxt == 34 {
+                        buf = buf + "\""
+                    } else if nxt == 92 {
+                        buf = buf + "\\"
+                    } else {
+                        buf = buf + src[i + 1:i + 2]
+                    }
+                    i = i + 2
+                } else {
+                    buf = buf + src[i:i + 1]
+                    i++
+                }
+            }
+            if i < n {
+                i++
+            }
+            push(mut out, VmTok{kind: 3, text: buf, ival: 0})
+            continue
+        }
+        if ch == 61 && i + 1 < n && src[i + 1] == 61 {
+            push(mut out, VmTok{kind: 15, text: "==", ival: 0})
+            i = i + 2
+            continue
+        }
+        if ch == 33 && i + 1 < n && src[i + 1] == 61 {
+            push(mut out, VmTok{kind: 16, text: "!=", ival: 0})
+            i = i + 2
+            continue
+        }
+        if ch == 60 && i + 1 < n && src[i + 1] == 61 {
+            push(mut out, VmTok{kind: 18, text: "<=", ival: 0})
+            i = i + 2
+            continue
+        }
+        if ch == 62 && i + 1 < n && src[i + 1] == 61 {
+            push(mut out, VmTok{kind: 20, text: ">=", ival: 0})
+            i = i + 2
+            continue
+        }
+        if ch == 40 {
+            push(mut out, VmTok{kind: 4, text: "(", ival: 0})
+        } else if ch == 41 {
+            push(mut out, VmTok{kind: 5, text: ")", ival: 0})
+        } else if ch == 123 {
+            push(mut out, VmTok{kind: 6, text: "{", ival: 0})
+        } else if ch == 125 {
+            push(mut out, VmTok{kind: 7, text: "}", ival: 0})
+        } else if ch == 44 {
+            push(mut out, VmTok{kind: 8, text: ",", ival: 0})
+        } else if ch == 61 {
+            push(mut out, VmTok{kind: 9, text: "=", ival: 0})
+        } else if ch == 43 {
+            push(mut out, VmTok{kind: 10, text: "+", ival: 0})
+        } else if ch == 45 {
+            push(mut out, VmTok{kind: 11, text: "-", ival: 0})
+        } else if ch == 42 {
+            push(mut out, VmTok{kind: 12, text: "*", ival: 0})
+        } else if ch == 47 {
+            push(mut out, VmTok{kind: 13, text: "/", ival: 0})
+        } else if ch == 37 {
+            push(mut out, VmTok{kind: 14, text: "%", ival: 0})
+        } else if ch == 60 {
+            push(mut out, VmTok{kind: 17, text: "<", ival: 0})
+        } else if ch == 62 {
+            push(mut out, VmTok{kind: 19, text: ">", ival: 0})
+        } else if ch == 59 {
+            push(mut out, VmTok{kind: 21, text: ";", ival: 0})
+        }
+        i++
+    }
+    push(mut out, VmTok{kind: 0, text: "", ival: 0})
+    return out
+}
+
+func charge_gas(mut ctx Ref[VmCtx], cost i64) i64 {
+    ctx.gas_used = ctx.gas_used + cost
+    if ctx.gas_used > ctx.gas_limit {
+        if len(ctx.err) == 0 {
+            ctx.err = "out of gas"
+        }
+        return 0
+    }
+    return 1
+}
+
+func peek_tok(ctx Ref[VmCtx]) VmTok {
+    if ctx.pos >= len(ctx.toks) {
+        return VmTok{kind: 0, text: "", ival: 0}
+    }
+    return ctx.toks[ctx.pos]
+}
+
+func peek_at(ctx Ref[VmCtx], off i64) VmTok {
+    idx := ctx.pos + off
+    if idx < 0 || idx >= len(ctx.toks) {
+        return VmTok{kind: 0, text: "", ival: 0}
+    }
+    return ctx.toks[idx]
+}
+
+func next_tok(mut ctx Ref[VmCtx]) VmTok {
+    t := peek_tok(ctx)
+    if ctx.pos < len(ctx.toks) - 1 {
+        ctx.pos = ctx.pos + 1
+    }
+    return t
+}
+
+func read_var(mut ctx Ref[VmCtx], name str) VmVal {
+    if map_has(ctx.locals, name) == 1 {
+        return decode_local(map_get(ctx.locals, name))
+    }
+    if map_has(ctx.state_vars, name) == 1 {
+        if charge_gas(mut ctx, 10) == 0 {
+            return val_int(0)
+        }
+        raw, ok := avl.get(ctx.store, ctx.pkg + "/" + name)
+        if ok == 0 {
+            return val_int(0)
+        }
+        if is_int_str(raw) == 1 {
+            return val_int(str_to_i64(raw))
+        }
+        return val_str(raw)
+    }
+    return val_int(0)
+}
+
+func write_var(mut ctx Ref[VmCtx], name str, v VmVal, is_local i64) i64 {
+    if is_local == 1 || map_has(ctx.locals, name) == 1 {
+        map_set(mut ctx.locals, name, encode_local(v))
+        return 1
+    }
+    if map_has(ctx.state_vars, name) == 1 {
+        if charge_gas(mut ctx, 25) == 0 {
+            return 0
+        }
+        ctx.store = avl.set(ctx.store, ctx.pkg + "/" + name, val_to_str(v))
+        return 1
+    }
+    map_set(mut ctx.locals, name, encode_local(v))
+    return 1
+}
+
+func find_func(ctx Ref[VmCtx], name str) i64 {
+    var i i64 = 0
+    for i < len(ctx.funcs) {
+        if ctx.funcs[i].name == name {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+func eval_primary(mut ctx Ref[VmCtx]) VmVal {
+    if len(ctx.err) > 0 {
+        return val_int(0)
+    }
+    if charge_gas(mut ctx, 1) == 0 {
+        return val_int(0)
+    }
+    t := peek_tok(ctx)
+    if t.kind == 2 {
+        next_tok(mut ctx)
+        return val_int(t.ival)
+    }
+    if t.kind == 3 {
+        next_tok(mut ctx)
+        return val_str(t.text)
+    }
+    if t.kind == 11 {
+        next_tok(mut ctx)
+        v := eval_primary(mut ctx)
+        return val_int(-v.iv)
+    }
+    if t.kind == 4 {
+        next_tok(mut ctx)
+        v := eval_expr(mut ctx)
+        if peek_tok(ctx).kind == 5 {
+            next_tok(mut ctx)
+        }
+        return v
+    }
+    if t.kind == 1 {
+        next_tok(mut ctx)
+        // Function call
+        if peek_tok(ctx).kind == 4 {
+            next_tok(mut ctx)
+            var args []VmVal = make([]VmVal, 0)
+            for peek_tok(ctx).kind != 5 && peek_tok(ctx).kind != 0 && len(ctx.err) == 0 {
+                push(mut args, eval_expr(mut ctx))
+                if peek_tok(ctx).kind == 8 {
+                    next_tok(mut ctx)
+                }
+            }
+            if peek_tok(ctx).kind == 5 {
+                next_tok(mut ctx)
+            }
+            if len(ctx.err) > 0 {
+                return val_int(0)
+            }
+            if t.text == "str" && len(args) == 1 {
+                return val_str(val_to_str(args[0]))
+            }
+            if t.text == "int" && len(args) == 1 {
+                a0 := args[0]
+                if a0.is_str == 1 {
+                    return val_int(str_to_i64(a0.sv))
+                }
+                return val_int(a0.iv)
+            }
+            if t.text == "len" && len(args) == 1 {
+                return val_int(len(val_to_str(args[0])))
+            }
+            if t.text == "caller" {
+                return val_str(ctx.caller)
+            }
+            if t.text == "sget" && len(args) == 1 {
+                if charge_gas(mut ctx, 10) == 0 {
+                    return val_str("")
+                }
+                k := val_to_str(args[0])
+                raw, ok := avl.get(ctx.store, ctx.pkg + "/kv/" + k)
+                if ok == 0 {
+                    return val_str("")
+                }
+                return val_str(raw)
+            }
+            if t.text == "sset" && len(args) == 2 {
+                if charge_gas(mut ctx, 25) == 0 {
+                    return val_int(0)
+                }
+                k := val_to_str(args[0])
+                v := val_to_str(args[1])
+                ctx.store = avl.set(ctx.store, ctx.pkg + "/kv/" + k, v)
+                return val_int(1)
+            }
+            // Intra-realm user function call
+            fidx := find_func(ctx, t.text)
+            if fidx < 0 {
+                ctx.err = "unknown function: " + t.text
+                return val_int(0)
+            }
+            return call_vm_func(mut ctx, fidx, args)
+        }
+        return read_var(mut ctx, t.text)
+    }
+    return val_int(0)
+}
+
+func eval_mul(mut ctx Ref[VmCtx]) VmVal {
+    var left VmVal = eval_primary(mut ctx)
+    for len(ctx.err) == 0 {
+        k := peek_tok(ctx).kind
+        if k != 12 && k != 13 && k != 14 {
+            break
+        }
+        next_tok(mut ctx)
+        right := eval_primary(mut ctx)
+        if k == 12 {
+            left = val_int(left.iv * right.iv)
+        } else if k == 13 {
+            if right.iv == 0 {
+                ctx.err = "division by zero"
+                return val_int(0)
+            }
+            left = val_int(left.iv / right.iv)
+        } else {
+            if right.iv == 0 {
+                ctx.err = "modulo by zero"
+                return val_int(0)
+            }
+            left = val_int(left.iv % right.iv)
+        }
+    }
+    return left
+}
+
+func eval_add(mut ctx Ref[VmCtx]) VmVal {
+    var left VmVal = eval_mul(mut ctx)
+    for len(ctx.err) == 0 {
+        k := peek_tok(ctx).kind
+        if k != 10 && k != 11 {
+            break
+        }
+        next_tok(mut ctx)
+        right := eval_mul(mut ctx)
+        if k == 10 {
+            if left.is_str == 1 || right.is_str == 1 {
+                left = val_str(val_to_str(left) + val_to_str(right))
+            } else {
+                left = val_int(left.iv + right.iv)
+            }
+        } else {
+            left = val_int(left.iv - right.iv)
+        }
+    }
+    return left
+}
+
+func eval_expr(mut ctx Ref[VmCtx]) VmVal {
+    var left VmVal = eval_add(mut ctx)
+    if len(ctx.err) > 0 {
+        return val_int(0)
+    }
+    k := peek_tok(ctx).kind
+    if k >= 15 && k <= 20 {
+        next_tok(mut ctx)
+        right := eval_add(mut ctx)
+        var res i64 = 0
+        if k == 15 {
+            if left.is_str == 1 || right.is_str == 1 {
+                if val_to_str(left) == val_to_str(right) {
+                    res = 1
+                }
+            } else if left.iv == right.iv {
+                res = 1
+            }
+        } else if k == 16 {
+            if left.is_str == 1 || right.is_str == 1 {
+                if val_to_str(left) != val_to_str(right) {
+                    res = 1
+                }
+            } else if left.iv != right.iv {
+                res = 1
+            }
+        } else if k == 17 {
+            if left.iv < right.iv {
+                res = 1
+            }
+        } else if k == 18 {
+            if left.iv <= right.iv {
+                res = 1
+            }
+        } else if k == 19 {
+            if left.iv > right.iv {
+                res = 1
+            }
+        } else if k == 20 {
+            if left.iv >= right.iv {
+                res = 1
+            }
+        }
+        return val_int(res)
+    }
+    return left
+}
+
+func skip_brace_block(mut ctx Ref[VmCtx]) i64 {
+    if peek_tok(ctx).kind != 6 {
+        return 0
+    }
+    next_tok(mut ctx)
+    var depth i64 = 1
+    for depth > 0 && peek_tok(ctx).kind != 0 {
+        t := next_tok(mut ctx)
+        if t.kind == 6 {
+            depth++
+        } else if t.kind == 7 {
+            depth--
+        }
+    }
+    return 1
+}
+
+func exec_block(mut ctx Ref[VmCtx], end_pos i64) i64 {
+    for ctx.pos < end_pos && len(ctx.err) == 0 && ctx.returned == 0 {
+        t := peek_tok(ctx)
+        if t.kind == 0 || t.kind == 7 {
+            break
+        }
+        if t.kind == 21 {
+            next_tok(mut ctx)
+            continue
+        }
+        if charge_gas(mut ctx, 1) == 0 {
+            return 0
+        }
+        if t.kind == 1 && t.text == "let" {
+            next_tok(mut ctx)
+            nm := next_tok(mut ctx).text
+            if peek_tok(ctx).kind == 9 {
+                next_tok(mut ctx)
+            }
+            v := eval_expr(mut ctx)
+            write_var(mut ctx, nm, v, 1)
+            continue
+        }
+        if t.kind == 1 && t.text == "return" {
+            next_tok(mut ctx)
+            ctx.ret_val = eval_expr(mut ctx)
+            ctx.returned = 1
+            return 1
+        }
+        if t.kind == 1 && t.text == "if" {
+            next_tok(mut ctx)
+            cond := eval_expr(mut ctx)
+            if val_is_true(cond) == 1 {
+                if peek_tok(ctx).kind == 6 {
+                    next_tok(mut ctx)
+                    exec_block(mut ctx, end_pos)
+                    if peek_tok(ctx).kind == 7 {
+                        next_tok(mut ctx)
+                    }
+                }
+                if peek_tok(ctx).kind == 1 && peek_tok(ctx).text == "else" {
+                    next_tok(mut ctx)
+                    skip_brace_block(mut ctx)
+                }
+            } else {
+                skip_brace_block(mut ctx)
+                if peek_tok(ctx).kind == 1 && peek_tok(ctx).text == "else" {
+                    next_tok(mut ctx)
+                    if peek_tok(ctx).kind == 6 {
+                        next_tok(mut ctx)
+                        exec_block(mut ctx, end_pos)
+                        if peek_tok(ctx).kind == 7 {
+                            next_tok(mut ctx)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if t.kind == 1 && t.text == "for" {
+            next_tok(mut ctx)
+            cond_pos := ctx.pos
+            for len(ctx.err) == 0 && ctx.returned == 0 {
+                ctx.pos = cond_pos
+                if charge_gas(mut ctx, 1) == 0 {
+                    return 0
+                }
+                cond := eval_expr(mut ctx)
+                if val_is_true(cond) == 0 {
+                    skip_brace_block(mut ctx)
+                    break
+                }
+                if peek_tok(ctx).kind == 6 {
+                    next_tok(mut ctx)
+                    exec_block(mut ctx, end_pos)
+                    if peek_tok(ctx).kind == 7 {
+                        next_tok(mut ctx)
+                    }
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        // Assignment: ident = expr
+        if t.kind == 1 && peek_at(ctx, 1).kind == 9 {
+            nm := next_tok(mut ctx).text
+            next_tok(mut ctx)
+            v := eval_expr(mut ctx)
+            write_var(mut ctx, nm, v, 0)
+            continue
+        }
+        // Expression statement (e.g. sset(...))
+        eval_expr(mut ctx)
+    }
+    return 1
+}
+
+func call_vm_func(mut ctx Ref[VmCtx], fidx i64, args []VmVal) VmVal {
+    fn := ctx.funcs[fidx]
+    saved_pos := ctx.pos
+    saved_locals := ctx.locals
+    saved_ret := ctx.returned
+    saved_rval := ctx.ret_val
+
+    ctx.locals = make(Map[str, str])
+    var i i64 = 0
+    for i < len(fn.params) && i < len(args) {
+        map_set(mut ctx.locals, fn.params[i], encode_local(args[i]))
+        i++
+    }
+    ctx.pos = fn.body_start
+    ctx.returned = 0
+    ctx.ret_val = val_int(0)
+    exec_block(mut ctx, fn.body_end)
+    res := ctx.ret_val
+
+    ctx.pos = saved_pos
+    ctx.locals = saved_locals
+    ctx.returned = saved_ret
+    ctx.ret_val = saved_rval
+    return res
+}
+
+func parse_realm_index(mut ctx Ref[VmCtx], init_state i64) str {
+    var rpath str = ""
+    for peek_tok(ctx).kind != 0 && len(ctx.err) == 0 {
+        t := peek_tok(ctx)
+        if t.kind == 1 && t.text == "realm" {
+            next_tok(mut ctx)
+            rpath = next_tok(mut ctx).text
+            for peek_tok(ctx).kind == 13 {
+                next_tok(mut ctx)
+                rpath = rpath + "/" + next_tok(mut ctx).text
+            }
+            continue
+        }
+        if t.kind == 1 && t.text == "state" {
+            next_tok(mut ctx)
+            sv := next_tok(mut ctx).text
+            if peek_tok(ctx).kind == 9 {
+                next_tok(mut ctx)
+            }
+            init_v := eval_expr(mut ctx)
+            map_set(mut ctx.state_vars, sv, 1)
+            if init_state == 1 {
+                if charge_gas(mut ctx, 25) == 0 {
+                    return rpath
+                }
+                ctx.store = avl.set(ctx.store, ctx.pkg + "/" + sv, val_to_str(init_v))
+            }
+            continue
+        }
+        if t.kind == 1 && t.text == "func" {
+            next_tok(mut ctx)
+            fname := next_tok(mut ctx).text
+            var params []str = make([]str, 0)
+            if peek_tok(ctx).kind == 4 {
+                next_tok(mut ctx)
+                for peek_tok(ctx).kind != 5 && peek_tok(ctx).kind != 0 {
+                    push(mut params, next_tok(mut ctx).text)
+                    if peek_tok(ctx).kind == 8 {
+                        next_tok(mut ctx)
+                    }
+                }
+                if peek_tok(ctx).kind == 5 {
+                    next_tok(mut ctx)
+                }
+            }
+            if peek_tok(ctx).kind == 6 {
+                next_tok(mut ctx)
+                bstart := ctx.pos
+                var depth i64 = 1
+                for depth > 0 && peek_tok(ctx).kind != 0 {
+                    tk := next_tok(mut ctx)
+                    if tk.kind == 6 {
+                        depth++
+                    } else if tk.kind == 7 {
+                        depth--
+                    }
+                }
+                bend := ctx.pos - 1
+                push(mut ctx.funcs, VmFunc{name: fname, params: params, body_start: bstart, body_end: bend})
+            }
+            continue
+        }
+        next_tok(mut ctx)
+    }
+    return rpath
+}
+
+func parse_args_csv(csv str) []VmVal {
+    var out []VmVal = make([]VmVal, 0)
+    if len(csv) == 0 {
+        return out
+    }
+    var cur str = csv
+    for len(cur) > 0 {
+        c := str_find(cur, ",")
+        var tok str = ""
+        if c < 0 {
+            tok = cur
+            cur = ""
+        } else {
+            tok = cur[0:c]
+            cur = cur[c + 1:]
+        }
+        if is_int_str(tok) == 1 {
+            push(mut out, val_int(str_to_i64(tok)))
+        } else {
+            push(mut out, val_str(tok))
+        }
+    }
+    return out
+}
+
+func new_machine() Ref[Machine] {
+    return new(Machine{store: nil, realms: make([]str, 0)})
+}
+
+func state_root(m Ref[Machine]) str {
+    return avl.tree_hash(m.store)
+}
+
+func prove_key(m Ref[Machine], full_key str) ([]AvlProofStep, i64) {
+    return avl.prove(m.store, full_key)
+}
+
+func deploy_realm(mut m Ref[Machine], pkg_path, source, caller str, gas_limit i64) (i64, str) {
+    saved_store := m.store
+    toks := tokenize(source)
+    var ctx Ref[VmCtx] = new(VmCtx{
+        toks: toks,
+        pos: 0,
+        funcs: make([]VmFunc, 0),
+        state_vars: make(Map[str, i64]),
+        locals: make(Map[str, str]),
+        store: m.store,
+        pkg: pkg_path,
+        caller: caller,
+        gas_used: 0,
+        gas_limit: gas_limit,
+        returned: 0,
+        ret_val: val_int(0),
+        err: "",
+    })
+    if charge_gas(mut ctx, 50) == 0 {
+        m.store = saved_store
+        return ctx.gas_used, ctx.err
+    }
+    parse_realm_index(mut ctx, 1)
+    if len(ctx.err) > 0 {
+        m.store = saved_store
+        return ctx.gas_used, ctx.err
+    }
+    ctx.store = avl.set(ctx.store, "__code__/" + pkg_path, source)
+    m.store = ctx.store
+    push(mut m.realms, pkg_path)
+    return ctx.gas_used, ""
+}
+
+func call_realm(mut m Ref[Machine], pkg_path, fn_name, args_csv, caller str, gas_limit i64) (str, i64, str) {
+    saved_store := m.store
+    src, ok := avl.get(m.store, "__code__/" + pkg_path)
+    if ok == 0 {
+        return "", 0, "realm not found: " + pkg_path
+    }
+    toks := tokenize(src)
+    var ctx Ref[VmCtx] = new(VmCtx{
+        toks: toks,
+        pos: 0,
+        funcs: make([]VmFunc, 0),
+        state_vars: make(Map[str, i64]),
+        locals: make(Map[str, str]),
+        store: m.store,
+        pkg: pkg_path,
+        caller: caller,
+        gas_used: 0,
+        gas_limit: gas_limit,
+        returned: 0,
+        ret_val: val_int(0),
+        err: "",
+    })
+    parse_realm_index(mut ctx, 0)
+    fidx := find_func(ctx, fn_name)
+    if fidx < 0 {
+        m.store = saved_store
+        return "", ctx.gas_used, "function not found: " + fn_name
+    }
+    args := parse_args_csv(args_csv)
+    res := call_vm_func(mut ctx, fidx, args)
+    if len(ctx.err) > 0 {
+        // Atomic O(1) persistent AVL rollback!
+        m.store = saved_store
+        return "", ctx.gas_used, ctx.err
+    }
+    m.store = ctx.store
+    return val_to_str(res), ctx.gas_used, ""
+}
+
+func query_render(mut m Ref[Machine], pkg_path, path str) (str, str) {
+    saved_store := m.store
+    out, _, err := call_realm(mut m, pkg_path, "Render", path, "query", 50000)
+    // Render is always read-only
+    m.store = saved_store
+    return out, err
+}

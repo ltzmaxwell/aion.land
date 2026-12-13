@@ -1,0 +1,32 @@
+package weburl
+
+func test_weburl_parsing_and_safety() {
+    u1 := parse_url("/r/demo/boards:general/1?sort=new", "gno.land")
+    assert(u1.is_valid && u1.kind == KIND_REALM)
+    assert(u1.pkg_path == "gno.land/r/demo/boards")
+    assert(u1.render_args == "general/1")
+    assert(url_query_get(u1.query, "sort") == "new")
+
+    u2 := parse_url("/r/demo/counter$source&file=counter.gno", "gno.land")
+    assert(u2.is_valid && u2.kind == KIND_REALM)
+
+    u3 := parse_url("/r/demo/counter$source?file=counter.gno", "gno.land")
+    assert(u3.is_valid && url_is_source(u3) && u3.file_param == "counter.gno")
+
+    u4 := parse_url("/p/demo/avl$help", "gno.land")
+    assert(u4.is_valid && u4.kind == KIND_PURE && url_is_help(u4))
+    assert(u4.pkg_path == "gno.land/p/demo/avl")
+
+    u5 := parse_url("/status", "gno.land")
+    assert(u5.is_valid && u5.kind == KIND_STATUS)
+    u6 := parse_url("/search?q=counter", "gno.land")
+    assert(u6.is_valid && u6.kind == KIND_SEARCH && url_query_get(u6.query, "q") == "counter")
+    u7 := parse_url("/static/css/style.css", "gno.land")
+    assert(u7.is_valid && u7.kind == KIND_STATIC)
+
+    // Path traversal MUST be rejected
+    bad := parse_url("/static/../../etc/passwd", "gno.land")
+    assert(!bad.is_valid)
+    assert(!weburl_len_valid(0))
+    assert(!weburl_depth_valid(99))
+}

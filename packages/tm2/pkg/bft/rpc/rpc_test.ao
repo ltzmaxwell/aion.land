@@ -1,0 +1,145 @@
+package rpc
+
+import "../../crypto"
+import "../../crypto/merkle"
+import "../../p2p"
+import "../../sdk"
+import "../../std"
+import "../abci"
+import "../blockstore"
+import "../mempool"
+import "../state"
+import "../types"
+
+func empty_req(id str, method str) RPCRequest {
+    return RPCRequest{
+        jsonrpc: "2.0",
+        id: id,
+        method: method,
+        height: 0,
+        min_height: 0,
+        max_height: 0,
+        page: 0,
+        per_page: 0,
+        path: "",
+        data: make([]u8, 0),
+        tx_bytes: make([]u8, 0),
+        hash_hex: "",
+        prove: true,
+    }
+}
+
+func test_rpc_proofs_and_dispatch() {
+    // 1. Formally verified filterMinMax & pagination edge cases
+    lo, hi, ok := rpc_filter_min_max(50, 1, 50, 20)
+    assert(ok && lo == 31 && hi == 50)
+    _, _, bad1 := rpc_filter_min_max(0, 0, 0, 20)
+    assert(!bad1)
+    s, e, pok := rpc_pagination_bounds(2, 10, 25)
+    assert(pok && s == 10 && e == 20)
+    _, _, badp := rpc_pagination_bounds(0, 10, 25)
+    assert(!badp)
+
+    // 2. Wire real BaseApp + BlockStore + CListMempool + Switch + State into RPC Environment
+    var app Ref[BaseApp] = sdk.new_base_app("gnoland")
+    pv_alice := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("alice-rpc-seed-12345678901234567"))
+    pv_bob := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("bob-rpc-seed-1234567890123456789"))
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_alice))
+    bob := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_bob))
+    var addrs []Address = make([]Address, 0)
+    push(mut addrs, alice)
+    var bals []str = make([]str, 0)
+    push(mut bals, "1000000ugnot")
+    assert(sdk.baseapp_init_chain(mut app, "gnoland-rpc", addrs, bals) == "")
+    _ = sdk.baseapp_commit(mut app)
+
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, types.new_validator(crypto.ed25519_privkey_pubkey(pv_alice), 10))
+    gen := GenesisDoc{
+        genesis_time_sec: 1700000000,
+        chain_id: "gnoland-rpc",
+        initial_height: 1,
+        consensus_params: abci.default_consensus_params(),
+        validators: vals,
+        app_hash: sdk.baseapp_last_commit_id(app).hash,
+        app_state_json: "{}",
+    }
+    st, gerr := state.make_genesis_state(gen)
+    assert(gerr == "")
+
+    var bs Ref[BlockStore] = blockstore.new_block_store()
+    var mp Ref[CListMempool] = mempool.new_clist_mempool(mempool.default_config(), 1)
+    var sw Ref[Switch] = p2p.new_switch(p2p.node_key_from_seed(str_to_bytes("rpc-node-seed-123456789012345678")), "gnoland-rpc", "rpc-node", "127.0.0.1", 26656, p2p.default_tm2_channels())
+
+    var env Ref[Environment] = new_environment(gen, st, bs, mp, app, sw)
+
+    // health + net_info + abci_info
+    r_health := rpc_dispatch(mut env, empty_req("1", "health"))
+    assert(!r_health.has_error)
+    assert(rpc_response_to_json(r_health) == "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{}}")
+
+    r_net := rpc_dispatch(mut env, empty_req("2", "net_info"))
+    assert(!r_net.has_error && r_net.n_peers == 0)
+
+    r_info := rpc_dispatch(mut env, empty_req("3", "abci_info"))
+    assert(!r_info.has_error && r_info.height == 1)
+
+    // abci_query Alice's account with verified IAVL+ Merkle inclusion proof!
+    var qreq RPCRequest = empty_req("4", "abci_query")
+    qreq.path = "auth"
+    qreq.data = sdk.auth_acct_key(alice)
+    qreq.height = 1
+    r_q := rpc_dispatch(mut env, qreq)
+    assert(!r_q.has_error && r_q.code == 0 && r_q.proof_ok)
+    acc, derr := sdk.decode_account(r_q.value)
+    assert(derr == "" && std.coins_amount_of(acc.coins, "ugnot") == 1000000)
+
+    // broadcast_tx_sync: real Ed25519-signed MsgSend passes BaseApp CheckTx & enters CListMempool!
+    var send_cs []Coin = make([]Coin, 0)
+    push(mut send_cs, Coin{denom: "ugnot", amount: 5000})
+    fee := Fee{gas_wanted: 50000, gas_fee: Coin{denom: "ugnot", amount: 100}}
+    tx_bz := sdk.build_signed_send_tx(pv_alice, "gnoland-rpc", 0, 0, bob, send_cs, fee, "via rpc")
+    var breq RPCRequest = empty_req("5", "broadcast_tx_sync")
+    breq.tx_bytes = tx_bz
+    r_bc := rpc_dispatch(mut env, breq)
+    assert(!r_bc.has_error && r_bc.code == 0 && len(r_bc.tx_hash_hex) == 64)
+
+    r_unc := rpc_dispatch(mut env, empty_req("6", "num_unconfirmed_txs"))
+    assert(!r_unc.has_error && r_unc.num_items == 1)
+
+    // Unknown method returns JSON-RPC 2.0 -32601
+    r_unk := rpc_dispatch(mut env, empty_req("7", "no_such_method"))
+    assert(r_unk.has_error && r_unk.err_code == JSONRPC_ERR_METHOD_MISSING)
+
+    // Validators pagination
+    r_vals := rpc_dispatch(mut env, empty_req("8", "validators"))
+    assert(!r_vals.has_error && r_vals.num_items == 1)
+
+    // unconfirmed_txs & consensus_state
+    r_utxs := rpc_dispatch(mut env, empty_req("9", "unconfirmed_txs"))
+    assert(!r_utxs.has_error && r_utxs.num_items == 1)
+    r_cs := rpc_dispatch(mut env, empty_req("10", "consensus_state"))
+    assert(!r_cs.has_error && r_cs.height == 1)
+
+    // tx_search (index 1 tx at height 1 and search by tx.height=1, tx.height>=1, tx.hash=...)
+    var dtxs []Bytes = make([]Bytes, 0)
+    push(mut dtxs, Bytes{data: tx_bz})
+    var dres []ResponseDeliverTx = make([]ResponseDeliverTx, 0)
+    push(mut dres, ResponseDeliverTx{base: abci.response_ok(make([]u8, 0)), gas_wanted: 50000, gas_used: 12000})
+    env_index_block_results(mut env, 1, dtxs, dres, ResponseEndBlock{base: abci.response_ok(make([]u8, 0)), validator_updates: make([]ValidatorUpdate, 0)})
+
+    var sreq RPCRequest = empty_req("11", "tx_search")
+    sreq.path = "tx.height=1"
+    r_ts := rpc_dispatch(mut env, sreq)
+    assert(!r_ts.has_error && r_ts.num_items == 1)
+
+    var sreq2 RPCRequest = empty_req("12", "tx_search")
+    sreq2.path = "tx.height=99"
+    r_ts2 := rpc_dispatch(mut env, sreq2)
+    assert(!r_ts2.has_error && r_ts2.num_items == 0)
+
+    var sreq3 RPCRequest = empty_req("13", "tx_search")
+    sreq3.path = "tx.hash=" + r_bc.tx_hash_hex
+    r_ts3 := rpc_dispatch(mut env, sreq3)
+    assert(!r_ts3.has_error && r_ts3.num_items == 1)
+}

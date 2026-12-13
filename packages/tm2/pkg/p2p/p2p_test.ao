@@ -1,0 +1,190 @@
+package p2p
+
+import "../crypto"
+
+func test_rfc7748_x25519_rfc8439_chacha_and_tm2_hkdf_vectors() {
+    // 1. Official RFC 7748 Section 5.2 X25519 Test Vector #1
+    s1 := crypto.hex_to_bytes("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    u1 := crypto.hex_to_bytes("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    out1, e1 := x25519_scalar_mult(s1, u1)
+    assert(e1 == "")
+    assert(crypto.bytes_to_hex(out1) == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+
+    // 2. Official RFC 7748 Section 6.1 Diffie-Hellman Alice/Bob Test Vector
+    a_priv := crypto.hex_to_bytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+    b_priv := crypto.hex_to_bytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    a_pub, ea := x25519_base_mult(a_priv)
+    assert(ea == "")
+    assert(crypto.bytes_to_hex(a_pub) == "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+    b_pub, eb := x25519_base_mult(b_priv)
+    assert(eb == "")
+    assert(crypto.bytes_to_hex(b_pub) == "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+    sh_ab, eab := x25519_scalar_mult(a_priv, b_pub)
+    sh_ba, eba := x25519_scalar_mult(b_priv, a_pub)
+    assert(eab == "" && eba == "")
+    assert(crypto.bytes_to_hex(sh_ab) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    assert(crypto.bytes_eq_ct(sh_ab, sh_ba))
+
+    // 3. Official RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD Golden Vector
+    key := crypto.hex_to_bytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    nonce := crypto.hex_to_bytes("070000004041424344454647")
+    aad := crypto.hex_to_bytes("50515253c0c1c2c3c4c5c6c7")
+    pt := str_to_bytes("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+    sealed, se := aead_chacha20poly1305_seal(key, nonce, pt, aad)
+    assert(se == "")
+    want_hex := "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+    assert(crypto.bytes_to_hex(sealed) == want_hex)
+    opened, oe := aead_chacha20poly1305_open(key, nonce, sealed, aad)
+    assert(oe == "" && crypto.bytes_eq_ct(opened, pt))
+
+    // 4. Exact Upstream TM2 HKDF-SHA256 Golden Vector (dh = bytes(0..31))
+    var dh []u8 = make([]u8, 32)
+    var i i64 = 0
+    for i < 32 {
+        dh[i] = u8(i)
+        i++
+    }
+    r1, s1k, ch1 := sts_hkdf_derive(dh, true)
+    assert(crypto.bytes_to_hex(r1) == "a780af6ec59555888a367147aa0a04e63fa4fe36e482d6f2bb44b430a02ada92")
+    assert(crypto.bytes_to_hex(s1k) == "9afd8e227434b443265069990ea1f43fad6483f4ba8382bff3fcd7c7b56263a9")
+    assert(crypto.bytes_to_hex(ch1) == "c416030041e5ff720eb3336522239dd7d5de700ee41fa4eadda775dbad37930d")
+
+    // 5. Exact TM2 Wire Framing: 35B Ephemeral PubKey & 101B AuthSigMessage (matches go test output!)
+    ep_wire, ewe := sts_encode_eph_pubkey(a_pub)
+    assert(ewe == "" && len(ep_wire) == 35)
+    ep_dec, ede := sts_decode_eph_pubkey(ep_wire)
+    assert(ede == "" && crypto.bytes_eq_ct(ep_dec, a_pub))
+
+    var pub_pat []u8 = make([]u8, 32)
+    var sig_pat []u8 = make([]u8, 64)
+    i = 0
+    for i < 32 {
+        pub_pat[i] = u8(160 + (i % 16))
+        i++
+    }
+    i = 0
+    for i < 64 {
+        sig_pat[i] = u8(16 + (i % 16))
+        i++
+    }
+    aw, awe := sts_encode_auth_sig_msg(pub_pat, sig_pat)
+    assert(awe == "" && len(aw) == 101)
+    assert(crypto.bytes_to_hex(aw) == "640a20a0a1a2a3a4a5a6a7a8a9aaabacadaeafa0a1a2a3a4a5a6a7a8a9aaabacadaeaf1240101112131415161718191a1b1c1d1e1f101112131415161718191a1b1c1d1e1f101112131415161718191a1b1c1d1e1f101112131415161718191a1b1c1d1e1f")
+}
+
+func test_secret_conn_and_mconn_and_switch() {
+    var s1 []u8 = make([]u8, 32)
+    var s2 []u8 = make([]u8, 32)
+    s1[0] = 11
+    s2[0] = 22
+    nk1 := node_key_from_seed(s1)
+    nk2 := node_key_from_seed(s2)
+    assert(node_key_validate(nk1) == "")
+    assert(node_key_validate(nk2) == "")
+    assert(node_key_id(nk1) != node_key_id(nk2))
+
+    // Reject small-order ephemeral key in STS handshake
+    var eph_zero []u8 = make([]u8, 32)
+    var eph1 []u8 = make([]u8, 32)
+    var eph2 []u8 = make([]u8, 32)
+    eph1[0] = 77
+    eph2[0] = 88
+    _, _, small_err := secret_connection_handshake_pair(nk1, eph_zero, nk2, eph2)
+    assert(small_err != "")
+
+    // Full X25519 + HKDF-SHA256 + ChaCha20-Poly1305 STS handshake + exact 1044B fixed-frame seal/open
+    var sc1 Ref[SecretConnection] = nil
+    var sc2 Ref[SecretConnection] = nil
+    var herr str = ""
+    sc1, sc2, herr = secret_connection_handshake_pair(nk1, eph1, nk2, eph2)
+    assert(herr == "")
+
+    msg := str_to_bytes("hello tm2 real ChaCha20-Poly1305 secret connection!")
+    frame, serr := secret_seal_chunk(mut sc1, msg)
+    assert(serr == "")
+    assert(len(frame) == SECRET_MAX_WIRE_FRAME) // ALWAYS 1044 bytes!
+
+    // Tampered ciphertext MUST fail constant-time Poly1305 check!
+    var bad_frame []u8 = make([]u8, len(frame))
+    var k i64 = 0
+    for k < len(frame) {
+        bad_frame[k] = frame[k]
+        k++
+    }
+    bad_frame[5] = bad_frame[5] ^ 1
+    _, terr := secret_open_chunk(mut sc2, bad_frame)
+    assert(terr != "")
+
+    // Valid frame opens cleanly
+    plain, oerr := secret_open_chunk(mut sc2, frame)
+    assert(oerr == "")
+    assert(bytes_to_str(plain) == "hello tm2 real ChaCha20-Poly1305 secret connection!")
+
+    // Replaying the same frame MUST fail because recv_nonce incremented!
+    _, rerr := secret_open_chunk(mut sc2, frame)
+    assert(rerr != "")
+
+    // Switch + MConnection multi-chunk (> 2500B) encrypted send/receive
+    chs := default_tm2_channels()
+    var sw1 Ref[Switch] = new_switch(nk1, "gnoland-1", "node-1", "127.0.0.1", 26656, chs)
+    var sw2 Ref[Switch] = new_switch(nk2, "gnoland-1", "node-2", "127.0.0.1", 26657, chs)
+    var sw_wrong Ref[Switch] = new_switch(nk2, "other-chain", "node-wrong", "127.0.0.1", 26658, chs)
+
+    assert(switch_connect_peers(mut sw1, eph1, mut sw_wrong, eph2) != "")
+    var sw1_dup Ref[Switch] = new_switch(nk1, "gnoland-1", "node-1-dup", "127.0.0.1", 26659, chs)
+    assert(switch_connect_peers(mut sw1, eph1, mut sw1_dup, eph2) != "")
+    assert(switch_connect_peers(mut sw1, eph1, mut sw2, eph2) == "")
+    assert(switch_num_peers(sw1) == 1 && switch_num_peers(sw2) == 1)
+    assert(switch_connect_peers(mut sw1, eph1, mut sw2, eph2) != "")
+
+    var big []u8 = make([]u8, 2500)
+    k = 0
+    for k < 2500 {
+        big[k] = u8((k * 7 + 3) % 251)
+        k++
+    }
+    assert(switch_send_to_peer(mut sw1, mut sw2, CH_BLOCKCHAIN, big) == "")
+    ev, ok := switch_pop_inbox(mut sw2)
+    assert(ok && ev.ch_id == CH_BLOCKCHAIN && ev.from_id == node_key_id(nk1) && len(ev.msg) == 2500)
+    assert(crypto.bytes_eq_ct(ev.msg, big))
+
+    switch_stop_peer_for_error(mut sw1, node_key_id(nk2), true)
+    assert(switch_num_peers(sw1) == 0 && addrbook_is_banned(sw1.addrbook, node_key_id(nk2)))
+}
+
+func test_upstream_go_mconn_and_node_info_wire_parity() {
+    // Exact live golden vectors captured from upstream github.com/gnolang/gno/tm2/pkg/p2p!
+    assert(crypto.bytes_to_hex(encode_mconn_ping()) == "0b0a092f7032702e50696e67")
+    assert(crypto.bytes_to_hex(encode_mconn_pong()) == "0b0a092f7032702e506f6e67")
+    pmsg := encode_mconn_msg(PacketMsg{channel_id: CH_BLOCKCHAIN, eof: true, bytes: str_to_bytes("hi")})
+    assert(crypto.bytes_to_hex(pmsg) == "140a082f7032702e4d73671208084010011a026869")
+
+    k1, _, n1, e1 := decode_mconn_packet_at(encode_mconn_ping(), 0)
+    assert(e1 == "" && k1 == PACKET_KIND_PING && n1 == 12)
+    k2, _, n2, e2 := decode_mconn_packet_at(encode_mconn_pong(), 0)
+    assert(e2 == "" && k2 == PACKET_KIND_PONG && n2 == 12)
+    k3, pm3, n3, e3 := decode_mconn_packet_at(pmsg, 0)
+    assert(e3 == "" && k3 == PACKET_KIND_MSG && n3 == len(pmsg) && pm3.channel_id == CH_BLOCKCHAIN && pm3.eof && bytes_to_str(pm3.bytes) == "hi")
+
+    // Exact upstream NodeInfo Amino MarshalSized bytes!
+    var chs []u8 = make([]u8, 0)
+    push(mut chs, CH_CONS_STATE)
+    push(mut chs, CH_CONS_DATA)
+    push(mut chs, CH_CONS_VOTE)
+    push(mut chs, CH_CONS_VBITS)
+    push(mut chs, CH_MEMPOOL)
+    push(mut chs, CH_BLOCKCHAIN)
+    ni := NodeInfo{
+        net_address: NetAddress{id: "", ip: "", port: 0},
+        network: "gnoland-1",
+        software: "tm2",
+        version: "1.0.0",
+        channels: chs,
+        moniker: "node-1",
+        rpc_address: "",
+    }
+    ni_bz := encode_node_info_sized(ni)
+    assert(crypto.bytes_to_hex(ni_bz) == "271a09676e6f6c616e642d312203746d322a05312e302e3032062021222330403a066e6f64652d31")
+    ni_dec, nde := decode_node_info_sized(ni_bz)
+    assert(nde == "" && ni_dec.network == "gnoland-1" && ni_dec.moniker == "node-1" && len(ni_dec.channels) == 6)
+}

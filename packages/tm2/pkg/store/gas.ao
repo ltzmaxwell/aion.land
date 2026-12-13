@@ -1,0 +1,253 @@
+package store
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/store/types GasMeter & GasConfig.
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `gas_consume_step`: proves overflow-safety, monotonicity (`new_consumed >= consumed`),
+//   and exact OOG boundary (`status == 0 <==> consumed + amount <= limit`)
+// - `gas_refund_step`: proves refund cap prevents negative `consumed` AND preserves exact
+//   `DebugTotals` conservation (`total_charge - new_refund == new_consumed`)
+// - `gas_remaining_safe`: proves `0 <= remaining <= limit` without underflow
+
+const GAS_MAX_I64 i64 = 9223372036854775807
+
+const GAS_OK       i64 = 0
+const GAS_OOG      i64 = 1
+const GAS_OVERFLOW i64 = 2
+
+type GasConfig struct {
+    has_cost            i64
+    delete_cost         i64
+    read_cost_flat      i64
+    read_cost_per_byte  i64
+    write_cost_flat     i64
+    write_cost_per_byte i64
+    iter_next_cost_flat i64
+}
+
+type GasMeter struct {
+    limit        i64
+    consumed     i64
+    total_charge i64
+    total_refund i64
+    infinite     bool
+}
+
+func default_gas_config() GasConfig {
+    return GasConfig{
+        has_cost: 1000,
+        delete_cost: 1000,
+        read_cost_flat: 1000,
+        read_cost_per_byte: 3,
+        write_cost_flat: 2000,
+        write_cost_per_byte: 30,
+        iter_next_cost_flat: 30,
+    }
+}
+
+// =========================================================================
+// 1. Formally Verified Gas Accounting Kernels (nopanic)
+// =========================================================================
+
+// Proves overflow-safe monotonic gas consumption & exact OOG detection.
+// Returns (new_consumed, status) where status: 0=OK, 1=OOG, 2=OVERFLOW.
+func gas_consume_step(consumed i64, limit i64, amount i64) (i64, i64)
+    nopanic
+    requires consumed >= 0
+    requires limit >= 0
+    requires amount >= 0
+    ensures r1 >= 0 && r1 <= 2
+    ensures r1 == 0 ==> (r0 == consumed + amount && r0 >= consumed && r0 <= limit)
+    ensures r1 == 1 ==> (r0 == consumed + amount && r0 > limit)
+    ensures r1 == 2 ==> (r0 == consumed)
+{
+    if consumed > GAS_MAX_I64 - amount {
+        return consumed, GAS_OVERFLOW
+    }
+    next := consumed + amount
+    if next > limit {
+        proof_assert(next > limit)
+        return next, GAS_OOG
+    }
+    proof_assert(next >= consumed && next <= limit)
+    return next, GAS_OK
+}
+
+// Proves capped gas refund never makes `consumed` negative AND preserves
+// the exact DebugTotals invariant: `total_charge - new_refund == new_consumed`.
+func gas_refund_step(consumed i64, total_charge i64, total_refund i64, amount i64) (i64, i64)
+    nopanic
+    requires consumed >= 0
+    requires total_charge >= 0
+    requires total_refund >= 0
+    requires total_charge - total_refund == consumed
+    requires amount >= 0
+    ensures r0 >= 0
+    ensures r0 <= consumed
+    ensures r1 >= total_refund
+    ensures total_charge - r1 == r0
+{
+    if amount > consumed {
+        new_refund := total_refund + consumed
+        proof_assert(total_charge - new_refund == 0)
+        return 0, new_refund
+    }
+    new_consumed := consumed - amount
+    new_refund := total_refund + amount
+    proof_assert(new_consumed >= 0)
+    proof_assert(total_charge - new_refund == new_consumed)
+    return new_consumed, new_refund
+}
+
+func gas_remaining_safe(limit i64, consumed i64) i64
+    nopanic
+    requires limit >= 0
+    requires consumed >= 0
+    ensures result >= 0
+    ensures result <= limit
+    ensures (consumed >= limit) ==> result == 0
+    ensures (consumed < limit) ==> result == limit - consumed
+{
+    if consumed >= limit {
+        return 0
+    }
+    rem := limit - consumed
+    proof_assert(rem > 0 && rem <= limit)
+    return rem
+}
+
+// =========================================================================
+// 2. GasMeter Operations (1:1 tm2/pkg/store/types/gas.go Parity)
+// =========================================================================
+
+func new_gas_meter(limit i64) Ref[GasMeter] {
+    var lim i64 = limit
+    if lim < 0 {
+        lim = 0
+    }
+    return new(GasMeter{
+        limit: lim,
+        consumed: 0,
+        total_charge: 0,
+        total_refund: 0,
+        infinite: false,
+    })
+}
+
+func new_infinite_gas_meter() Ref[GasMeter] {
+    return new(GasMeter{
+        limit: GAS_MAX_I64,
+        consumed: 0,
+        total_charge: 0,
+        total_refund: 0,
+        infinite: true,
+    })
+}
+
+func gas_consumed(g Ref[GasMeter]) i64 {
+    if is_nil(g) {
+        return 0
+    }
+    return g.consumed
+}
+
+func gas_consumed_to_limit(g Ref[GasMeter]) i64 {
+    if is_nil(g) {
+        return 0
+    }
+    if !g.infinite && g.consumed > g.limit {
+        return g.limit
+    }
+    return g.consumed
+}
+
+func gas_remaining(g Ref[GasMeter]) i64 {
+    if is_nil(g) {
+        return 0
+    }
+    lim := g.limit
+    con := g.consumed
+    if lim < 0 || con < 0 {
+        return 0
+    }
+    return gas_remaining_safe(lim, con)
+}
+
+func gas_is_past_limit(g Ref[GasMeter]) bool {
+    if is_nil(g) || g.infinite {
+        return false
+    }
+    return g.consumed > g.limit
+}
+
+func gas_is_out_of_gas(g Ref[GasMeter]) bool {
+    if is_nil(g) || g.infinite {
+        return false
+    }
+    return g.consumed >= g.limit
+}
+
+// Consumes gas, returning "" on success or descriptive OOG / overflow error string.
+func gas_consume(mut g Ref[GasMeter], amount i64, descriptor str) str {
+    if is_nil(g) {
+        return ""
+    }
+    if amount < 0 {
+        return "gas must not be negative: " + descriptor
+    }
+    con := g.consumed
+    lim := g.limit
+    if con < 0 || lim < 0 {
+        return "corrupted gas meter state"
+    }
+    if g.infinite {
+        if con > GAS_MAX_I64 - amount {
+            return "gas overflow in location: " + descriptor
+        }
+        g.consumed = con + amount
+        if g.total_charge <= GAS_MAX_I64 - amount {
+            g.total_charge = g.total_charge + amount
+        }
+        return ""
+    }
+    next, st := gas_consume_step(con, lim, amount)
+    if st == GAS_OVERFLOW {
+        return "gas overflow in location: " + descriptor
+    }
+    g.consumed = next
+    if g.total_charge <= GAS_MAX_I64 - amount {
+        g.total_charge = g.total_charge + amount
+    }
+    if st == GAS_OOG {
+        return "out of gas in location: " + descriptor
+    }
+    return ""
+}
+
+func gas_refund(mut g Ref[GasMeter], amount i64) str {
+    if is_nil(g) {
+        return ""
+    }
+    if amount < 0 {
+        return "refund gas must not be negative"
+    }
+    con := g.consumed
+    tc := g.total_charge
+    tr := g.total_refund
+    if con < 0 || tc < 0 || tr < 0 {
+        return "corrupted gas meter state"
+    }
+    if tc - tr == con {
+        nc, nr := gas_refund_step(con, tc, tr, amount)
+        g.consumed = nc
+        g.total_refund = nr
+        return ""
+    }
+    var app i64 = amount
+    if app > con {
+        app = con
+    }
+    g.consumed = con - app
+    g.total_refund = tr + app
+    return ""
+}

@@ -1,0 +1,283 @@
+package mempool
+
+import "../../crypto/merkle"
+import "../../crypto/tmhash"
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/bft/mempool (CListMempool).
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `mempool_can_admit`: overflow-free admission cap on tx count, single tx size, and total pool bytes
+// - `mempool_reap_step`: guarantees ReapMaxBytesMaxGas never exceeds block byte or gas limits
+
+const MP_MAX_BYTES i64 = 1073741824          // 1 GiB
+const MP_MAX_GAS   i64 = 1152921504606846975 // (1 << 60) - 1
+
+type MempoolConfig struct {
+    size          i64
+    max_tx_bytes  i64
+    max_txs_bytes i64
+    cache_size    i64
+}
+
+type MempoolTx struct {
+    tx         []u8
+    hash_hex   str
+    gas_wanted i64
+    height     i64
+}
+
+type CListMempool struct {
+    cfg        MempoolConfig
+    height     i64
+    txs        []MempoolTx
+    txs_bytes  i64
+    cache_map  Map[str, i64]
+    cache_fifo []str
+}
+
+// =========================================================================
+// 1. Formally Verified Admission & Reap Budget Kernels (nopanic)
+// =========================================================================
+
+func mempool_can_admit(
+    cur_count i64,
+    max_count i64,
+    cur_bytes i64,
+    max_total_bytes i64,
+    tx_bytes i64,
+    max_tx_bytes i64
+) bool
+    nopanic
+    ensures result ==> (cur_count >= 0 && cur_count < max_count && tx_bytes >= 1 && tx_bytes <= max_tx_bytes && cur_bytes >= 0 && cur_bytes <= max_total_bytes && tx_bytes <= max_total_bytes - cur_bytes)
+    ensures (cur_count >= max_count) ==> !result
+    ensures (tx_bytes < 1) ==> !result
+    ensures (tx_bytes > max_tx_bytes) ==> !result
+{
+    if cur_count < 0 {
+        return false
+    }
+    if max_count < 1 {
+        return false
+    }
+    if cur_count >= max_count {
+        return false
+    }
+    if tx_bytes < 1 {
+        return false
+    }
+    if max_tx_bytes < 1 {
+        return false
+    }
+    if tx_bytes > max_tx_bytes {
+        return false
+    }
+    if cur_bytes < 0 {
+        return false
+    }
+    if max_total_bytes < 1 {
+        return false
+    }
+    if cur_bytes > max_total_bytes {
+        return false
+    }
+    if tx_bytes > max_total_bytes - cur_bytes {
+        return false
+    }
+    return true
+}
+
+func mempool_reap_step(
+    acc_bytes i64,
+    max_bytes i64,
+    tx_bytes i64,
+    acc_gas i64,
+    max_gas i64,
+    tx_gas i64
+) (i64, i64, bool)
+    nopanic
+    requires acc_bytes >= 0 && acc_bytes <= MP_MAX_BYTES
+    requires tx_bytes >= 0 && tx_bytes <= MP_MAX_BYTES
+    requires acc_gas >= 0 && acc_gas <= MP_MAX_GAS
+    requires tx_gas >= 0 && tx_gas <= MP_MAX_GAS
+    ensures r2 ==> (r0 == acc_bytes + tx_bytes && r1 == acc_gas + tx_gas && r0 >= acc_bytes && r1 >= acc_gas)
+    ensures (r2 && max_bytes >= 0) ==> (r0 <= max_bytes)
+    ensures (r2 && max_gas >= 0) ==> (r1 <= max_gas)
+{
+    if tx_bytes > MP_MAX_BYTES - acc_bytes {
+        return acc_bytes, acc_gas, false
+    }
+    if tx_gas > MP_MAX_GAS - acc_gas {
+        return acc_bytes, acc_gas, false
+    }
+    nb := acc_bytes + tx_bytes
+    ng := acc_gas + tx_gas
+    if max_bytes >= 0 {
+        if nb > max_bytes {
+            return acc_bytes, acc_gas, false
+        }
+        if max_gas >= 0 {
+            if ng > max_gas {
+                return acc_bytes, acc_gas, false
+            }
+            proof_assert(nb <= max_bytes && ng <= max_gas)
+            return nb, ng, true
+        }
+        proof_assert(nb <= max_bytes)
+        return nb, ng, true
+    }
+    if max_gas >= 0 {
+        if ng > max_gas {
+            return acc_bytes, acc_gas, false
+        }
+        proof_assert(ng <= max_gas)
+        return nb, ng, true
+    }
+    return nb, ng, true
+}
+
+// =========================================================================
+// 2. CListMempool Operations
+// =========================================================================
+
+func default_config() MempoolConfig {
+    return MempoolConfig{
+        size: 5000,
+        max_tx_bytes: 1048576,
+        max_txs_bytes: 1073741824,
+        cache_size: 10000,
+    }
+}
+
+func new_clist_mempool(cfg MempoolConfig, height i64) Ref[CListMempool] {
+    return new(CListMempool{
+        cfg: cfg,
+        height: height,
+        txs: make([]MempoolTx, 0),
+        txs_bytes: 0,
+        cache_map: make(Map[str, i64]),
+        cache_fifo: make([]str, 0),
+    })
+}
+
+func mp_size(mp Ref[CListMempool]) i64 {
+    if is_nil(mp) {
+        return 0
+    }
+    return len(mp.txs)
+}
+
+func mp_txs_bytes(mp Ref[CListMempool]) i64 {
+    if is_nil(mp) {
+        return 0
+    }
+    return mp.txs_bytes
+}
+
+func mp_cache_push(mut mp Ref[CListMempool], hhex str) bool {
+    if map_has(mp.cache_map, hhex) {
+        return false
+    }
+    var cm Map[str, i64] = mp.cache_map
+    var fifo []str = mp.cache_fifo
+    if mp.cfg.cache_size > 0 && len(fifo) >= mp.cfg.cache_size {
+        oldest := fifo[0]
+        map_del(mut cm, oldest)
+        var next_fifo []str = make([]str, 0)
+        var i i64 = 1
+        for i < len(fifo) {
+            push(mut next_fifo, fifo[i])
+            i++
+        }
+        fifo = next_fifo
+    }
+    map_set(mut cm, hhex, 1)
+    push(mut fifo, hhex)
+    mp.cache_map = cm
+    mp.cache_fifo = fifo
+    return true
+}
+
+// CheckTx admits a transaction into the mempool if it passes size/capacity/dedup checks.
+func mp_check_tx(mut mp Ref[CListMempool], tx []u8, gas_wanted i64) str {
+    if is_nil(mp) {
+        return "nil mempool"
+    }
+    if gas_wanted < 0 || gas_wanted > MP_MAX_GAS {
+        return "invalid gas_wanted"
+    }
+    tx_len := len(tx)
+    if !mempool_can_admit(len(mp.txs), mp.cfg.size, mp.txs_bytes, mp.cfg.max_txs_bytes, tx_len, mp.cfg.max_tx_bytes) {
+        return "mempool full or tx exceeds size limits"
+    }
+    hhex := tmhash.sum_hex(tx)
+    if !mp_cache_push(mut mp, hhex) {
+        return "tx already exists in cache"
+    }
+    var txs []MempoolTx = mp.txs
+    push(mut txs, MempoolTx{
+        tx: tx,
+        hash_hex: hhex,
+        gas_wanted: gas_wanted,
+        height: mp.height,
+    })
+    mp.txs = txs
+    mp.txs_bytes = mp.txs_bytes + tx_len
+    return ""
+}
+
+// ReapMaxBytesMaxGas reaps transactions respecting both max_bytes and max_gas (-1 = unlimited).
+func mp_reap_max_bytes_max_gas(mp Ref[CListMempool], max_bytes i64, max_gas i64) []Bytes {
+    var out []Bytes = make([]Bytes, 0)
+    if is_nil(mp) {
+        return out
+    }
+    var acc_b i64 = 0
+    var acc_g i64 = 0
+    var i i64 = 0
+    for i < len(mp.txs) {
+        item := mp.txs[i]
+        tb := len(item.tx)
+        tg := item.gas_wanted
+        if tb < 0 || tb > MP_MAX_BYTES || tg < 0 || tg > MP_MAX_GAS {
+            break
+        }
+        if acc_b < 0 || acc_b > MP_MAX_BYTES || acc_g < 0 || acc_g > MP_MAX_GAS {
+            break
+        }
+        nb, ng, ok := mempool_reap_step(acc_b, max_bytes, tb, acc_g, max_gas, tg)
+        if !ok {
+            break
+        }
+        acc_b = nb
+        acc_g = ng
+        push(mut out, merkle.bytes_of(item.tx))
+        i++
+    }
+    return out
+}
+
+// Update advances mempool height and evicts all committed transactions.
+func mp_update(mut mp Ref[CListMempool], height i64, committed_txs []Bytes) {
+    if !is_nil(mp) {
+        mp.height = height
+        var committed Map[str, i64] = make(Map[str, i64])
+        var i i64 = 0
+        for i < len(committed_txs) {
+            map_set(mut committed, tmhash.sum_hex(committed_txs[i].data), 1)
+            i++
+        }
+        var kept []MempoolTx = make([]MempoolTx, 0)
+        var new_bytes i64 = 0
+        i = 0
+        for i < len(mp.txs) {
+            item := mp.txs[i]
+            if !map_has(committed, item.hash_hex) {
+                push(mut kept, item)
+                new_bytes = new_bytes + len(item.tx)
+            }
+            i++
+        }
+        mp.txs = kept
+        mp.txs_bytes = new_bytes
+    }
+}

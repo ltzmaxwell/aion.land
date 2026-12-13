@@ -1,0 +1,677 @@
+package db
+
+import "../crypto"
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/db
+// (MemDB with sorted forward/reverse iterators, atomic Batch, Snapshot, PrefixDB with cpIncr,
+//  and crash-safe binary WAL frame codec).
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `iter_cursor_valid`: proves iterator cursor lies strictly in [0, count)
+// - `batch_byte_size_add`: overflow-safe batch byte size accumulation
+// - `wal_frame_total_size`: overflow-safe WAL frame size >= 21B bounded by DB_MAX_FRAME_BYTES
+// - `prefix_strip_bounds_ok`: proves stripped slice length >= 0 without underflow
+
+const DB_MAX_BATCH_BYTES i64 = 1073741824 // 1 GiB
+const DB_MAX_KV_BYTES    i64 = 268435456  // 256 MiB
+const DB_MAX_FRAME_BYTES i64 = 536870933  // 21 + 2*256 MiB
+
+const WAL_OP_SET    i64 = 1
+const WAL_OP_DEL    i64 = 2
+const WAL_OP_COMMIT i64 = 3
+
+type Entry struct {
+    key   []u8
+    value []u8
+}
+
+type MemDB struct {
+    data   Map[str, str]
+    closed bool
+}
+
+type BatchOp struct {
+    is_del bool
+    key    []u8
+    value  []u8
+}
+
+type MemBatch struct {
+    db        Ref[MemDB]
+    ops       []BatchOp
+    byte_size i64
+    closed    bool
+}
+
+type MemIterator struct {
+    entries []Entry
+    pos     i64
+    start   []u8
+    end     []u8
+    has_end bool
+    closed  bool
+}
+
+type PrefixDB struct {
+    prefix []u8
+    parent Ref[MemDB]
+}
+
+// =========================================================================
+// 1. Formally Verified Storage Bounds & Invariant Kernels (nopanic)
+// =========================================================================
+
+func iter_cursor_valid(pos i64, count i64) bool
+    nopanic
+    requires count >= 0
+    ensures result ==> (pos >= 0 && pos < count)
+    ensures (pos < 0) ==> !result
+    ensures (pos >= count) ==> !result
+{
+    if pos < 0 {
+        return false
+    }
+    if pos >= count {
+        return false
+    }
+    return true
+}
+
+func batch_byte_size_add(cur i64, klen i64, vlen i64) (i64, bool)
+    nopanic
+    requires cur >= 0 && cur <= DB_MAX_BATCH_BYTES
+    requires klen >= 0 && klen <= DB_MAX_KV_BYTES
+    requires vlen >= 0 && vlen <= DB_MAX_KV_BYTES
+    ensures r1 ==> (r0 == cur + klen + vlen && r0 >= cur && r0 <= DB_MAX_BATCH_BYTES)
+{
+    add_kv := klen + vlen
+    if cur > DB_MAX_BATCH_BYTES - add_kv {
+        return cur, false
+    }
+    tot := cur + add_kv
+    proof_assert(tot >= cur && tot <= DB_MAX_BATCH_BYTES)
+    return tot, true
+}
+
+func wal_frame_total_size(klen i64, vlen i64) (i64, bool)
+    nopanic
+    ensures r1 ==> (klen >= 0 && klen <= DB_MAX_KV_BYTES && vlen >= 0 && vlen <= DB_MAX_KV_BYTES && r0 == 21 + klen + vlen && r0 >= 21 && r0 <= DB_MAX_FRAME_BYTES)
+    ensures (klen < 0) ==> !r1
+    ensures (vlen < 0) ==> !r1
+    ensures (klen > DB_MAX_KV_BYTES) ==> !r1
+    ensures (vlen > DB_MAX_KV_BYTES) ==> !r1
+{
+    if klen < 0 {
+        return 0, false
+    }
+    if vlen < 0 {
+        return 0, false
+    }
+    if klen > DB_MAX_KV_BYTES {
+        return 0, false
+    }
+    if vlen > DB_MAX_KV_BYTES {
+        return 0, false
+    }
+    tot := 21 + klen + vlen
+    proof_assert(tot >= 21 && tot <= DB_MAX_FRAME_BYTES)
+    return tot, true
+}
+
+func prefix_strip_bounds_ok(key_len i64, prefix_len i64) bool
+    nopanic
+    ensures result ==> (prefix_len >= 0 && key_len >= prefix_len)
+    ensures (prefix_len < 0) ==> !result
+    ensures (key_len < prefix_len) ==> !result
+{
+    if prefix_len < 0 {
+        return false
+    }
+    if key_len < prefix_len {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 2. Byte-Key Utilities (cp, cpIncr, IsKeyInDomain — 1:1 util.go Parity)
+// =========================================================================
+
+func copy_bytes(bz []u8) []u8 {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(bz) {
+        push(mut out, bz[i])
+        i++
+    }
+    return out
+}
+
+func concat_bytes(a []u8, b []u8) []u8 {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(a) {
+        push(mut out, a[i])
+        i++
+    }
+    i = 0
+    for i < len(b) {
+        push(mut out, b[i])
+        i++
+    }
+    return out
+}
+
+func has_prefix_bytes(k []u8, pref []u8) bool {
+    if len(k) < len(pref) {
+        return false
+    }
+    var i i64 = 0
+    for i < len(pref) {
+        if k[i] != pref[i] {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+func strip_prefix_bytes(k []u8, pref []u8) ([]u8, bool) {
+    if !prefix_strip_bounds_ok(len(k), len(pref)) {
+        return make([]u8, 0), false
+    }
+    if !has_prefix_bytes(k, pref) {
+        return make([]u8, 0), false
+    }
+    var out []u8 = make([]u8, 0)
+    var i i64 = len(pref)
+    for i < len(k) {
+        push(mut out, k[i])
+        i++
+    }
+    return out, true
+}
+
+// cpIncr returns big-endian bz + 1 of equal length, or (empty, false) on all-0xFF overflow or empty input.
+func cp_incr(bz []u8) ([]u8, bool) {
+    n := len(bz)
+    if n == 0 {
+        return make([]u8, 0), false
+    }
+    var ret []u8 = copy_bytes(bz)
+    var i i64 = n - 1
+    for i >= 0 {
+        b := i64(ret[i]) & 255
+        if b < 255 {
+            ret[i] = u8(b + 1)
+            return ret, true
+        }
+        ret[i] = u8(0)
+        if i == 0 {
+            return make([]u8, 0), false
+        }
+        i--
+    }
+    return make([]u8, 0), false
+}
+
+// Exact TM2 IsKeyInDomain: start <= key && (!has_end || key < end).
+func is_key_in_domain(key []u8, start []u8, end []u8, has_end bool) bool {
+    if crypto.bytes_cmp(key, start) < 0 {
+        return false
+    }
+    if has_end && crypto.bytes_cmp(end, key) <= 0 {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 3. MemDB, Iterator, Batch & Snapshot (1:1 memdb Parity)
+// =========================================================================
+
+func new_mem_db() Ref[MemDB] {
+    return new(MemDB{
+        data: make(Map[str, str]),
+        closed: false,
+    })
+}
+
+func memdb_get(m Ref[MemDB], key []u8) ([]u8, bool, str) {
+    if is_nil(m) || m.closed {
+        return make([]u8, 0), false, "db is closed"
+    }
+    ks := bytes_to_str(key)
+    if !map_has(m.data, ks) {
+        return make([]u8, 0), false, ""
+    }
+    return str_to_bytes(map_get(m.data, ks)), true, ""
+}
+
+func memdb_has(m Ref[MemDB], key []u8) (bool, str) {
+    if is_nil(m) || m.closed {
+        return false, "db is closed"
+    }
+    return map_has(m.data, bytes_to_str(key)), ""
+}
+
+func memdb_set(mut m Ref[MemDB], key []u8, val []u8) str {
+    if is_nil(m) || m.closed {
+        return "db is closed"
+    }
+    var d Map[str, str] = m.data
+    map_set(mut d, bytes_to_str(key), bytes_to_str(val))
+    m.data = d
+    return ""
+}
+
+func memdb_delete(mut m Ref[MemDB], key []u8) str {
+    if is_nil(m) || m.closed {
+        return "db is closed"
+    }
+    var d Map[str, str] = m.data
+    map_del(mut d, bytes_to_str(key))
+    m.data = d
+    return ""
+}
+
+func memdb_close(mut m Ref[MemDB]) str {
+    if is_nil(m) {
+        return ""
+    }
+    m.closed = true
+    return ""
+}
+
+func memdb_snapshot(m Ref[MemDB]) (Ref[MemDB], str) {
+    if is_nil(m) || m.closed {
+        return nil, "db is closed"
+    }
+    var cp Map[str, str] = make(Map[str, str])
+    ks := map_keys(m.data)
+    var i i64 = 0
+    for i < len(ks) {
+        k := ks[i]
+        map_set(mut cp, k, map_get(m.data, k))
+        i++
+    }
+    return new(MemDB{data: cp, closed: false}), ""
+}
+
+func sort_entries_asc(es []Entry) []Entry {
+    var out []Entry = make([]Entry, 0)
+    var i i64 = 0
+    for i < len(es) {
+        push(mut out, es[i])
+        i++
+    }
+    i = 1
+    for i < len(out) {
+        cur := out[i]
+        var j i64 = i - 1
+        for j >= 0 && crypto.bytes_cmp(out[j].key, cur.key) > 0 {
+            out[j + 1] = out[j]
+            j--
+        }
+        out[j + 1] = cur
+        i++
+    }
+    return out
+}
+
+func memdb_iterator(m Ref[MemDB], start []u8, end []u8, has_end bool, reverse bool) (Ref[MemIterator], str) {
+    if is_nil(m) || m.closed {
+        return nil, "db is closed"
+    }
+    var matched []Entry = make([]Entry, 0)
+    if !(has_end && crypto.bytes_cmp(start, end) >= 0) {
+        ks := map_keys(m.data)
+        var i i64 = 0
+        for i < len(ks) {
+            k := str_to_bytes(ks[i])
+            if is_key_in_domain(k, start, end, has_end) {
+                v := str_to_bytes(map_get(m.data, ks[i]))
+                push(mut matched, Entry{key: k, value: v})
+            }
+            i++
+        }
+    }
+    sorted := sort_entries_asc(matched)
+    var ordered []Entry = sorted
+    if reverse {
+        var rev []Entry = make([]Entry, 0)
+        var j i64 = len(sorted) - 1
+        for j >= 0 {
+            push(mut rev, sorted[j])
+            j--
+        }
+        ordered = rev
+    }
+    return new(MemIterator{
+        entries: ordered,
+        pos: 0,
+        start: copy_bytes(start),
+        end: copy_bytes(end),
+        has_end: has_end,
+        closed: false,
+    }), ""
+}
+
+func iter_valid(it Ref[MemIterator]) bool {
+    if is_nil(it) || it.closed {
+        return false
+    }
+    return iter_cursor_valid(it.pos, len(it.entries))
+}
+
+func iter_next(mut it Ref[MemIterator]) {
+    if !is_nil(it) && !it.closed {
+        if iter_cursor_valid(it.pos, len(it.entries)) {
+            it.pos = it.pos + 1
+        }
+    }
+}
+
+func iter_key(it Ref[MemIterator]) []u8 {
+    if is_nil(it) || it.closed {
+        return make([]u8, 0)
+    }
+    p := it.pos
+    if !iter_cursor_valid(p, len(it.entries)) {
+        return make([]u8, 0)
+    }
+    return copy_bytes(it.entries[p].key)
+}
+
+func iter_value(it Ref[MemIterator]) []u8 {
+    if is_nil(it) || it.closed {
+        return make([]u8, 0)
+    }
+    p := it.pos
+    if !iter_cursor_valid(p, len(it.entries)) {
+        return make([]u8, 0)
+    }
+    return copy_bytes(it.entries[p].value)
+}
+
+func iter_close(mut it Ref[MemIterator]) {
+    if !is_nil(it) {
+        it.closed = true
+    }
+}
+
+// Atomic Batch
+func memdb_new_batch(m Ref[MemDB]) Ref[MemBatch] {
+    return new(MemBatch{
+        db: m,
+        ops: make([]BatchOp, 0),
+        byte_size: 0,
+        closed: false,
+    })
+}
+
+func batch_set(mut b Ref[MemBatch], key []u8, val []u8) str {
+    if is_nil(b) || b.closed {
+        return "batch is closed"
+    }
+    cur := b.byte_size
+    kl := len(key)
+    vl := len(val)
+    if cur < 0 || cur > DB_MAX_BATCH_BYTES || kl > DB_MAX_KV_BYTES || vl > DB_MAX_KV_BYTES {
+        return "batch size exceeds limit"
+    }
+    ns, ok := batch_byte_size_add(cur, kl, vl)
+    if !ok {
+        return "batch size overflow"
+    }
+    var ops []BatchOp = b.ops
+    push(mut ops, BatchOp{is_del: false, key: copy_bytes(key), value: copy_bytes(val)})
+    b.ops = ops
+    b.byte_size = ns
+    return ""
+}
+
+func batch_delete(mut b Ref[MemBatch], key []u8) str {
+    if is_nil(b) || b.closed {
+        return "batch is closed"
+    }
+    cur := b.byte_size
+    kl := len(key)
+    if cur < 0 || cur > DB_MAX_BATCH_BYTES || kl > DB_MAX_KV_BYTES {
+        return "batch size exceeds limit"
+    }
+    ns, ok := batch_byte_size_add(cur, kl, 0)
+    if !ok {
+        return "batch size overflow"
+    }
+    var ops []BatchOp = b.ops
+    push(mut ops, BatchOp{is_del: true, key: copy_bytes(key), value: make([]u8, 0)})
+    b.ops = ops
+    b.byte_size = ns
+    return ""
+}
+
+func batch_write(mut b Ref[MemBatch]) str {
+    if is_nil(b) || b.closed {
+        return "batch is closed"
+    }
+    if is_nil(b.db) || b.db.closed {
+        return "db is closed"
+    }
+    var d Map[str, str] = b.db.data
+    var i i64 = 0
+    for i < len(b.ops) {
+        op := b.ops[i]
+        ks := bytes_to_str(op.key)
+        if op.is_del {
+            map_del(mut d, ks)
+        } else {
+            map_set(mut d, ks, bytes_to_str(op.value))
+        }
+        i++
+    }
+    var parent Ref[MemDB] = b.db
+    parent.data = d
+    b.ops = make([]BatchOp, 0)
+    b.closed = true
+    return ""
+}
+
+func batch_close(mut b Ref[MemBatch]) {
+    if !is_nil(b) {
+        b.ops = make([]BatchOp, 0)
+        b.closed = true
+    }
+}
+
+// =========================================================================
+// 4. PrefixDB (1:1 prefix_db.go Parity)
+// =========================================================================
+
+func new_prefix_db(parent Ref[MemDB], prefix []u8) Ref[PrefixDB] {
+    return new(PrefixDB{
+        prefix: copy_bytes(prefix),
+        parent: parent,
+    })
+}
+
+func prefixdb_get(p Ref[PrefixDB], key []u8) ([]u8, bool, str) {
+    if is_nil(p) {
+        return make([]u8, 0), false, "nil prefixdb"
+    }
+    return memdb_get(p.parent, concat_bytes(p.prefix, key))
+}
+
+func prefixdb_has(p Ref[PrefixDB], key []u8) (bool, str) {
+    if is_nil(p) {
+        return false, "nil prefixdb"
+    }
+    return memdb_has(p.parent, concat_bytes(p.prefix, key))
+}
+
+func prefixdb_set(mut p Ref[PrefixDB], key []u8, val []u8) str {
+    if is_nil(p) {
+        return "nil prefixdb"
+    }
+    var parent Ref[MemDB] = p.parent
+    return memdb_set(mut parent, concat_bytes(p.prefix, key), val)
+}
+
+func prefixdb_delete(mut p Ref[PrefixDB], key []u8) str {
+    if is_nil(p) {
+        return "nil prefixdb"
+    }
+    var parent Ref[MemDB] = p.parent
+    return memdb_delete(mut parent, concat_bytes(p.prefix, key))
+}
+
+func prefixdb_iterator(p Ref[PrefixDB], start []u8, end []u8, has_end bool, reverse bool) (Ref[MemIterator], str) {
+    if is_nil(p) {
+        return nil, "nil prefixdb"
+    }
+    pstart := concat_bytes(p.prefix, start)
+    var pend []u8 = make([]u8, 0)
+    var phas_end bool = false
+    if has_end {
+        pend = concat_bytes(p.prefix, end)
+        phas_end = true
+    } else if len(p.prefix) > 0 {
+        inc, ok := cp_incr(p.prefix)
+        if ok {
+            pend = inc
+            phas_end = true
+        }
+    }
+    raw_it, err := memdb_iterator(p.parent, pstart, pend, phas_end, reverse)
+    if err != "" {
+        return nil, err
+    }
+    var stripped []Entry = make([]Entry, 0)
+    for iter_valid(raw_it) {
+        rk := iter_key(raw_it)
+        rv := iter_value(raw_it)
+        sk, ok := strip_prefix_bytes(rk, p.prefix)
+        if ok {
+            push(mut stripped, Entry{key: sk, value: rv})
+        }
+        iter_next(mut raw_it)
+    }
+    iter_close(mut raw_it)
+    return new(MemIterator{
+        entries: stripped,
+        pos: 0,
+        start: copy_bytes(start),
+        end: copy_bytes(end),
+        has_end: has_end,
+        closed: false,
+    }), ""
+}
+
+// =========================================================================
+// 5. Binary WAL Frame Codec (Crash-Safe Framing + Checksum)
+// =========================================================================
+
+func put_be32(mut buf []u8, v i64) {
+    push(mut buf, u8((v >> 24) & 255))
+    push(mut buf, u8((v >> 16) & 255))
+    push(mut buf, u8((v >> 8) & 255))
+    push(mut buf, u8(v & 255))
+}
+
+func get_be32(buf []u8, off i64) i64 {
+    if off < 0 || off + 3 >= len(buf) {
+        return 0
+    }
+    return ((i64(buf[off]) & 255) << 24) |
+        ((i64(buf[off + 1]) & 255) << 16) |
+        ((i64(buf[off + 2]) & 255) << 8) |
+        (i64(buf[off + 3]) & 255)
+}
+
+func wal_checksum8(op i64, k []u8, v []u8) []u8 {
+    tag := i64_to_str(op) + ":" + i64_to_str(len(k)) + ":" + bytes_to_str(k) + ":" + i64_to_str(len(v)) + ":" + bytes_to_str(v)
+    h := sha256_hex(tag)
+    bs := crypto.hex_to_bytes(h)
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < 8 && i < len(bs) {
+        push(mut out, bs[i])
+        i++
+    }
+    return out
+}
+
+// Encodes a binary WAL frame: [4B "TM2W"][1B op][4B klen BE][4B vlen BE][key][val][8B sha256[:8]]
+func wal_encode_frame(op i64, k []u8, v []u8) ([]u8, str) {
+    _, ok := wal_frame_total_size(len(k), len(v))
+    if !ok {
+        return make([]u8, 0), "wal frame exceeds max size"
+    }
+    var buf []u8 = make([]u8, 0)
+    push(mut buf, u8(84)) // 'T'
+    push(mut buf, u8(77)) // 'M'
+    push(mut buf, u8(50)) // '2'
+    push(mut buf, u8(87)) // 'W'
+    push(mut buf, u8(op & 255))
+    put_be32(mut buf, len(k))
+    put_be32(mut buf, len(v))
+    var i i64 = 0
+    for i < len(k) {
+        push(mut buf, k[i])
+        i++
+    }
+    i = 0
+    for i < len(v) {
+        push(mut buf, v[i])
+        i++
+    }
+    chk := wal_checksum8(op, k, v)
+    i = 0
+    for i < len(chk) {
+        push(mut buf, chk[i])
+        i++
+    }
+    return buf, ""
+}
+
+// Decodes one binary WAL frame at `off`. Returns (op, key, val, next_off, ok).
+// Safely rejects truncated tails, bad magic, oversized lengths, or corrupted checksums.
+func wal_decode_frame_at(buf []u8, off i64) (i64, []u8, []u8, i64, bool) {
+    blen := len(buf)
+    if off < 0 || off + 21 > blen {
+        return 0, make([]u8, 0), make([]u8, 0), off, false
+    }
+    if i64(buf[off]) != 84 || i64(buf[off + 1]) != 77 || i64(buf[off + 2]) != 50 || i64(buf[off + 3]) != 87 {
+        return 0, make([]u8, 0), make([]u8, 0), off, false
+    }
+    op := i64(buf[off + 4]) & 255
+    klen := get_be32(buf, off + 5)
+    vlen := get_be32(buf, off + 9)
+    tot, ok := wal_frame_total_size(klen, vlen)
+    if !ok || tot > blen - off {
+        return 0, make([]u8, 0), make([]u8, 0), off, false
+    }
+    var k []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < klen {
+        push(mut k, buf[off + 13 + i])
+        i++
+    }
+    var v []u8 = make([]u8, 0)
+    i = 0
+    for i < vlen {
+        push(mut v, buf[off + 13 + klen + i])
+        i++
+    }
+    var got_chk []u8 = make([]u8, 0)
+    i = 0
+    for i < 8 {
+        push(mut got_chk, buf[off + 13 + klen + vlen + i])
+        i++
+    }
+    want_chk := wal_checksum8(op, k, v)
+    if !crypto.bytes_eq_ct(got_chk, want_chk) {
+        return 0, make([]u8, 0), make([]u8, 0), off, false
+    }
+    return op, k, v, off + tot, true
+}

@@ -1,0 +1,261 @@
+package weburl
+
+// 1:1 pure-Aion implementation of gnolang/gno/gno.land/pkg/gnoweb/weburl:
+// Canonical URL parser for gno.land / aion.land web routes:
+//   /r/<ns>/<realm>[:<render_path>][$<mode>][?<query>]
+//   /p/<ns>/<pkg>[$<mode>][?<query>]
+//   /u/<user_or_addr>
+//   /static/<asset>
+//   /status, /search, /map, /playground, /run
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `weburl_len_valid`: enforces max URL length cap (4096 bytes)
+// - `weburl_depth_valid`: enforces max path depth [0, 32] against traversal/DoS
+
+const MAX_WEBURL_LEN   i64 = 4096
+const MAX_WEBURL_DEPTH i64 = 32
+
+const KIND_HOME       i64 = 0
+const KIND_REALM      i64 = 1
+const KIND_PURE       i64 = 2
+const KIND_USER       i64 = 3
+const KIND_STATUS     i64 = 4
+const KIND_SEARCH     i64 = 5
+const KIND_MAP        i64 = 6
+const KIND_PLAYGROUND i64 = 7
+const KIND_RUN        i64 = 8
+const KIND_STATIC     i64 = 9
+const KIND_OTHER      i64 = 10
+
+const MODE_RENDER   str = ""
+const MODE_SOURCE   str = "source"
+const MODE_HELP     str = "help"
+const MODE_FILE     str = "file"
+const MODE_STATE    str = "state"
+const MODE_RAW      str = "raw"
+const MODE_OVERVIEW str = "overview"
+
+type GnoURL struct {
+    raw          str
+    domain       str
+    kind         i64
+    path         str // e.g. "/r/demo/boards"
+    pkg_path     str // e.g. "gno.land/r/demo/boards"
+    render_args  str // e.g. "post/1" after ':'
+    mode         str // "", "source", "help", "file", "state", "raw", "overview"
+    query        str // raw query string after '?'
+    file_param   str // extracted "file=..." param if present
+    is_valid     bool
+}
+
+// =========================================================================
+// 1. Formally Verified URL Length & Depth Guards (nopanic)
+// =========================================================================
+
+func weburl_len_valid(n i64) bool
+    nopanic
+    ensures result ==> (n >= 1 && n <= MAX_WEBURL_LEN)
+    ensures (n < 1) ==> !result
+    ensures (n > MAX_WEBURL_LEN) ==> !result
+{
+    if n < 1 { return false }
+    if n > MAX_WEBURL_LEN { return false }
+    return true
+}
+
+func weburl_depth_valid(depth i64) bool
+    nopanic
+    ensures result ==> (depth >= 0 && depth <= MAX_WEBURL_DEPTH)
+    ensures (depth < 0) ==> !result
+    ensures (depth > MAX_WEBURL_DEPTH) ==> !result
+{
+    if depth < 0 { return false }
+    if depth > MAX_WEBURL_DEPTH { return false }
+    return true
+}
+
+// =========================================================================
+// 2. Query Parameter & Path Parsing Helpers
+// =========================================================================
+
+func url_has_prefix(s str, pre str) bool {
+    if len(s) < len(pre) { return false }
+    return str_slice(s, 0, len(pre)) == pre
+}
+
+func url_query_get(query str, key str) str {
+    if query == "" || key == "" {
+        return ""
+    }
+    n := len(query)
+    var pos i64 = 0
+    for pos <= n {
+        var end i64 = pos
+        for end < n && str_byte(query, end) != 38 { // '&'
+            end++
+        }
+        pair := str_slice(query, pos, end)
+        eq := str_find(pair, "=")
+        if eq > 0 {
+            k := str_slice(pair, 0, eq)
+            if k == key {
+                return str_slice(pair, eq + 1, len(pair))
+            }
+        }
+        if end == n { break }
+        pos = end + 1
+    }
+    return ""
+}
+
+func url_decode_basic(s str) str {
+    var out str = ""
+    var i i64 = 0
+    n := len(s)
+    for i < n {
+        b := str_byte(s, i)
+        if b == 43 { // '+'
+            out = out + " "
+            i++
+        } else if b == 37 && i + 2 < n { // '%'
+            h := str_slice(s, i + 1, i + 3)
+            if h == "20" { out = out + " " }
+            else if h == "22" { out = out + "\"" }
+            else if h == "27" { out = out + "'" }
+            else if h == "28" { out = out + "(" }
+            else if h == "29" { out = out + ")" }
+            else if h == "2C" || h == "2c" { out = out + "," }
+            else if h == "25" { out = out + "%" }
+            else if h == "2F" || h == "2f" { out = out + "/" }
+            else if h == "3A" || h == "3a" { out = out + ":" }
+            else if h == "3F" || h == "3f" { out = out + "?" }
+            else if h == "3D" || h == "3d" { out = out + "=" }
+            else if h == "26" { out = out + "&" }
+            else { out = out + "%" + h }
+            i = i + 3
+        } else {
+            out = out + str_slice(s, i, i + 1)
+            i++
+        }
+    }
+    return out
+}
+
+func is_safe_url_path(p str) bool {
+    if str_find(p, "..") >= 0 {
+        return false
+    }
+    if str_find(p, "\\") >= 0 {
+        return false
+    }
+    var depth i64 = 0
+    var i i64 = 0
+    for i < len(p) {
+        if str_byte(p, i) == 47 {
+            depth++
+        }
+        i++
+    }
+    return weburl_depth_valid(depth)
+}
+
+// Parses a gno.land / aion.land HTTP request target into a structured GnoURL.
+func parse_url(raw_target str, domain str) GnoURL {
+    var dom str = domain
+    if dom == "" {
+        dom = "gno.land"
+    }
+    invalid := GnoURL{
+        raw: raw_target, domain: dom, kind: KIND_OTHER, path: "", pkg_path: "",
+        render_args: "", mode: "", query: "", file_param: "", is_valid: false,
+    }
+    if !weburl_len_valid(len(raw_target)) {
+        return invalid
+    }
+    var path_part str = raw_target
+    var query_part str = ""
+    qidx := str_find(raw_target, "?")
+    if qidx >= 0 {
+        path_part = str_slice(raw_target, 0, qidx)
+        query_part = str_slice(raw_target, qidx + 1, len(raw_target))
+    }
+    if path_part == "" {
+        path_part = "/"
+    }
+    if !is_safe_url_path(path_part) {
+        return invalid
+    }
+
+    // Extract $mode suffix if present (e.g. /r/demo/boards$source or /r/demo/boards$help)
+    var mode str = ""
+    didx := str_find(path_part, "$")
+    if didx >= 0 {
+        mode = str_slice(path_part, didx + 1, len(path_part))
+        path_part = str_slice(path_part, 0, didx)
+    }
+    // Check query-style mode (?source, ?help, ?file=...)
+    file_param := url_decode_basic(url_query_get(query_part, "file"))
+    if mode == "" && file_param != "" {
+        mode = MODE_SOURCE
+    }
+
+    // Extract :render_args for realms (e.g. /r/demo/boards:testboard/1)
+    var render_args str = ""
+    cidx := str_find(path_part, ":")
+    if cidx >= 0 {
+        render_args = str_slice(path_part, cidx + 1, len(path_part))
+        path_part = str_slice(path_part, 0, cidx)
+    }
+
+    // Trim trailing slash (except root "/")
+    for len(path_part) > 1 && str_byte(path_part, len(path_part) - 1) == 47 {
+        path_part = str_slice(path_part, 0, len(path_part) - 1)
+    }
+
+    var kind i64 = KIND_OTHER
+    var pkg_path str = ""
+    if path_part == "/" {
+        kind = KIND_HOME
+    } else if url_has_prefix(path_part, "/r/") {
+        kind = KIND_REALM
+        pkg_path = dom + path_part
+    } else if url_has_prefix(path_part, "/p/") {
+        kind = KIND_PURE
+        pkg_path = dom + path_part
+    } else if url_has_prefix(path_part, "/u/") {
+        kind = KIND_USER
+    } else if path_part == "/status" {
+        kind = KIND_STATUS
+    } else if path_part == "/search" {
+        kind = KIND_SEARCH
+    } else if path_part == "/map" {
+        kind = KIND_MAP
+    } else if path_part == "/playground" {
+        kind = KIND_PLAYGROUND
+    } else if path_part == "/run" {
+        kind = KIND_RUN
+    } else if url_has_prefix(path_part, "/static/") || url_has_prefix(path_part, "/public/") {
+        kind = KIND_STATIC
+    }
+
+    return GnoURL{
+        raw: raw_target,
+        domain: dom,
+        kind: kind,
+        path: path_part,
+        pkg_path: pkg_path,
+        render_args: render_args,
+        mode: mode,
+        query: query_part,
+        file_param: file_param,
+        is_valid: true,
+    }
+}
+
+func url_is_source(u GnoURL) bool {
+    return u.mode == MODE_SOURCE || u.mode == MODE_FILE
+}
+
+func url_is_help(u GnoURL) bool {
+    return u.mode == MODE_HELP
+}

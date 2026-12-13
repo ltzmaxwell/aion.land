@@ -1,0 +1,38 @@
+.PHONY: build gnovm gnovm-test ledger tm2-verify aionland-verify tm2-sim tm2-sim-bug clean
+
+AION_ROOT ?= ../aion
+AIONC ?= $(AION_ROOT)/bin/aionc
+STDLIB ?= $(AION_ROOT)/src/stdlib
+GNOVM := ./bin/gnovm
+CERT_DIR := ./bin/.certs
+FILTER ?=
+
+build: gnovm
+
+gnovm:
+	@mkdir -p $(CERT_DIR)
+	@$(AIONC) check --emit-cert $(CERT_DIR)/avl.cert.json $(STDLIB)/avl
+	@$(AIONC) check --dep-cert $(CERT_DIR)/avl.cert.json --emit-cert $(CERT_DIR)/gnovm.cert.json packages/gnovm
+	@$(AIONC) build --dep-cert $(CERT_DIR)/avl.cert.json --dep-cert $(CERT_DIR)/gnovm.cert.json apps/gnovm-runner/main.ao -o $(GNOVM)
+	@echo "Built $(GNOVM) (certified packages/gnovm)"
+
+gnovm-test: gnovm
+	@python3 scripts/gnovm_test.py $(if $(VERBOSE),-v,) $(if $(SHOW),--show,) $(FILTER)
+
+ledger: gnovm
+	@python3 eval/ledger.py --self-test --verify --runner $(GNOVM)
+
+tm2-verify:
+	@AION_ROOT="$(AION_ROOT)" AIONC="$(AIONC)" STDLIB="$(STDLIB)" bash scripts/verify_tm2.sh
+
+aionland-verify: gnovm tm2-verify
+	@AION_ROOT="$(AION_ROOT)" AIONC="$(AIONC)" STDLIB="$(STDLIB)" bash scripts/verify_aionland.sh
+
+tm2-sim:
+	@$(AIONC) sim --seeds 1..200 --drop-bps 1500 --delay-ms 5..40 --partition --crash-wal apps/tm2-sim/main.ao
+
+tm2-sim-bug:
+	@$(AIONC) sim --seeds 1..100 --drop-bps 1500 --delay-ms 5..40 --partition --shrink apps/tm2-sim/main.ao -- --inject-bug=skip-quorum
+
+clean:
+	@rm -rf bin/ .aion/

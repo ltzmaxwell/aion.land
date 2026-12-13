@@ -1,0 +1,417 @@
+package blockchain
+
+import "../../p2p"
+import "../blockstore"
+import "../state"
+import "../types"
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/bft/blockchain
+// (`BlockPool` & `BlockchainReactor` fast-sync protocol).
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `pool_height_advance_ok`: proves strict contiguous height monotonicity (`cur >= 1 && next == cur + 1`)
+// - `pool_pending_bounds_ok`: proves bounded pending request window (`0 <= pending <= MAX_TOTAL_REQUESTERS`)
+// - `peer_pending_bounds_ok`: proves per-peer request window (`0 <= pending <= MAX_PENDING_PER_PEER`)
+// - `block_request_matches`: proves exact requested-vs-received height equality (prevents relabelled/unrequested block attacks)
+// - `pool_is_caught_up`: proves catch-up condition (`pool_height > max_peer_height`)
+
+const MAX_TOTAL_REQUESTERS i64 = 600
+const MAX_PENDING_PER_PEER i64 = 20
+const BC_MAX_I64           i64 = 9223372036854775807
+
+// =========================================================================
+// 1. Formally Verified Fast-Sync Pool Invariant Kernels (nopanic)
+// =========================================================================
+
+func pool_height_advance_ok(cur_height i64, next_height i64) bool
+    nopanic
+    ensures result ==> (cur_height >= 1 && cur_height < BC_MAX_I64 && next_height == cur_height + 1)
+    ensures (cur_height < 1) ==> !result
+    ensures (cur_height >= BC_MAX_I64) ==> !result
+{
+    if cur_height < 1 {
+        return false
+    }
+    if cur_height >= BC_MAX_I64 {
+        return false
+    }
+    if next_height != cur_height + 1 {
+        return false
+    }
+    return true
+}
+
+func pool_pending_bounds_ok(num_pending i64, max_pending i64) bool
+    nopanic
+    requires max_pending >= 0
+    ensures result ==> (num_pending >= 0 && num_pending <= max_pending)
+    ensures (num_pending < 0) ==> !result
+    ensures (num_pending > max_pending) ==> !result
+{
+    if num_pending < 0 {
+        return false
+    }
+    if num_pending > max_pending {
+        return false
+    }
+    return true
+}
+
+func peer_pending_bounds_ok(peer_pending i64) bool
+    nopanic
+    ensures result ==> (peer_pending >= 0 && peer_pending <= MAX_PENDING_PER_PEER)
+    ensures (peer_pending < 0) ==> !result
+    ensures (peer_pending > MAX_PENDING_PER_PEER) ==> !result
+{
+    if peer_pending < 0 {
+        return false
+    }
+    if peer_pending > MAX_PENDING_PER_PEER {
+        return false
+    }
+    return true
+}
+
+func block_request_matches(req_height i64, resp_height i64) bool
+    nopanic
+    ensures result ==> (req_height >= 1 && resp_height == req_height)
+    ensures (req_height < 1) ==> !result
+    ensures (resp_height < req_height) ==> !result
+    ensures (resp_height > req_height) ==> !result
+{
+    if req_height < 1 {
+        return false
+    }
+    if resp_height < req_height {
+        return false
+    }
+    if resp_height > req_height {
+        return false
+    }
+    return true
+}
+
+func pool_is_caught_up(pool_height i64, max_peer_height i64) bool
+    nopanic
+    requires pool_height >= 1 && max_peer_height >= 0
+    ensures result ==> (pool_height > max_peer_height)
+    ensures (pool_height <= max_peer_height) ==> !result
+{
+    if pool_height <= max_peer_height {
+        return false
+    }
+    return true
+}
+
+// =========================================================================
+// 2. BlockPool & BlockchainReactor State Machine
+// =========================================================================
+
+type PoolPeer struct {
+    id          str
+    height      i64
+    num_pending i64
+    banned      bool
+}
+
+type PoolRequester struct {
+    height      i64
+    peer_id     str
+    has_block   bool
+    block       Block
+}
+
+type OutboundRequest struct {
+    peer_id str
+    height  i64
+}
+
+type BlockPool struct {
+    height          i64 // lowest unverified height needed next
+    max_peer_height i64
+    peers           []PoolPeer
+    requesters      []PoolRequester
+}
+
+func new_block_pool(start_height i64) Ref[BlockPool] {
+    var sh i64 = start_height
+    if sh < 1 {
+        sh = 1
+    }
+    return new(BlockPool{
+        height: sh,
+        max_peer_height: 0,
+        peers: make([]PoolPeer, 0),
+        requesters: make([]PoolRequester, 0),
+    })
+}
+
+func bp_find_peer(peers []PoolPeer, peer_id str) i64 {
+    var i i64 = 0
+    for i < len(peers) {
+        if peers[i].id == peer_id {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+func bp_find_requester(reqs []PoolRequester, h i64) i64 {
+    var i i64 = 0
+    for i < len(reqs) {
+        if reqs[i].height == h {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
+func bp_set_peer_height(mut bp Ref[BlockPool], peer_id str, h i64) {
+    if !is_nil(bp) && h >= 0 {
+        var ps []PoolPeer = bp.peers
+        idx := bp_find_peer(ps, peer_id)
+        if idx < 0 {
+            push(mut ps, PoolPeer{id: peer_id, height: h, num_pending: 0, banned: false})
+        } else {
+            var p PoolPeer = ps[idx]
+            if !p.banned && h > p.height {
+                p.height = h
+            }
+            ps[idx] = p
+        }
+        bp.peers = ps
+        if h > bp.max_peer_height {
+            bp.max_peer_height = h
+        }
+    }
+}
+
+func bp_remove_and_ban_peer(mut bp Ref[BlockPool], peer_id str) {
+    if !is_nil(bp) {
+        var ps []PoolPeer = bp.peers
+        idx := bp_find_peer(ps, peer_id)
+        if idx >= 0 {
+            var p PoolPeer = ps[idx]
+            p.banned = true
+            p.num_pending = 0
+            ps[idx] = p
+            bp.peers = ps
+        }
+        // Clear any pending or unverified blocks from the banned peer so they will be re-requested!
+        var reqs []PoolRequester = make([]PoolRequester, 0)
+        var i i64 = 0
+        for i < len(bp.requesters) {
+            if bp.requesters[i].peer_id != peer_id {
+                push(mut reqs, bp.requesters[i])
+            }
+            i++
+        }
+        bp.requesters = reqs
+    }
+}
+
+func bp_pick_peer_for_height(ps []PoolPeer, h i64) i64 {
+    var best_idx i64 = -1
+    var best_pending i64 = MAX_PENDING_PER_PEER + 1
+    var i i64 = 0
+    for i < len(ps) {
+        p := ps[i]
+        if !p.banned && p.height >= h && peer_pending_bounds_ok(p.num_pending) && p.num_pending < MAX_PENDING_PER_PEER {
+            if p.num_pending < best_pending {
+                best_pending = p.num_pending
+                best_idx = i
+            }
+        }
+        i++
+    }
+    return best_idx
+}
+
+// Schedules block requests up to max_peer_height respecting MAX_TOTAL_REQUESTERS & MAX_PENDING_PER_PEER.
+func bp_make_requests(mut bp Ref[BlockPool]) []OutboundRequest {
+    var out []OutboundRequest = make([]OutboundRequest, 0)
+    if is_nil(bp) {
+        return out
+    }
+    var h i64 = bp.height
+    for h <= bp.max_peer_height {
+        if !pool_pending_bounds_ok(len(bp.requesters), MAX_TOTAL_REQUESTERS) {
+            return out
+        }
+        if len(bp.requesters) >= MAX_TOTAL_REQUESTERS {
+            return out
+        }
+        if bp_find_requester(bp.requesters, h) < 0 {
+            pidx := bp_pick_peer_for_height(bp.peers, h)
+            if pidx < 0 {
+                return out
+            }
+            var ps []PoolPeer = bp.peers
+            var p PoolPeer = ps[pidx]
+            p.num_pending = p.num_pending + 1
+            ps[pidx] = p
+            bp.peers = ps
+
+            var reqs []PoolRequester = bp.requesters
+            push(mut reqs, PoolRequester{
+                height: h,
+                peer_id: p.id,
+                has_block: false,
+                block: empty_block(),
+            })
+            bp.requesters = reqs
+            push(mut out, OutboundRequest{peer_id: p.id, height: h})
+        }
+        h++
+    }
+    return out
+}
+
+// Accepts a received block ONLY if it was explicitly requested from `peer_id` at that exact height!
+// (Prevents unrequested-block DoS & relabelled-height attacks.)
+func bp_add_block(mut bp Ref[BlockPool], peer_id str, blk Block) str {
+    if is_nil(bp) {
+        return "nil BlockPool"
+    }
+    bh := blk.header.height
+    idx := bp_find_requester(bp.requesters, bh)
+    if idx < 0 {
+        return "unrequested block height"
+    }
+    var reqs []PoolRequester = bp.requesters
+    var rq PoolRequester = reqs[idx]
+    if rq.peer_id != peer_id {
+        return "block received from unexpected peer"
+    }
+    if !block_request_matches(rq.height, bh) {
+        return "block header height mismatch"
+    }
+    if rq.has_block {
+        return "duplicate block response"
+    }
+    rq.has_block = true
+    rq.block = blk
+    reqs[idx] = rq
+    bp.requesters = reqs
+
+    var ps []PoolPeer = bp.peers
+    pidx := bp_find_peer(ps, peer_id)
+    if pidx >= 0 {
+        var p PoolPeer = ps[pidx]
+        if p.num_pending > 0 {
+            p.num_pending = p.num_pending - 1
+        }
+        ps[pidx] = p
+        bp.peers = ps
+    }
+    return ""
+}
+
+// Returns block(pool.height) and its sender peer_id if downloaded.
+func bp_peek_first(bp Ref[BlockPool]) (Block, str, bool) {
+    if is_nil(bp) {
+        return empty_block(), "", false
+    }
+    idx := bp_find_requester(bp.requesters, bp.height)
+    if idx < 0 {
+        return empty_block(), "", false
+    }
+    rq := bp.requesters[idx]
+    if !rq.has_block {
+        return empty_block(), "", false
+    }
+    return rq.block, rq.peer_id, true
+}
+
+// Returns block(pool.height) AND block(pool.height + 1) so block(H+1).last_commit can verify block(H)!
+func bp_peek_two_blocks(bp Ref[BlockPool]) (Block, Block, str, bool) {
+    if is_nil(bp) {
+        return empty_block(), empty_block(), "", false
+    }
+    i1 := bp_find_requester(bp.requesters, bp.height)
+    i2 := bp_find_requester(bp.requesters, bp.height + 1)
+    if i1 < 0 || i2 < 0 {
+        return empty_block(), empty_block(), "", false
+    }
+    r1 := bp.requesters[i1]
+    r2 := bp.requesters[i2]
+    if !r1.has_block || !r2.has_block {
+        return empty_block(), empty_block(), "", false
+    }
+    return r1.block, r2.block, r1.peer_id, true
+}
+
+// Advances pool.height by +1 (formally guarded by pool_height_advance_ok) and pops the committed requester.
+func bp_pop_request(mut bp Ref[BlockPool]) str {
+    if is_nil(bp) {
+        return "nil BlockPool"
+    }
+    cur_h := bp.height
+    next_h := cur_h + 1
+    if !pool_height_advance_ok(cur_h, next_h) {
+        return "invalid pool height advance"
+    }
+    var kept []PoolRequester = make([]PoolRequester, 0)
+    var i i64 = 0
+    for i < len(bp.requesters) {
+        if bp.requesters[i].height != cur_h {
+            push(mut kept, bp.requesters[i])
+        }
+        i++
+    }
+    bp.requesters = kept
+    bp.height = next_h
+    return ""
+}
+
+// Serves an incoming BlockchainWireMsg from peer_id using local BlockStore, returning an optional response wire msg.
+func reactor_handle_request(bs Ref[BlockStore], msg_bytes []u8) ([]u8, bool, str) {
+    wm, derr := decode_bc_msg(msg_bytes)
+    if derr != "" {
+        return make([]u8, 0), false, derr
+    }
+    if wm.kind == BC_MSG_STATUS_REQUEST {
+        resp := BlockchainWireMsg{
+            kind: BC_MSG_STATUS_RESPONSE,
+            height: blockstore.bs_height(bs),
+            block: empty_block(),
+        }
+        return encode_bc_msg(resp), true, ""
+    }
+    if wm.kind == BC_MSG_BLOCK_REQUEST {
+        blk, ok := blockstore.bs_load_block(bs, wm.height)
+        if !ok {
+            resp := BlockchainWireMsg{kind: BC_MSG_NO_BLOCK, height: wm.height, block: empty_block()}
+            return encode_bc_msg(resp), true, ""
+        }
+        resp := BlockchainWireMsg{kind: BC_MSG_BLOCK_RESPONSE, height: wm.height, block: blk}
+        return encode_bc_msg(resp), true, ""
+    }
+    return make([]u8, 0), false, ""
+}
+
+// Verifies a fast-synced block(H) against `commit` (either block(H+1).last_commit or peer's seen_commit)
+// using `state.validate_block` AND `types.verify_commit`, then saves it to BlockStore!
+func reactor_verify_and_save_block(
+    st State,
+    mut bs Ref[BlockStore],
+    blk Block,
+    commit Commit
+) str {
+    verr := state.validate_block(st, blk)
+    if verr != "" {
+        return "validate_block failed: " + verr
+    }
+    blk_parts := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
+    bid := BlockID{
+        hash: types.block_hash(blk),
+        parts_header: types.part_set_header(blk_parts),
+    }
+    cerr := types.verify_commit(st.validators, st.chain_id, bid, blk.header.height, commit)
+    if cerr != "" {
+        return "verify_commit failed: " + cerr
+    }
+    return blockstore.bs_save_block(mut bs, blk, blk_parts, commit)
+}

@@ -1,0 +1,448 @@
+package gnoland
+
+import "../../../gnovm"
+import "../../../tm2/pkg/amino"
+import "../../../tm2/pkg/bft/abci"
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/sdk"
+import "../../../tm2/pkg/std"
+import "../../../tm2/pkg/store"
+import "../log"
+import "../sdk/vm"
+import "./ugnot"
+
+// 1:1 pure-Aion implementation of gnolang/gno/gno.land/pkg/gnoland/app.go:
+// Full GnoLand ABCI Application unifying TM2 BaseApp (Auth, Bank, Params, IAVL+ RootMultiStore),
+// GnoVM VMKeeper (all 5 VM messages + 14 VM queries), Genesis InitChainer, atomic rollback,
+// and structured logging.
+
+type AppOptions struct {
+    moniker                    str
+    min_gas_price              GasPrice
+    has_min_gp                 bool
+    skip_genesis_sig_verify    bool
+    halt_height                i64
+    vm_params                  VMParams
+}
+
+type GnoLandApp struct {
+    base       Ref[BaseApp]
+    vmk        Ref[VMKeeper]
+    logger     Ref[Logger]
+    opts       AppOptions
+    genesis    GnoGenesisState
+    height     i64
+    app_hash   []u8
+}
+
+func default_app_options(moniker str) AppOptions {
+    return AppOptions{
+        moniker: moniker,
+        min_gas_price: GasPrice{gas: 1, price: Coin{denom: ugnot.DENOM, amount: 0}},
+        has_min_gp: false,
+        skip_genesis_sig_verify: false,
+        halt_height: 0,
+        vm_params: vm.default_vm_params(),
+    }
+}
+
+func new_gnoland_app(opts AppOptions) Ref[GnoLandApp] {
+    var base Ref[BaseApp] = sdk.new_base_app(opts.moniker)
+    _ = store.rms_mount_store(mut base.rms, vm.STORE_KEY)
+    if opts.has_min_gp {
+        sdk.baseapp_set_min_gas_price(mut base, opts.min_gas_price)
+    }
+    var vmk Ref[VMKeeper] = vm.new_vm_keeper(opts.vm_params)
+    var lg Ref[Logger] = log.new_logger(log.LEVEL_INFO, log.FORMAT_CONSOLE, "gnoland")
+    return new(GnoLandApp{
+        base: base,
+        vmk: vmk,
+        logger: lg,
+        opts: opts,
+        genesis: default_genesis_state(""),
+        height: 0,
+        app_hash: make([]u8, 0),
+    })
+}
+
+// InitChainer: validates genesis state, seeds balances & accounts, executes genesis txs,
+// commits initial IAVL+ AppHash, and returns a ReplayReport.
+func gnoland_init_chain(mut app Ref[GnoLandApp], gs GnoGenesisState) (ReplayReport, str) {
+    empty_rep := ReplayReport{txs_total: 0, txs_ok: 0, txs_failed: 0, first_err: ""}
+    if is_nil(app) {
+        return empty_rep, "nil GnoLandApp"
+    }
+    verr := validate_genesis_state(gs)
+    if verr != "" {
+        return empty_rep, verr
+    }
+    app.genesis = gs
+    var base_app Ref[BaseApp] = app.base
+    base_app.chain_id = gs.chain_id
+
+    // Seed params & genesis balances on a CacheMultiStore branch
+    var cms Ref[CacheMultiStore] = store.rms_cache_multi_store(app.base.rms)
+    var ctx Ref[Context] = new(Context{
+        chain_id: gs.chain_id,
+        block_height: 0,
+        block_time_sec: 0,
+        cms: cms,
+        gas_meter: store.new_infinite_gas_meter(),
+        is_check_tx: false,
+        events: make([]Event, 0),
+    })
+    sdk.params_set(mut ctx, "auth/max_memo_chars", i64_to_str(sdk.MAX_MEMO_CHARS))
+    sdk.params_set(mut ctx, "bank/send_enabled", "true")
+    sdk.params_set(mut ctx, "vm/chain_domain", gs.vm_params.chain_domain)
+    sdk.params_set(mut ctx, "vm/chain_denom", gs.vm_params.chain_denom)
+
+    var i i64 = 0
+    for i < len(gs.balances) {
+        b := gs.balances[i]
+        berr := sdk.bank_add_coins(mut ctx, b.address, b.amount)
+        if berr != "" {
+            return empty_rep, "genesis balance error: " + berr
+        }
+        i++
+    }
+    store.cms_write(mut cms)
+
+    // Replay genesis transactions
+    var total i64 = len(gs.genesis_txs)
+    var ok_cnt i64 = 0
+    var fail_cnt i64 = 0
+    var first_err str = ""
+    i = 0
+    for i < total {
+        resp := gnoland_deliver_tx_ex(mut app, gs.genesis_txs[i].data, app.opts.skip_genesis_sig_verify)
+        if resp.base.code == 0 {
+            ok_cnt++
+        } else {
+            fail_cnt++
+            if first_err == "" {
+                first_err = resp.base.log
+            }
+        }
+        i++
+    }
+    _ = sdk.baseapp_commit(mut app.base)
+    cid := sdk.baseapp_last_commit_id(app.base)
+    app.app_hash = cid.hash
+
+    rep := ReplayReport{txs_total: total, txs_ok: ok_cnt, txs_failed: fail_cnt, first_err: first_err}
+    var fields []LogField = make([]LogField, 0)
+    push(mut fields, LogField{key: "chain_id", val: gs.chain_id})
+    push(mut fields, LogField{key: "genesis_txs", val: i64_to_str(total)})
+    _ = log.logger_info(mut app.logger, 0, "InitChain complete", fields)
+    return rep, ""
+}
+
+func gnoland_begin_block(mut app Ref[GnoLandApp], req RequestBeginBlock) ResponseBeginBlock {
+    if is_nil(app) {
+        return ResponseBeginBlock{base: abci.response_err(1, "nil GnoLandApp")}
+    }
+    if app.opts.halt_height > 0 && req.header.height >= app.opts.halt_height {
+        return ResponseBeginBlock{base: abci.response_err(99, "node reached halt_height")}
+    }
+    app.height = req.header.height
+    return sdk.baseapp_begin_block(mut app.base, req)
+}
+
+// Unified Msg Router: handles both TM2 Bank MsgSend and all 5 GnoVM messages!
+func gnoland_run_msgs(mut app Ref[GnoLandApp], mut ctx Ref[Context], msgs []MsgData) (str, str) {
+    var last_out str = ""
+    var i i64 = 0
+    for i < len(msgs) {
+        m := msgs[i]
+        if m.type_url == sdk.TYPE_URL_MSG_SEND {
+            send_ok_s, has_p := sdk.cms_params_get(ctx.cms, "bank/send_enabled")
+            if has_p && send_ok_s == "false" {
+                return "", "bank send disabled by governance param"
+            }
+            ms, derr := sdk.decode_msg_send(m.payload)
+            if derr != "" {
+                return "", derr
+            }
+            var gm Ref[GasMeter] = ctx.gas_meter
+            gerr := store.gas_consume(mut gm, 2000, "bankSend")
+            if gerr != "" {
+                return "", gerr
+            }
+            serr := sdk.bank_send_coins(mut ctx, ms.from_address, ms.to_address, ms.amount)
+            if serr != "" {
+                return "", serr
+            }
+            last_out = "sent"
+        } else if m.type_url == vm.TYPE_URL_MSG_ADDPKG ||
+                  m.type_url == vm.TYPE_URL_MSG_CALL ||
+                  m.type_url == vm.TYPE_URL_MSG_RUN ||
+                  m.type_url == vm.TYPE_URL_MSG_ENABLEPKG ||
+                  m.type_url == vm.TYPE_URL_MSG_REJECTPKG {
+            var vmk Ref[VMKeeper] = app.vmk
+            out, verr := vm.vm_process_msg(mut vmk, mut ctx, m)
+            if verr != "" {
+                return "", verr
+            }
+            last_out = out
+        } else {
+            return "", "unknown message route: " + m.type_url
+        }
+        i++
+    }
+    return last_out, ""
+}
+
+// Populates MsgData.signers for all 5 GnoVM messages decoded from Amino Any envelopes.
+func gnoland_hydrate_tx_signers(tx_in Tx) (Tx, str) {
+    var tx Tx = tx_in
+    var msgs []MsgData = make([]MsgData, 0)
+    var i i64 = 0
+    for i < len(tx.msgs) {
+        var m MsgData = tx.msgs[i]
+        if len(m.signers) == 0 {
+            if m.type_url == vm.TYPE_URL_MSG_ADDPKG {
+                dm, err := vm.decode_msg_add_package(m.payload)
+                if err != "" { return tx, err }
+                push(mut m.signers, dm.creator)
+            } else if m.type_url == vm.TYPE_URL_MSG_CALL {
+                dm, err := vm.decode_msg_call(m.payload)
+                if err != "" { return tx, err }
+                push(mut m.signers, dm.caller)
+            } else if m.type_url == vm.TYPE_URL_MSG_RUN {
+                dm, err := vm.decode_msg_run(m.payload)
+                if err != "" { return tx, err }
+                push(mut m.signers, dm.caller)
+            } else if m.type_url == vm.TYPE_URL_MSG_ENABLEPKG {
+                dm, err := vm.decode_msg_enable_package(m.payload)
+                if err != "" { return tx, err }
+                push(mut m.signers, dm.caller)
+            } else if m.type_url == vm.TYPE_URL_MSG_REJECTPKG {
+                dm, err := vm.decode_msg_reject_package(m.payload)
+                if err != "" { return tx, err }
+                push(mut m.signers, dm.caller)
+            }
+        }
+        push(mut msgs, m)
+        i++
+    }
+    tx.msgs = msgs
+    return tx, ""
+}
+
+// Decodes a TM2 Amino Tx envelope without forcing TM2's legacy VM payload schema,
+// allowing full GnoLand VM messages (with max_deposit/MemPackage/args) to be hydrated below.
+func gnoland_decode_tx(buf []u8) (Tx, str) {
+    empty := Tx{
+        msgs: make([]MsgData, 0),
+        fee: Fee{gas_wanted: 0, gas_fee: Coin{denom: "", amount: 0}},
+        signatures: make([]Signature, 0),
+        memo: "",
+    }
+    var msgs []MsgData = make([]MsgData, 0)
+    var gw i64 = 0
+    var gf Coin = Coin{denom: "", amount: 0}
+    var sigs []Signature = make([]Signature, 0)
+    var memo str = ""
+    var off i64 = 0
+    for off < len(buf) {
+        fnum, typ, hlen, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hlen
+        if fnum == 1 && typ == amino.TYP3_BYTE_LENGTH {
+            abz, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            env, ae := amino.unmarshal_any(abz, 0)
+            if ae != "" { return empty, ae }
+            var signers []Address = make([]Address, 0)
+            if env.type_url == sdk.TYPE_URL_MSG_SEND {
+                ms, me := sdk.decode_msg_send(env.value)
+                if me != "" { return empty, me }
+                push(mut signers, ms.from_address)
+            }
+            push(mut msgs, MsgData{type_url: env.type_url, signers: signers, payload: env.value})
+            off = off + n
+        } else if fnum == 2 && typ == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            gw = v
+            off = off + n
+        } else if fnum == 3 && typ == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            if len(s) > 0 {
+                c, ce := std.parse_coin(s)
+                if ce != "" { return empty, ce }
+                gf = c
+            }
+            off = off + n
+        } else if fnum == 4 && typ == amino.TYP3_BYTE_LENGTH {
+            sbz, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            var pk []u8 = make([]u8, 0)
+            var sig []u8 = make([]u8, 0)
+            var soff i64 = 0
+            for soff < len(sbz) {
+                sf, st, sh, se := amino.decode_field_key_at(sbz, soff)
+                if se != "" { return empty, se }
+                soff = soff + sh
+                if sf == 1 && st == amino.TYP3_BYTE_LENGTH {
+                    b, sn, sde := amino.decode_byte_slice_at(sbz, soff)
+                    if sde != "" { return empty, sde }
+                    pk = b
+                    soff = soff + sn
+                } else if sf == 2 && st == amino.TYP3_BYTE_LENGTH {
+                    b, sn, sde := amino.decode_byte_slice_at(sbz, soff)
+                    if sde != "" { return empty, sde }
+                    sig = b
+                    soff = soff + sn
+                } else {
+                    return empty, "unexpected field in Signature"
+                }
+            }
+            push(mut sigs, Signature{pub_key: PubKeyEd25519{data: pk}, signature: sig})
+            off = off + n
+        } else if fnum == 5 && typ == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(buf, off)
+            if e != "" { return empty, e }
+            memo = s
+            off = off + n
+        } else {
+            return empty, "unexpected field in Tx"
+        }
+    }
+    return Tx{msgs: msgs, fee: Fee{gas_wanted: gw, gas_fee: gf}, signatures: sigs, memo: memo}, ""
+}
+
+// Executes a raw Tx in CheckTx or DeliverTx mode with full atomic CacheMultiStore + GnoMachine rollback!
+func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_sig bool) (ResponseBase, i64, i64) {
+    if is_nil(app) {
+        return abci.response_err(1, "nil GnoLandApp"), 0, 0
+    }
+    tx0, derr := gnoland_decode_tx(tx_bytes)
+    if derr != "" {
+        return abci.response_err(2, "tx decode failed: " + derr), 0, 0
+    }
+    tx, herr := gnoland_hydrate_tx_signers(tx0)
+    if herr != "" {
+        return abci.response_err(2, "tx signer decode failed: " + herr), 0, 0
+    }
+    gw := tx.fee.gas_wanted
+    if !std.gas_wanted_valid(gw) {
+        return abci.response_err(3, "invalid gas_wanted"), 0, 0
+    }
+    var gm Ref[GasMeter] = store.new_gas_meter(gw)
+    var branch Ref[CacheMultiStore] = store.rms_cache_multi_store(app.base.rms)
+    var ctx Ref[Context] = new(Context{
+        chain_id: app.base.chain_id,
+        block_height: app.base.deliver_height,
+        block_time_sec: app.base.deliver_time,
+        cms: branch,
+        gas_meter: gm,
+        is_check_tx: is_check,
+        events: make([]Event, 0),
+    })
+
+    if !skip_sig {
+        ante_err := sdk.run_ante_handler(mut ctx, tx, len(tx_bytes), app.base.has_min_gp, app.base.min_gas_price)
+        if ante_err != "" {
+            return abci.response_err(4, ante_err), gw, store.gas_consumed_to_limit(gm)
+        }
+    }
+    if is_check {
+        return abci.response_ok(make([]u8, 0)), gw, store.gas_consumed_to_limit(gm)
+    }
+
+    // Snapshot GnoMachine before multi-msg execution so a failure in Msg #2 rolls back Msg #1!
+    var m Ref[GnoMachine] = app.vmk.machine
+    snap_avl := gnovm.store_snapshot(m.store)
+    snap_bc := gnovm.bc_tx_begin(mut m)
+
+    out, msg_err := gnoland_run_msgs(mut app, mut ctx, tx.msgs)
+    if msg_err != "" {
+        var rstats Ref[BcRunStats] = vm.empty_bc_stats()
+        _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+        _ = gnovm.store_rollback(mut m.store, snap_avl)
+        // CacheMultiStore branch is dropped WITHOUT cms_write -> full atomic rollback!
+        return abci.response_err(5, msg_err), gw, store.gas_consumed_to_limit(gm)
+    }
+    store.cms_write(mut branch)
+    return abci.response_ok(str_to_bytes(out)), gw, store.gas_consumed_to_limit(gm)
+}
+
+func gnoland_check_tx(mut app Ref[GnoLandApp], req RequestCheckTx) ResponseCheckTx {
+    base, gw, gu := gnoland_run_tx(mut app, req.tx, true, false)
+    return ResponseCheckTx{base: base, gas_wanted: gw, gas_used: gu}
+}
+
+func gnoland_deliver_tx_ex(mut app Ref[GnoLandApp], tx_bytes []u8, skip_sig bool) ResponseDeliverTx {
+    base, gw, gu := gnoland_run_tx(mut app, tx_bytes, false, skip_sig)
+    return ResponseDeliverTx{base: base, gas_wanted: gw, gas_used: gu}
+}
+
+func gnoland_deliver_tx(mut app Ref[GnoLandApp], req RequestDeliverTx) ResponseDeliverTx {
+    return gnoland_deliver_tx_ex(mut app, req.tx, false)
+}
+
+func gnoland_end_block(mut app Ref[GnoLandApp], req RequestEndBlock) ResponseEndBlock {
+    return sdk.baseapp_end_block(mut app.base, req)
+}
+
+func gnoland_commit(mut app Ref[GnoLandApp]) ResponseCommit {
+    resp := sdk.baseapp_commit(mut app.base)
+    if resp.base.code == 0 {
+        app.app_hash = resp.data
+    }
+    return resp
+}
+
+// =========================================================================
+// Unified ABCI Query Router (vm/*, auth/accounts/*, bank/balances/*, store/*)
+// =========================================================================
+
+func gnoland_query(mut app Ref[GnoLandApp], req RequestQuery) ResponseQuery {
+    if is_nil(app) {
+        return ResponseQuery{base: abci.response_err(1, "nil GnoLandApp"), key: req.data, value: make([]u8, 0), height: req.height, proof_ok: false}
+    }
+    if vm.has_prefix_str(req.path, "vm/") {
+        var vmk Ref[VMKeeper] = app.vmk
+        return vm.vm_query(mut vmk, req)
+    }
+    if vm.has_prefix_str(req.path, "auth/accounts/") {
+        addr_s := str_slice(req.path, 14, len(req.path))
+        addr, aerr := crypto.address_from_bech32(addr_s)
+        if aerr != "" {
+            return ResponseQuery{base: abci.response_err(2, "invalid address: " + aerr), key: req.data, value: make([]u8, 0), height: app.height, proof_ok: false}
+        }
+        var cms Ref[CacheMultiStore] = store.rms_cache_multi_store(app.base.rms)
+        acc, ok := sdk.cms_auth_get_account(cms, addr)
+        if !ok {
+            return ResponseQuery{base: abci.response_err(6, "account not found: " + addr_s), key: req.data, value: make([]u8, 0), height: app.height, proof_ok: false}
+        }
+        js := "{\"address\":\"" + addr_s + "\",\"coins\":\"" + std.coins_to_string(acc.coins) + "\",\"account_number\":" + i64_to_str(acc.account_number) + ",\"sequence\":" + i64_to_str(acc.sequence) + "}"
+        return ResponseQuery{base: abci.response_ok(str_to_bytes(js)), key: str_to_bytes(req.path), value: str_to_bytes(js), height: app.height, proof_ok: false}
+    }
+    if vm.has_prefix_str(req.path, "bank/balances/") {
+        addr_s := str_slice(req.path, 14, len(req.path))
+        addr, aerr := crypto.address_from_bech32(addr_s)
+        if aerr != "" {
+            return ResponseQuery{base: abci.response_err(2, "invalid address: " + aerr), key: req.data, value: make([]u8, 0), height: app.height, proof_ok: false}
+        }
+        var cms Ref[CacheMultiStore] = store.rms_cache_multi_store(app.base.rms)
+        acc, ok := sdk.cms_auth_get_account(cms, addr)
+        var cs_str str = ""
+        if ok {
+            cs_str = std.coins_to_string(acc.coins)
+        }
+        return ResponseQuery{base: abci.response_ok(str_to_bytes(cs_str)), key: str_to_bytes(req.path), value: str_to_bytes(cs_str), height: app.height, proof_ok: false}
+    }
+    if vm.has_prefix_str(req.path, "store/") {
+        rest := str_slice(req.path, 6, len(req.path))
+        sl := str_find(rest, "/")
+        if sl > 0 {
+            sname := str_slice(rest, 0, sl)
+            key_s := str_slice(rest, sl + 1, len(rest))
+            return sdk.baseapp_query_store(app.base, sname, str_to_bytes(key_s), req.height)
+        }
+    }
+    return ResponseQuery{base: abci.response_err(3, "unknown query path: " + req.path), key: req.data, value: make([]u8, 0), height: app.height, proof_ok: false}
+}

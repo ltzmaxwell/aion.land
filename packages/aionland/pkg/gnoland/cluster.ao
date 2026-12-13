@@ -1,0 +1,614 @@
+package gnoland
+
+import "../../../tm2/pkg/bft/abci"
+import "../../../tm2/pkg/bft/consensus"
+import "../../../tm2/pkg/bft/mempool"
+import "../../../tm2/pkg/bft/rpc"
+import "../../../tm2/pkg/bft/state"
+import "../../../tm2/pkg/bft/types"
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/crypto/tmhash"
+import "../../../tm2/pkg/p2p"
+import "../../../tm2/pkg/sdk"
+import "../../../tm2/pkg/std"
+import "../gnoland/ugnot"
+import "../sdk/vm"
+
+// Multi-Validator 4-Node Testchain Bootstrap, Core Genesis Realms, Round-1+ Proposer Failover,
+// Persistent WAL Sync Codec & Fast-Sync Catchup Protocol.
+
+const TESTCHAIN_MAX_VALS   i64 = 64
+const TESTCHAIN_MAX_ROUNDS i64 = 1000
+
+// Formally verified validator index bounds kernel (nopanic).
+func testchain_val_index_valid(val_idx i64, val_count i64) bool
+    nopanic
+    ensures result ==> (val_count >= 1 && val_count <= TESTCHAIN_MAX_VALS && val_idx >= 0 && val_idx < val_count)
+    ensures (val_count < 1) ==> !result
+    ensures (val_count > TESTCHAIN_MAX_VALS) ==> !result
+    ensures (val_idx < 0) ==> !result
+    ensures (val_idx >= val_count) ==> !result
+{
+    if val_count < 1 { return false }
+    if val_count > TESTCHAIN_MAX_VALS { return false }
+    if val_idx < 0 { return false }
+    if val_idx >= val_count { return false }
+    return true
+}
+
+// Formally verified consensus round bounds kernel (nopanic).
+func testchain_round_valid(round i64) bool
+    nopanic
+    ensures result ==> (round >= 0 && round <= TESTCHAIN_MAX_ROUNDS)
+    ensures (round < 0) ==> !result
+    ensures (round > TESTCHAIN_MAX_ROUNDS) ==> !result
+{
+    if round < 0 { return false }
+    if round > TESTCHAIN_MAX_ROUNDS { return false }
+    return true
+}
+
+// =========================================================================
+// 1. Hex & Delimiter Wire Helpers
+// =========================================================================
+
+func hex_char_of_nib(v i64) str {
+    if v == 0 { return "0" }
+    if v == 1 { return "1" }
+    if v == 2 { return "2" }
+    if v == 3 { return "3" }
+    if v == 4 { return "4" }
+    if v == 5 { return "5" }
+    if v == 6 { return "6" }
+    if v == 7 { return "7" }
+    if v == 8 { return "8" }
+    if v == 9 { return "9" }
+    if v == 10 { return "a" }
+    if v == 11 { return "b" }
+    if v == 12 { return "c" }
+    if v == 13 { return "d" }
+    if v == 14 { return "e" }
+    return "f"
+}
+
+func bytes_to_hex(bz []u8) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(bz) {
+        b := i64(bz[i])
+        out = out + hex_char_of_nib(b / 16) + hex_char_of_nib(b % 16)
+        i++
+    }
+    return out
+}
+
+func hex_to_bytes(hx str) []u8 {
+    return tmhash.hex_to_bytes(hx)
+}
+
+func split_char(s str, sep_byte i64) []str {
+    var out []str = make([]str, 0)
+    n := len(s)
+    var pos i64 = 0
+    for pos <= n {
+        var end i64 = pos
+        for end < n && str_byte(s, end) != sep_byte {
+            end++
+        }
+        push(mut out, str_slice(s, pos, end))
+        if end == n { break }
+        pos = end + 1
+    }
+    return out
+}
+
+// Escapes newlines to ';' for single-line WAL / Fast-Sync wire framing.
+func escape_wire_nl(s str) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(s) {
+        if str_byte(s, i) == 10 {
+            out = out + ";"
+        } else {
+            out = out + str_slice(s, i, i + 1)
+        }
+        i++
+    }
+    return out
+}
+
+func unescape_wire_nl(s str) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(s) {
+        if str_byte(s, i) == 59 { // ';'
+            out = out + "\n"
+        } else {
+            out = out + str_slice(s, i, i + 1)
+        }
+        i++
+    }
+    return out
+}
+
+// =========================================================================
+// 2. Canonical N-Validator Testchain Genesis & Core Realms (8 Packages!)
+// =========================================================================
+
+func testchain_val_privkey(chain_id str, idx i64) PrivKeyEd25519 {
+    return crypto.ed25519_gen_privkey_from_secret(str_to_bytes("aion-testchain-val-" + chain_id + "-" + i64_to_str(idx)))
+}
+
+func testchain_dev_privkey(name str) PrivKeyEd25519 {
+    return crypto.ed25519_gen_privkey_from_secret(str_to_bytes("aion-dev-" + name))
+}
+
+func make_genesis_addpkg_tx(creator PrivKeyEd25519, chain_id str, seq i64, mp MemPackage) Bytes {
+    addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(creator))
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, vm.make_msg_add_package_data(VMMsgAddPackage{
+        creator: addr, pkg: mp, send: make([]Coin, 0), max_deposit: vm.ugnot_coins(10000000),
+    }))
+    fee := Fee{gas_wanted: 5000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 0}}
+    return Bytes{data: build_signed_tx(creator, chain_id, 0, seq, msgs, fee, "genesis:" + mp.path)}
+}
+
+func build_testchain_genesis(chain_id str, val_count i64) (GenesisDoc, GnoGenesisState) {
+    var vals []Validator = make([]Validator, 0)
+    var i i64 = 0
+    for i < val_count {
+        pv := testchain_val_privkey(chain_id, i)
+        pk := crypto.ed25519_privkey_pubkey(pv)
+        push(mut vals, types.new_validator(pk, 10))
+        i++
+    }
+    gen := GenesisDoc{
+        genesis_time_sec: 1700000000,
+        chain_id: chain_id,
+        initial_height: 1,
+        consensus_params: abci.default_consensus_params(),
+        validators: vals,
+        app_hash: make([]u8, 0),
+        app_state_json: "{}",
+    }
+
+    pv_alice := testchain_dev_privkey("alice")
+    pv_bob := testchain_dev_privkey("bob")
+    pv_charlie := testchain_dev_privkey("charlie")
+    pv_faucet := testchain_dev_privkey("faucet")
+
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_alice))
+    bob := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_bob))
+    charlie := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_charlie))
+    faucet := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_faucet))
+
+    var gs GnoGenesisState = default_genesis_state(chain_id)
+    push(mut gs.balances, GenesisBalance{address: alice, amount: vm.ugnot_coins(100000000), lock_until_height: 0})
+    push(mut gs.balances, GenesisBalance{address: bob, amount: vm.ugnot_coins(100000000), lock_until_height: 0})
+    push(mut gs.balances, GenesisBalance{address: charlie, amount: vm.ugnot_coins(100000000), lock_until_height: 0})
+    push(mut gs.balances, GenesisBalance{address: faucet, amount: vm.ugnot_coins(1000000000), lock_until_height: 0})
+
+    // 1. gno.land/r/gnoland/home
+    home_src := "package home\nfunc Render(p string) string {\n\treturn \"# Aion.land Live 4-Node BFT2 Testchain\\n\\nWelcome to **aion.land** — 1:1 gno.land in pure zero-GC formally verified Aion.\\n\\n## Flagship Apps\\n- [AI Prediction Market & Verifiable AI Judge Console](/predict) *(Zero-ZK 1-Layer Fraud Proofs + gnoprove Escrow)*\\n- [Verifiable AI Judge Court (`/r/aion/ai_judge`)](/r/aion/ai_judge)\\n- [AI Prediction Market Realm (`/r/aion/predict`)](/r/aion/predict)\\n\\n## Live Core Realms\\n- [Live Block Explorer & 4-Node Quorum](/explorer)\\n- [Interactive Playground & gnoprove Verifier](/playground)\\n- [Verified Vault (gnoprove certified)](/r/demo/vault)\\n- [Counter Realm](/r/demo/counter)\\n- [Message Boards](/r/demo/boards)\\n- [GRC20 AION Token](/r/demo/grc20)\\n- [GovDAO Governance](/r/gov/dao)\\n- [User Registry](/r/sys/users)\\n- [AVL Pure Library](/p/demo/avl)\\n\"\n}\n"
+    var f_home []MemFile = make([]MemFile, 0)
+    push(mut f_home, MemFile{name: "home.gno", body: home_src})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 0, MemPackage{name: "home", path: "gno.land/r/gnoland/home", files: f_home}))
+
+    // 2. gno.land/r/demo/counter
+    cnt_src := "package counter\nvar count int = 0\nfunc Inc(step int) int {\n\tcount = count + step\n\treturn count\n}\nfunc Get() int {\n\treturn count\n}\nfunc Render(path string) string {\n\treturn \"# On-Chain Counter\\n\\nClick **Actions ($help)** above or run `gnokey maketx call` to invoke `Inc(step)`!\\n\\nPath arg: `\" + path + \"`\\n\"\n}\n"
+    var f_cnt []MemFile = make([]MemFile, 0)
+    push(mut f_cnt, MemFile{name: "counter.gno", body: cnt_src})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 1, MemPackage{name: "counter", path: "gno.land/r/demo/counter", files: f_cnt}))
+
+    // 3. gno.land/r/demo/boards
+    brd_src := "package boards\nvar entries string = \"- **genesis**: Welcome to the 4-node Aion.land BFT2 testchain!\\n\"\nvar total int = 1\nfunc Post(author string, msg string) int {\n\ttotal = total + 1\n\tentries = entries + \"- **\" + author + \"**: \" + msg + \"\\n\"\n\treturn total\n}\nfunc Count() int {\n\treturn total\n}\nfunc Render(path string) string {\n\treturn \"# Aion.land Boards\\n\\n\" + entries\n}\n"
+    var f_brd []MemFile = make([]MemFile, 0)
+    push(mut f_brd, MemFile{name: "boards.gno", body: brd_src})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 2, MemPackage{name: "boards", path: "gno.land/r/demo/boards", files: f_brd}))
+
+    // 4. gno.land/p/demo/avl
+    avl_src := "package avl\nfunc Version() string {\n\treturn \"aion-avl-v1\"\n}\n"
+    var f_avl []MemFile = make([]MemFile, 0)
+    push(mut f_avl, MemFile{name: "avl.gno", body: avl_src})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 3, MemPackage{name: "avl", path: "gno.land/p/demo/avl", files: f_avl}))
+
+    // 5. gno.land/r/sys/users (Username Registry)
+    usr_src := "package users\nvar aliceAddr string = \"" + crypto.address_to_bech32(alice) + "\"\nvar bobAddr string = \"" + crypto.address_to_bech32(bob) + "\"\nvar charlieAddr string = \"" + crypto.address_to_bech32(charlie) + "\"\nvar lastUser string = \"\"\nvar lastAddr string = \"\"\nvar listing string = \"- `@alice` -> `" + crypto.address_to_bech32(alice) + "`\\n- `@bob` -> `" + crypto.address_to_bech32(bob) + "`\\n- `@charlie` -> `" + crypto.address_to_bech32(charlie) + "`\\n\"\nfunc Register(name string, addr string) string {\n\tlastUser = name\n\tlastAddr = addr\n\tlisting = listing + \"- `@\" + name + \"` -> `\" + addr + \"`\\n\"\n\treturn \"registered:\" + name\n}\nfunc Resolve(name string) string {\n\tif name == \"alice\" { return aliceAddr }\n\tif name == \"bob\" { return bobAddr }\n\tif name == \"charlie\" { return charlieAddr }\n\tif name == lastUser { return lastAddr }\n\treturn \"\"\n}\nfunc Render(path string) string {\n\treturn \"# System User Registry (`/r/sys/users`)\\n\\n\" + listing\n}\n"
+    var f_usr []MemFile = make([]MemFile, 0)
+    push(mut f_usr, MemFile{name: "users.gno", body: usr_src})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 4, MemPackage{name: "users", path: "gno.land/r/sys/users", files: f_usr}))
+
+    // 6. gno.land/r/demo/grc20 (GRC20 AION Fungible Token)
+    grc_src := "package grc20\nvar totalSupply int = 1000000\nvar balAlice int = 600000\nvar balBob int = 300000\nvar balCharlie int = 100000\nvar balFaucet int = 0\nfunc TotalSupply() int { return totalSupply }\nfunc BalanceOf(owner string) int {\n\tif owner == \"alice\" { return balAlice }\n\tif owner == \"bob\" { return balBob }\n\tif owner == \"charlie\" { return balCharlie }\n\tif owner == \"faucet\" { return balFaucet }\n\treturn 0\n}\nfunc Transfer(from string, to string, amt int) int {\n\tif amt <= 0 { panic(\"amount must be positive\") }\n\tif BalanceOf(from) < amt { panic(\"insufficient grc20 balance\") }\n\tif from == \"alice\" { balAlice = balAlice - amt }\n\tif from == \"bob\" { balBob = balBob - amt }\n\tif from == \"charlie\" { balCharlie = balCharlie - amt }\n\tif from == \"faucet\" { balFaucet = balFaucet - amt }\n\tif to == \"alice\" { balAlice = balAlice + amt }\n\tif to == \"bob\" { balBob = balBob + amt }\n\tif to == \"charlie\" { balCharlie = balCharlie + amt }\n\tif to == \"faucet\" { balFaucet = balFaucet + amt }\n\treturn BalanceOf(to)\n}\nfunc Mint(to string, amt int) int {\n\tif amt <= 0 { panic(\"amount must be positive\") }\n\ttotalSupply = totalSupply + amt\n\tif to == \"alice\" { balAlice = balAlice + amt }\n\tif to == \"bob\" { balBob = balBob + amt }\n\tif to == \"charlie\" { balCharlie = balCharlie + amt }\n\tif to == \"faucet\" { balFaucet = balFaucet + amt }\n\treturn totalSupply\n}\nfunc Render(path string) string {\n\treturn \"# GRC20 Token: AION\\n\\nInitial supply: `1,000,000 AION` (`alice`: 600k, `bob`: 300k, `charlie`: 100k).\\n\\nUse **Actions ($help)** to `Transfer(from, to, amt)` or `Mint(to, amt)`.\\n\"\n}\n"
+    var f_grc []MemFile = make([]MemFile, 0)
+    push(mut f_grc, MemFile{name: "grc20.gno", body: grc_src})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 5, MemPackage{name: "grc20", path: "gno.land/r/demo/grc20", files: f_grc}))
+
+    // 7. gno.land/r/gov/dao (On-Chain Governance DAO)
+    dao_src := "package dao\nvar propCount int = 1\nvar yesVotes int = 3\nvar log string = \"- **Proposal #1**: Activate Aion.land 4-Node BFT2 Testchain (PASSED)\\n\"\nfunc Propose(title string, desc string) int {\n\tpropCount = propCount + 1\n\tlog = log + \"- **Proposal #\" + title + \"**: \" + desc + \"\\n\"\n\treturn propCount\n}\nfunc VoteYes(voter string) int {\n\tyesVotes = yesVotes + 1\n\tlog = log + \"  - Vote YES by **\" + voter + \"**\\n\"\n\treturn yesVotes\n}\nfunc Render(path string) string {\n\treturn \"# Aion.land GovDAO (`/r/gov/dao`)\\n\\n\" + log\n}\n"
+    var f_dao []MemFile = make([]MemFile, 0)
+    push(mut f_dao, MemFile{name: "dao.gno", body: dao_src})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 6, MemPackage{name: "dao", path: "gno.land/r/gov/dao", files: f_dao}))
+
+    // 8. gno.land/r/demo/vault (Formally Verified via gnoprove @requires/@ensures!)
+    vault_src := "package vault\nvar balance int = 1000\n\n// @requires bal >= 0\n// @requires amt >= 0\n// @requires bal >= amt\n// @ensures result >= 0\n// @ensures result == bal - amt\nfunc SafeWithdraw(bal int, amt int) int {\n\treturn bal - amt\n}\n\n// @requires bal >= 0\n// @requires amt >= 0\n// @ensures result >= bal\n// @ensures result == bal + amt\nfunc SafeDeposit(bal int, amt int) int {\n\treturn bal + amt\n}\n\nfunc Deposit(amt int) int {\n\tif amt < 0 { panic(\"negative deposit\") }\n\tbalance = SafeDeposit(balance, amt)\n\treturn balance\n}\n\nfunc Withdraw(amt int) int {\n\tif amt < 0 || amt > balance { panic(\"invalid withdraw\") }\n\tbalance = SafeWithdraw(balance, amt)\n\treturn balance\n}\n\nfunc Balance() int { return balance }\n\nfunc Render(path string) string {\n\treturn \"# Formally Verified Vault (`/r/demo/vault`)\\n\\n> [!NOTE]\\n> Statically certified at deploy time by **gnoprove** (`SafeWithdraw` & `SafeDeposit` conservation proofs).\\n\\nUse **Actions ($help)** to call `Deposit(amt)` or `Withdraw(amt)`.\\n\"\n}\n"
+    var f_vault []MemFile = make([]MemFile, 0)
+    push(mut f_vault, MemFile{name: "vault.gno", body: vault_src})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 7, MemPackage{name: "vault", path: "gno.land/r/demo/vault", files: f_vault}))
+
+    // 9. gno.land/r/aion/ai_judge (Verifiable AI Judge Court — gnoprove certified!)
+    var f_judge []MemFile = make([]MemFile, 0)
+    push(mut f_judge, MemFile{name: "ai_judge.gno", body: genesis_ai_judge_src()})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 8, MemPackage{name: "ai_judge", path: "gno.land/r/aion/ai_judge", files: f_judge}))
+
+    // 10. gno.land/r/aion/predict (Natural-Language Prediction Market — gnoprove certified!)
+    var f_pred []MemFile = make([]MemFile, 0)
+    push(mut f_pred, MemFile{name: "predict.gno", body: genesis_predict_src()})
+    push(mut gs.genesis_txs, make_genesis_addpkg_tx(pv_alice, chain_id, 9, MemPackage{name: "predict", path: "gno.land/r/aion/predict", files: f_pred}))
+
+    return gen, gs
+}
+
+// Boots validator `val_index` out of `val_count` sharing identical genesis state & realms!
+func new_testchain_node(chain_id str, val_index i64, val_count i64, p2p_port i64) (Ref[GnoLandNode], ReplayReport, str) {
+    empty_rep := ReplayReport{txs_total: 0, txs_ok: 0, txs_failed: 0, first_err: ""}
+    if !testchain_val_index_valid(val_index, val_count) {
+        return nil, empty_rep, "invalid val_index or val_count"
+    }
+    gen, gs := build_testchain_genesis(chain_id, val_count)
+    var opts AppOptions = default_app_options("val-" + i64_to_str(val_index))
+    opts.skip_genesis_sig_verify = true
+
+    val_pv := testchain_val_privkey(chain_id, val_index)
+    var p2p_seed []u8 = make([]u8, 32)
+    p2p_seed[0] = u8(50 + val_index)
+    p2p_nk := p2p.node_key_from_seed(p2p_seed)
+    return new_gnoland_node(gen, gs, opts, val_pv, p2p_nk, p2p_port)
+}
+
+// =========================================================================
+// 3. BFT2 Multi-Process Wire Codecs, Round-1+ Failover & Fast-Sync Catchup
+// =========================================================================
+
+// Wire format for Proposal + Txs:
+//   Line 0: "<height>|<round>|<pol_round>|<ts_sec>|<prop_sig_hex>"
+//   Line 1..k: "<tx_hex>"
+func encode_proposal_wire(height i64, round i64, pol_round i64, ts_sec i64, prop_sig []u8, txs []Bytes) str {
+    var out str = i64_to_str(height) + "|" + i64_to_str(round) + "|" + i64_to_str(pol_round) + "|" + i64_to_str(ts_sec) + "|" + bytes_to_hex(prop_sig)
+    var i i64 = 0
+    for i < len(txs) {
+        out = out + "\n" + bytes_to_hex(txs[i].data)
+        i++
+    }
+    return out
+}
+
+func encode_vote_wire(v Vote) str {
+    return i64_to_str(v.vote_type) + "|" +
+        i64_to_str(v.height) + "|" +
+        i64_to_str(v.round) + "|" +
+        i64_to_str(v.validator_index) + "|" +
+        bytes_to_hex(v.validator_address.data) + "|" +
+        i64_to_str(v.timestamp_sec) + "|" +
+        bytes_to_hex(v.block_id.hash) + "|" +
+        i64_to_str(v.block_id.parts_header.total) + "|" +
+        bytes_to_hex(v.block_id.parts_header.hash) + "|" +
+        bytes_to_hex(v.signature)
+}
+
+func decode_vote_wire(line str) (Vote, str) {
+    empty := Vote{
+        vote_type: 0, height: 0, round: 0,
+        block_id: types.zero_block_id(), timestamp_sec: 0,
+        validator_address: crypto.zero_address(), validator_index: 0, signature: make([]u8, 0),
+    }
+    fs := split_char(line, 124) // '|'
+    if len(fs) != 10 {
+        return empty, "invalid vote wire field count"
+    }
+    vaddr, aerr := crypto.address_from_bytes(hex_to_bytes(fs[4]))
+    if aerr != "" {
+        return empty, "invalid vote validator address: " + aerr
+    }
+    bid := BlockID{
+        hash: hex_to_bytes(fs[6]),
+        parts_header: PartSetHeader{total: str_to_i64(fs[7]), hash: hex_to_bytes(fs[8])},
+    }
+    return Vote{
+        vote_type: str_to_i64(fs[0]),
+        height: str_to_i64(fs[1]),
+        round: str_to_i64(fs[2]),
+        validator_index: str_to_i64(fs[3]),
+        validator_address: vaddr,
+        timestamp_sec: str_to_i64(fs[5]),
+        block_id: bid,
+        signature: hex_to_bytes(fs[9]),
+    }, ""
+}
+
+func encode_votes_bundle(vs []Vote) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(vs) {
+        if i > 0 { out = out + "\n" }
+        out = out + encode_vote_wire(vs[i])
+        i++
+    }
+    return out
+}
+
+func decode_votes_bundle(raw str) ([]Vote, str) {
+    var out []Vote = make([]Vote, 0)
+    if raw == "" {
+        return out, ""
+    }
+    lines := split_char(raw, 10)
+    var i i64 = 0
+    for i < len(lines) {
+        if len(lines[i]) > 0 {
+            v, err := decode_vote_wire(lines[i])
+            if err != "" {
+                return make([]Vote, 0), err
+            }
+            push(mut out, v)
+        }
+        i++
+    }
+    return out, ""
+}
+
+func gnoland_bft_is_proposer_round(nd Ref[GnoLandNode], round i64) bool {
+    if is_nil(nd) || is_nil(nd.cs) || !testchain_round_valid(round) {
+        return false
+    }
+    return consensus.cs_is_proposer(nd.cs, round)
+}
+
+func gnoland_bft_is_proposer(nd Ref[GnoLandNode]) bool {
+    return gnoland_bft_is_proposer_round(nd, 0)
+}
+
+type BftProposeOut struct {
+    prop_wire    str
+    self_prevote Vote
+    blk          Block
+    err          str
+}
+
+// Step 1 (Proposer for any round >= 0): Enters round, reaps mempool, proposes block, signs Proposal + Prevote.
+func gnoland_bft_propose_round(mut nd Ref[GnoLandNode], round i64, ts_sec i64) BftProposeOut {
+    empty_v := Vote{
+        vote_type: 0, height: 0, round: 0,
+        block_id: types.zero_block_id(), timestamp_sec: 0,
+        validator_address: crypto.zero_address(), validator_index: 0, signature: make([]u8, 0),
+    }
+    empty_out := BftProposeOut{prop_wire: "", self_prevote: empty_v, blk: consensus.empty_block_val(), err: "nil node"}
+    if is_nil(nd) || !testchain_round_valid(round) {
+        return empty_out
+    }
+    var cs Ref[ConsensusState] = nd.cs
+    var mp Ref[CListMempool] = nd.mempool
+    if !consensus.cs_is_proposer(cs, round) {
+        return BftProposeOut{prop_wire: "", self_prevote: empty_v, blk: consensus.empty_block_val(), err: "not proposer for round"}
+    }
+    er := consensus.cs_enter_new_round(mut cs, round)
+    if er != "" {
+        return BftProposeOut{prop_wire: "", self_prevote: empty_v, blk: consensus.empty_block_val(), err: er}
+    }
+    txs := mempool.mp_reap_max_bytes_max_gas(mp, 1048576, 50000000)
+    prop, blk, _, is_p, perr := consensus.cs_enter_propose(mut cs, round, txs, ts_sec)
+    if perr != "" || !is_p {
+        return BftProposeOut{prop_wire: "", self_prevote: empty_v, blk: consensus.empty_block_val(), err: "propose failed: " + perr}
+    }
+    pv, did_pv, pverr := consensus.cs_enter_prevote(mut cs, round, ts_sec)
+    if pverr != "" || !did_pv {
+        return BftProposeOut{prop_wire: "", self_prevote: empty_v, blk: blk, err: "prevote failed: " + pverr}
+    }
+    wire := encode_proposal_wire(prop.height, prop.round, prop.pol_round, ts_sec, prop.signature, blk.txs)
+    nd.last_prop_wire = wire
+    return BftProposeOut{prop_wire: wire, self_prevote: pv, blk: blk, err: ""}
+}
+
+func gnoland_bft_propose_step(mut nd Ref[GnoLandNode], ts_sec i64) BftProposeOut {
+    return gnoland_bft_propose_round(mut nd, 0, ts_sec)
+}
+
+// Step 1b-core: Parses & verifies proposer Ed25519 Proposal + Block without signing a Prevote
+// (used by both live consensus propose handling AND Fast-Sync / WAL replay so sync never double-signs!).
+func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i64, i64, str) {
+    if is_nil(nd) {
+        return 0, 0, "nil node"
+    }
+    lines := split_char(prop_wire, 10)
+    if len(lines) == 0 {
+        return 0, 0, "empty proposal wire"
+    }
+    hdr := split_char(lines[0], 124)
+    if len(hdr) != 5 {
+        return 0, 0, "malformed proposal header"
+    }
+    p_h := str_to_i64(hdr[0])
+    p_r := str_to_i64(hdr[1])
+    p_pol := str_to_i64(hdr[2])
+    ts_sec := str_to_i64(hdr[3])
+    prop_sig := hex_to_bytes(hdr[4])
+
+    if !testchain_round_valid(p_r) {
+        return 0, 0, "invalid proposal round"
+    }
+    var txs []Bytes = make([]Bytes, 0)
+    var i i64 = 1
+    for i < len(lines) {
+        if len(lines[i]) > 0 {
+            push(mut txs, Bytes{data: hex_to_bytes(lines[i])})
+        }
+        i++
+    }
+
+    var cs Ref[ConsensusState] = nd.cs
+    if cs.height != p_h {
+        return 0, 0, "height mismatch: local=" + i64_to_str(cs.height) + " proposal=" + i64_to_str(p_h)
+    }
+    er := consensus.cs_enter_new_round(mut cs, p_r)
+    if er != "" {
+        return 0, 0, er
+    }
+    proposer, ok_p := consensus.cs_proposer_for_round(cs, p_r)
+    if !ok_p {
+        return 0, 0, "cannot resolve proposer"
+    }
+    blk := state.state_make_block(cs.state, cs.height, txs, cs.last_commit, proposer.address, ts_sec)
+    ps := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
+    bid := BlockID{hash: types.block_hash(blk), parts_header: types.part_set_header(ps)}
+    prop := Proposal{
+        height: p_h, round: p_r, pol_round: p_pol,
+        block_id: bid, timestamp_sec: ts_sec, signature: prop_sig,
+    }
+    rerr := consensus.cs_receive_proposal(mut cs, prop, blk, ps)
+    if rerr != "" {
+        return 0, 0, rerr
+    }
+    nd.last_prop_wire = prop_wire
+    return p_r, ts_sec, ""
+}
+
+// Step 1b (Peer): Receives ProposalWire (for round 0 or failover round 1+), verifies Ed25519 Proposal + Block, returns signed Prevote!
+func gnoland_bft_handle_propose(mut nd Ref[GnoLandNode], prop_wire str) (str, str) {
+    p_r, ts_sec, verr := gnoland_bft_verify_proposal_only(mut nd, prop_wire)
+    if verr != "" {
+        return "", verr
+    }
+    var cs Ref[ConsensusState] = nd.cs
+    pv, did_pv, pverr := consensus.cs_enter_prevote(mut cs, p_r, ts_sec)
+    if pverr != "" || !did_pv {
+        return "", "peer prevote failed: " + pverr
+    }
+    return encode_vote_wire(pv), ""
+}
+
+// Step 2 (Proposer & Peers): Applies >=2/3 Prevotes into ConsensusState, signs & returns Precommit!
+func gnoland_bft_handle_precommit(mut nd Ref[GnoLandNode], prevotes_wire str, ts_sec i64) (str, str) {
+    if is_nil(nd) {
+        return "", "nil node"
+    }
+    pvs, derr := decode_votes_bundle(prevotes_wire)
+    if derr != "" {
+        return "", derr
+    }
+    var cs Ref[ConsensusState] = nd.cs
+    var i i64 = 0
+    for i < len(pvs) {
+        _, _, aerr := consensus.cs_add_vote(mut cs, pvs[i])
+        if aerr != "" {
+            return "", "add prevote failed: " + aerr
+        }
+        i++
+    }
+    pc, did_pc, pcerr := consensus.cs_enter_precommit(mut cs, cs.round, ts_sec)
+    if pcerr != "" || !did_pc {
+        return "", "precommit failed: " + pcerr
+    }
+    return encode_vote_wire(pc), ""
+}
+
+// Step 3 (Proposer & Peers): Applies >=2/3 Precommits, executes GnoLandApp ABCI block,
+// finalizes BFT2 Commit, and stores a CommittedBlockRecord for Fast-Sync & Disk WAL!
+func gnoland_bft_handle_commit(mut nd Ref[GnoLandNode], precommits_wire str) (str, str) {
+    if is_nil(nd) {
+        return "", "nil node"
+    }
+    pcs, derr := decode_votes_bundle(precommits_wire)
+    if derr != "" {
+        return "", derr
+    }
+    var cs Ref[ConsensusState] = nd.cs
+    // Canonical commit determinism: rebuild HeightVoteSet from ONLY the winning `pcs`
+    // precommit bundle so every validator (live 3/4, live 4/4, WAL replay, or Fast-Sync)
+    // derives the exact bit-for-bit identical `cs.last_commit` (and next LastCommitHash!).
+    cs.votes = consensus.new_height_vote_set(cs.state.chain_id, cs.height, cs.state.validators)
+    var i i64 = 0
+    for i < len(pcs) {
+        _, _, aerr := consensus.cs_add_vote(mut cs, pcs[i])
+        if aerr != "" {
+            return "", "add precommit failed: " + aerr
+        }
+        i++
+    }
+    if !cs.has_proposal_block {
+        return "", "missing proposal block for commit"
+    }
+    blk := cs.proposal_block
+    var com_round i64 = cs.round
+    if len(pcs) > 0 {
+        com_round = pcs[0].round
+    }
+    d_res, e_resp, app_hash, eerr := gnoland_execute_block_app(mut nd, blk)
+    if eerr != "" {
+        return "", eerr
+    }
+    _, _, ferr := consensus.cs_finalize_commit(mut cs, com_round, d_res, e_resp.validator_updates, app_hash)
+    if ferr != "" {
+        return "", ferr
+    }
+    var mp Ref[CListMempool] = nd.mempool
+    mempool.mp_update(mut mp, blk.header.height, blk.txs)
+
+    var env Ref[Environment] = nd.rpc_env
+    env.state = cs.state
+    rpc.env_index_block_results(mut env, blk.header.height, blk.txs, d_res, e_resp)
+
+    ah_hex := bytes_to_hex(app_hash)
+    bh_hex := bytes_to_hex(types.block_hash(blk))
+    push(mut nd.committed_blocks, CommittedBlockRecord{
+        height: blk.header.height,
+        round: com_round,
+        ts_sec: blk.header.time_sec,
+        tx_count: len(blk.txs),
+        quorum_cnt: len(pcs),
+        app_hash_hex: ah_hex,
+        block_hash_hex: bh_hex,
+        prop_wire: nd.last_prop_wire,
+        precommits_wire: precommits_wire,
+    })
+    return ah_hex, ""
+}
+
+// Encodes a committed block into a single-line verifiable WAL / Fast-Sync wire frame:
+//   "<escaped_prop_wire>@@<escaped_precommits_wire>"
+func encode_sync_block_line(rec CommittedBlockRecord) str {
+    return escape_wire_nl(rec.prop_wire) + "@@" + escape_wire_nl(rec.precommits_wire)
+}
+
+func gnoland_bft_export_sync_block(nd Ref[GnoLandNode], height i64) (str, bool) {
+    if is_nil(nd) || height < 1 || height > len(nd.committed_blocks) {
+        return "", false
+    }
+    return encode_sync_block_line(nd.committed_blocks[height - 1]), true
+}
+
+// Fast-Sync / Disk WAL Replay: verifies proposer Ed25519 signature + >2/3 Precommit quorum,
+// executes GnoVM + IAVL+, and commits block `H` on a catching-up or restarting node!
+func gnoland_bft_apply_sync_block(mut nd Ref[GnoLandNode], sync_line str) (str, str) {
+    if is_nil(nd) {
+        return "", "nil node"
+    }
+    sep := str_find(sync_line, "@@")
+    if sep <= 0 {
+        return "", "malformed sync block frame"
+    }
+    prop_wire := unescape_wire_nl(str_slice(sync_line, 0, sep))
+    precommits_wire := unescape_wire_nl(str_slice(sync_line, sep + 2, len(sync_line)))
+    // Reset any stale local timeout-propose round state before verifying a committed sync block
+    // (which carries a full >2/3 Ed25519 Precommit certificate).
+    var cs Ref[ConsensusState] = nd.cs
+    cs.round = 0
+    cs.step = consensus.ROUND_STEP_NEW_HEIGHT
+    cs.has_proposal = false
+    cs.has_proposal_block = false
+    cs.votes = consensus.new_height_vote_set(cs.state.chain_id, cs.height, cs.state.validators)
+    _, _, perr := gnoland_bft_verify_proposal_only(mut nd, prop_wire)
+    if perr != "" {
+        return "", "sync propose verify failed: " + perr
+    }
+    return gnoland_bft_handle_commit(mut nd, precommits_wire)
+}

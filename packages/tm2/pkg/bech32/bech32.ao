@@ -1,0 +1,360 @@
+package bech32
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/bech32 (BIP-173 with DecodeNoLimit).
+//
+// Essential-path formal proofs (`nopanic`, Tier-1 + Tier-2 Viper/Silicon):
+// - `bech32_hrp_byte_valid`: guarantees every HRP ASCII byte lies in [33, 126]
+// - `bech32_sep_valid`: guarantees separator index sep >= 1 and at least 6 checksum chars remain
+// - `bech32_charset_idx_valid`: guarantees charset table indexing stays in [0, 31]
+// - `convert_bits_params_valid`: guarantees bit-width params lie in [1, 8] (zero shift UB / acc overflow)
+
+const BECH32_CHARSET str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+// =========================================================================
+// 1. Formally Verified BIP-173 Bounds & Invariant Guards (nopanic)
+// =========================================================================
+
+func bech32_hrp_byte_valid(ch i64) bool
+    nopanic
+    ensures result ==> (ch >= 33 && ch <= 126)
+    ensures (ch < 33) ==> !result
+    ensures (ch > 126) ==> !result
+{
+    if ch < 33 {
+        return false
+    }
+    if ch > 126 {
+        return false
+    }
+    return true
+}
+
+func bech32_sep_valid(sep i64, total_len i64) bool
+    nopanic
+    requires total_len >= 0
+    ensures result ==> (sep >= 1 && sep + 7 <= total_len && total_len >= 8)
+    ensures (sep < 1) ==> !result
+    ensures (sep + 7 > total_len) ==> !result
+{
+    if sep < 1 {
+        return false
+    }
+    if sep + 7 > total_len {
+        return false
+    }
+    return true
+}
+
+func bech32_charset_idx_valid(idx i64) bool
+    nopanic
+    ensures result ==> (idx >= 0 && idx < 32)
+    ensures (idx < 0) ==> !result
+    ensures (idx >= 32) ==> !result
+{
+    if idx < 0 {
+        return false
+    }
+    if idx >= 32 {
+        return false
+    }
+    return true
+}
+
+func convert_bits_params_valid(from_bits i64, to_bits i64) bool
+    nopanic
+    ensures result ==> (from_bits >= 1 && from_bits <= 8 && to_bits >= 1 && to_bits <= 8)
+    ensures (from_bits < 1) ==> !result
+    ensures (from_bits > 8) ==> !result
+    ensures (to_bits < 1) ==> !result
+    ensures (to_bits > 8) ==> !result
+{
+    if from_bits < 1 {
+        return false
+    }
+    if from_bits > 8 {
+        return false
+    }
+    if to_bits < 1 {
+        return false
+    }
+    if to_bits > 8 {
+        return false
+    }
+    return true
+}
+
+func bech32_checksum_shift(j i64) i64
+    nopanic
+    requires j >= 0 && j < 6
+    ensures result >= 0 && result <= 25
+{
+    s := 5 * (5 - j)
+    proof_assert(s >= 0 && s <= 25)
+    return s
+}
+
+// =========================================================================
+// 2. BIP-173 Polymod, Bit Conversion, Encode & Decode (1:1 TM2 Parity)
+// =========================================================================
+
+func polymod(values []i64) i64 {
+    var chk i64 = 1
+    var i i64 = 0
+    for i < len(values) {
+        b := chk >> 25
+        chk = ((chk & 33554431) << 5) ^ values[i]
+        if (b & 1) != 0 {
+            chk = chk ^ 996825010
+        }
+        if (b & 2) != 0 {
+            chk = chk ^ 642813549
+        }
+        if (b & 4) != 0 {
+            chk = chk ^ 513874426
+        }
+        if (b & 8) != 0 {
+            chk = chk ^ 1027748829
+        }
+        if (b & 16) != 0 {
+            chk = chk ^ 705979059
+        }
+        i++
+    }
+    return chk
+}
+
+func hrp_expand(hrp str) []i64 {
+    var out []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < len(hrp) {
+        ch := str_byte(hrp, i)
+        push(mut out, ch >> 5)
+        i++
+    }
+    push(mut out, 0)
+    i = 0
+    for i < len(hrp) {
+        ch := str_byte(hrp, i)
+        push(mut out, ch & 31)
+        i++
+    }
+    return out
+}
+
+func to_lower_ascii(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        ch := str_byte(s, i)
+        if ch >= 65 && ch <= 90 {
+            push(mut out, u8(ch + 32))
+        } else {
+            push(mut out, u8(ch))
+        }
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func validate_hrp(hrp str) str {
+    if len(hrp) == 0 {
+        return "empty hrp"
+    }
+    var i i64 = 0
+    for i < len(hrp) {
+        ch := str_byte(hrp, i)
+        if !bech32_hrp_byte_valid(ch) {
+            return "invalid hrp character"
+        }
+        i++
+    }
+    return ""
+}
+
+// ConvertBits converts a byte slice where each byte represents a `from_bits`-bit group
+// into a byte slice where each byte represents a `to_bits`-bit group.
+func convert_bits(data []u8, from_bits i64, to_bits i64, pad bool) ([]u8, str) {
+    if !convert_bits_params_valid(from_bits, to_bits) {
+        return make([]u8, 0), "invalid bit group size"
+    }
+    var acc i64 = 0
+    var bits i64 = 0
+    var out []u8 = make([]u8, 0)
+    maxv := (1 << to_bits) - 1
+    max_acc := (1 << (from_bits + to_bits - 1)) - 1
+    var i i64 = 0
+    for i < len(data) {
+        v := i64(data[i]) & 255
+        if (v >> from_bits) != 0 {
+            return make([]u8, 0), "invalid data range in convert_bits"
+        }
+        acc = ((acc << from_bits) | v) & max_acc
+        bits = bits + from_bits
+        for bits >= to_bits {
+            bits = bits - to_bits
+            push(mut out, u8((acc >> bits) & maxv))
+        }
+        i++
+    }
+    if pad {
+        if bits > 0 {
+            push(mut out, u8((acc << (to_bits - bits)) & maxv))
+        }
+    } else {
+        if bits >= from_bits || ((acc << (to_bits - bits)) & maxv) != 0 {
+            return make([]u8, 0), "invalid non-zero padding in convert_bits"
+        }
+    }
+    return out, ""
+}
+
+func encode_raw5(hrp str, data5 []u8) (str, str) {
+    herr := validate_hrp(hrp)
+    if herr != "" {
+        return "", herr
+    }
+    low_hrp := to_lower_ascii(hrp)
+    var vals []i64 = hrp_expand(low_hrp)
+    var i i64 = 0
+    for i < len(data5) {
+        d := i64(data5[i]) & 255
+        if !bech32_charset_idx_valid(d) {
+            return "", "invalid 5-bit value"
+        }
+        push(mut vals, d)
+        i++
+    }
+    var j i64 = 0
+    for j < 6 {
+        push(mut vals, 0)
+        j++
+    }
+    pm := polymod(vals) ^ 1
+
+    var out []u8 = str_to_bytes(low_hrp)
+    push(mut out, u8(49)) // '1'
+    i = 0
+    for i < len(data5) {
+        d := i64(data5[i]) & 255
+        if !bech32_charset_idx_valid(d) {
+            return "", "invalid 5-bit value"
+        }
+        push(mut out, u8(str_byte(BECH32_CHARSET, d)))
+        i++
+    }
+    j = 0
+    for j < 6
+        invariant j >= 0 && j <= 6
+    {
+        sh := bech32_checksum_shift(j)
+        d := (pm >> sh) & 31
+        if !bech32_charset_idx_valid(d) {
+            return "", "checksum out of range"
+        }
+        push(mut out, u8(str_byte(BECH32_CHARSET, d)))
+        j++
+    }
+    return bytes_to_str(out), ""
+}
+
+func decode_no_limit_raw5(bech str) (str, []u8, str) {
+    n := len(bech)
+    if n < 8 {
+        return "", make([]u8, 0), "invalid bech32 string length"
+    }
+    // Enforce BIP-173 no-mixed-case rule & ASCII [33, 126]
+    var has_lower i64 = 0
+    var has_upper i64 = 0
+    var i i64 = 0
+    for i < n {
+        ch := str_byte(bech, i)
+        if !bech32_hrp_byte_valid(ch) {
+            return "", make([]u8, 0), "invalid character in bech32 string"
+        }
+        if ch >= 97 && ch <= 122 {
+            has_lower = 1
+        }
+        if ch >= 65 && ch <= 90 {
+            has_upper = 1
+        }
+        i++
+    }
+    if has_lower == 1 && has_upper == 1 {
+        return "", make([]u8, 0), "mixed-case bech32 string"
+    }
+
+    low := to_lower_ascii(bech)
+    var sep i64 = -1
+    i = n - 1
+    for i >= 0 {
+        if str_byte(low, i) == 49 {
+            sep = i
+            break
+        }
+        i--
+    }
+    if !bech32_sep_valid(sep, n) {
+        return "", make([]u8, 0), "invalid bech32 separator position"
+    }
+    hrp := str_slice(low, 0, sep)
+    var data5 []i64 = make([]i64, 0)
+    i = sep + 1
+    for i < n {
+        ch := str_slice(low, i, i + 1)
+        idx := str_find(BECH32_CHARSET, ch)
+        if !bech32_charset_idx_valid(idx) {
+            return "", make([]u8, 0), "invalid bech32 data character"
+        }
+        push(mut data5, idx)
+        i++
+    }
+    var vals []i64 = hrp_expand(hrp)
+    i = 0
+    for i < len(data5) {
+        push(mut vals, data5[i])
+        i++
+    }
+    if polymod(vals) != 1 {
+        return "", make([]u8, 0), "invalid bech32 checksum"
+    }
+    var payload []u8 = make([]u8, 0)
+    plen := len(data5) - 6
+    i = 0
+    for i < plen {
+        push(mut payload, u8(data5[i]))
+        i++
+    }
+    return hrp, payload, ""
+}
+
+// ConvertAndEncode encodes raw bytes to Bech32 (TM2 1:1).
+func convert_and_encode(hrp str, data []u8) (str, str) {
+    converted, err := convert_bits(data, 8, 5, true)
+    if err != "" {
+        return "", "encoding bech32 failed: " + err
+    }
+    return encode_raw5(hrp, converted)
+}
+
+// Encode encodes raw bytes to Bech32 (TM2 1:1).
+func encode(hrp str, data []u8) (str, str) {
+    return convert_and_encode(hrp, data)
+}
+
+// DecodeAndConvert decodes a Bech32 string (without 90-char limit) to HRP and raw bytes (TM2 1:1).
+func decode_and_convert(bech str) (str, []u8, str) {
+    hrp, data5, err := decode_no_limit_raw5(bech)
+    if err != "" {
+        return "", make([]u8, 0), "decoding bech32 failed: " + err
+    }
+    converted, err2 := convert_bits(data5, 5, 8, false)
+    if err2 != "" {
+        return "", make([]u8, 0), "decoding bech32 failed: " + err2
+    }
+    return hrp, converted, ""
+}
+
+// Decode decodes a Bech32 string to HRP and raw bytes (TM2 1:1).
+func decode(bech str) (str, []u8, str) {
+    return decode_and_convert(bech)
+}

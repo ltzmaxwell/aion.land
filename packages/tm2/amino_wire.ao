@@ -1,0 +1,159 @@
+package tm2
+
+import "std/binary"
+import "std/crypto"
+
+// Production Tendermint2 Amino binary wire codec in pure zero-GC Aion.
+// Matches gnolang/gno/tm2/pkg/amino (NameToDisfix prefix + protobuf/amino field wire format).
+
+func bytes_to_hex(bs []u8) str {
+    hex := "0123456789abcdef"
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(bs) {
+        b := bs[i] & 255
+        hi := (b >> 4) & 15
+        lo := b & 15
+        push(mut out, str_byte(hex, hi))
+        push(mut out, str_byte(hex, lo))
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+// Exact Tendermint2 Amino NameToDisfix 4-byte prefix:
+// SHA256(name) -> drop leading 0x00 bytes -> skip 3 disamb bytes -> drop leading 0x00 bytes -> 4 prefix bytes.
+func amino_disamb_prefix(name str) []u8 {
+    hhex := sha256_hex(name)
+    h := crypto.hex_to_bytes(hhex)
+    n := len(h)
+    var i i64 = 0
+    for i < n && h[i] == 0 {
+        i++
+    }
+    i = i + 3
+    for i < n && h[i] == 0 {
+        i++
+    }
+    var pref []u8 = make([]u8, 0)
+    var k i64 = 0
+    for k < 4 {
+        idx := i + k
+        if idx >= 0 && idx < n {
+            push(mut pref, h[idx])
+        } else {
+            push(mut pref, 0)
+        }
+        k++
+    }
+    return pref
+}
+
+func amino_disamb_prefix_hex(name str) str {
+    return bytes_to_hex(amino_disamb_prefix(name))
+}
+
+// Marshals an Ed25519 public key into exact TM2 Amino wire format:
+// [4-byte prefix 1624de64][0x20 length byte][32-byte raw pubkey] = 37 bytes.
+func amino_marshal_pubkey_ed25519(pub_hex str) []u8 {
+    pref := amino_disamb_prefix("tendermint/PubKeyEd25519")
+    raw := crypto.hex_to_bytes(pub_hex)
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(pref) {
+        push(mut out, pref[i])
+        i++
+    }
+    var rlen i64 = len(raw)
+    if rlen >= 0 {
+        _ = binary.append_uvarint(mut out, rlen)
+    }
+    var j i64 = 0
+    for j < len(raw) {
+        push(mut out, raw[j])
+        j++
+    }
+    return out
+}
+
+// Canonical Amino binary wire encoding for a TM2 Tx.
+func amino_encode_tx(tx Tx) []u8 {
+    var buf []u8 = make([]u8, 0)
+    pref := amino_disamb_prefix("std/Tx")
+    var i i64 = 0
+    for i < len(pref) {
+        push(mut buf, pref[i])
+        i++
+    }
+    _ = binary.append_str_field(mut buf, 1, tx.chain_id)
+    var nonce i64 = tx.nonce
+    if nonce < 0 { nonce = 0 }
+    _ = binary.append_uvarint_field(mut buf, 2, nonce)
+    var gw i64 = tx.gas_wanted
+    if gw < 0 { gw = 0 }
+    _ = binary.append_uvarint_field(mut buf, 3, gw)
+    var gf i64 = tx.gas_fee
+    if gf < 0 { gf = 0 }
+    _ = binary.append_uvarint_field(mut buf, 4, gf)
+    _ = binary.append_str_field(mut buf, 5, tx.pkg_path)
+    _ = binary.append_str_field(mut buf, 6, tx.func_name)
+    _ = binary.append_str_field(mut buf, 7, tx.args)
+    _ = binary.append_str_field(mut buf, 8, tx.pub_hex)
+    _ = binary.append_str_field(mut buf, 9, tx.sig_hex)
+    return buf
+}
+
+func amino_decode_tx(buf []u8) (Tx, i64) {
+    var tx Tx = Tx{
+        chain_id: "", nonce: 0, gas_wanted: 0, gas_fee: 0,
+        pkg_path: "", func_name: "", args: "", pub_hex: "", sig_hex: "",
+    }
+    if len(buf) < 4 {
+        return tx, 0
+    }
+    f1, s1, p1 := binary.read_str_field(buf, 4)
+    if p1 < 0 { return tx, 0 }
+    if f1 != 1 { return tx, 0 }
+    tx.chain_id = s1
+
+    f2, v2, p2 := binary.read_uvarint_field(buf, p1)
+    if p2 < 0 { return tx, 0 }
+    if f2 != 2 { return tx, 0 }
+    tx.nonce = v2
+
+    f3, v3, p3 := binary.read_uvarint_field(buf, p2)
+    if p3 < 0 { return tx, 0 }
+    if f3 != 3 { return tx, 0 }
+    tx.gas_wanted = v3
+
+    f4, v4, p4 := binary.read_uvarint_field(buf, p3)
+    if p4 < 0 { return tx, 0 }
+    if f4 != 4 { return tx, 0 }
+    tx.gas_fee = v4
+
+    f5, s5, p5 := binary.read_str_field(buf, p4)
+    if p5 < 0 { return tx, 0 }
+    if f5 != 5 { return tx, 0 }
+    tx.pkg_path = s5
+
+    f6, s6, p6 := binary.read_str_field(buf, p5)
+    if p6 < 0 { return tx, 0 }
+    if f6 != 6 { return tx, 0 }
+    tx.func_name = s6
+
+    f7, s7, p7 := binary.read_str_field(buf, p6)
+    if p7 < 0 { return tx, 0 }
+    if f7 != 7 { return tx, 0 }
+    tx.args = s7
+
+    f8, s8, p8 := binary.read_str_field(buf, p7)
+    if p8 < 0 { return tx, 0 }
+    if f8 != 8 { return tx, 0 }
+    tx.pub_hex = s8
+
+    f9, s9, p9 := binary.read_str_field(buf, p8)
+    if p9 < 0 { return tx, 0 }
+    if f9 != 9 { return tx, 0 }
+    tx.sig_hex = s9
+    return tx, 1
+}

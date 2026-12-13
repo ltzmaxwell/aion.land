@@ -1,0 +1,1064 @@
+package types
+
+import "../../amino"
+import "../../bitarray"
+import "../../crypto"
+import "../../crypto/merkle"
+import "../../crypto/tmhash"
+import "../abci"
+
+// 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/bft/types:
+// BlockID, PartSetHeader, Part, PartSet, Header, Block, Vote, Proposal,
+// CanonicalSignBytes, DuplicateVoteEvidence, Commit, VoteSet, GenesisDoc.
+
+type PartSetHeader struct {
+    total i64
+    hash  []u8
+}
+
+type BlockID struct {
+    hash         []u8
+    parts_header PartSetHeader
+}
+
+type Part struct {
+    index i64
+    bytes []u8
+    proof SimpleProof
+}
+
+type PartSet struct {
+    total        i64
+    hash         []u8
+    parts_ba     Ref[BitArray]
+    parts        []Part
+    has_part     []i64
+    count        i64
+}
+
+type Header struct {
+    version              str
+    chain_id             str
+    height               i64
+    time_sec             i64
+    num_txs              i64
+    total_txs            i64
+    app_version          str
+    last_block_id        BlockID
+    last_commit_hash     []u8
+    data_hash            []u8
+    validators_hash      []u8
+    next_validators_hash []u8
+    consensus_hash       []u8
+    app_hash             []u8
+    last_results_hash    []u8
+    proposer_address     Address
+}
+
+type Vote struct {
+    vote_type         i64
+    height            i64
+    round             i64
+    block_id          BlockID
+    timestamp_sec     i64
+    validator_address Address
+    validator_index   i64
+    signature         []u8
+}
+
+type Proposal struct {
+    height        i64
+    round         i64
+    pol_round     i64
+    block_id      BlockID
+    timestamp_sec i64
+    signature     []u8
+}
+
+type Commit struct {
+    block_id   BlockID
+    precommits []Vote
+    has_vote   []i64
+}
+
+type Block struct {
+    header      Header
+    txs         []Bytes
+    last_commit Commit
+}
+
+type DuplicateVoteEvidence struct {
+    pub_key PubKeyEd25519
+    vote_a  Vote
+    vote_b  Vote
+}
+
+type BlockVotes struct {
+    block_id BlockID
+    sum      i64
+    ba       Ref[BitArray]
+    votes    []Vote
+    has_vote []i64
+}
+
+type VoteSet struct {
+    chain_id       str
+    height         i64
+    round          i64
+    vote_type      i64
+    val_set        Ref[ValidatorSet]
+    votes_ba       Ref[BitArray]
+    votes          []Vote
+    has_vote       []i64
+    sum            i64
+    has_maj23      bool
+    maj23          BlockID
+    by_block_keys  []str
+    by_block_vals  []BlockVotes
+    conflicts      []DuplicateVoteEvidence
+}
+
+type GenesisDoc struct {
+    genesis_time_sec i64
+    chain_id         str
+    initial_height   i64
+    consensus_params ConsensusParams
+    validators       []Validator
+    app_hash         []u8
+    app_state_json   str
+}
+
+// =========================================================================
+// 1. BlockID & Canonical Sign Bytes (Exact Tendermint2 Proto3 Wire Format)
+// =========================================================================
+
+func zero_block_id() BlockID {
+    return BlockID{
+        hash: make([]u8, 0),
+        parts_header: PartSetHeader{total: 0, hash: make([]u8, 0)},
+    }
+}
+
+func block_id_is_zero(bid BlockID) bool {
+    return len(bid.hash) == 0 && bid.parts_header.total == 0 && len(bid.parts_header.hash) == 0
+}
+
+func block_id_equals(a BlockID, b BlockID) bool {
+    return crypto.bytes_eq_ct(a.hash, b.hash) &&
+        a.parts_header.total == b.parts_header.total &&
+        crypto.bytes_eq_ct(a.parts_header.hash, b.parts_header.hash)
+}
+
+func block_id_key(bid BlockID) str {
+    return crypto.bytes_to_hex(bid.hash) + "|" + i64_to_str(bid.parts_header.total) + "|" + crypto.bytes_to_hex(bid.parts_header.hash)
+}
+
+func encode_canonical_part_set_header(psh PartSetHeader) ([]u8, str) {
+    if !part_set_total_valid(psh.total) {
+        return make([]u8, 0), "PartSetHeader.Total out of canonical uint32 range"
+    }
+    var buf []u8 = make([]u8, 0)
+    if psh.total != 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut buf, u64(psh.total))
+    }
+    if len(psh.hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, psh.hash)
+    }
+    return buf, ""
+}
+
+func encode_canonical_block_id(bid BlockID) ([]u8, str) {
+    var buf []u8 = make([]u8, 0)
+    if len(bid.hash) > 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, bid.hash)
+    }
+    psh_bz, err := encode_canonical_part_set_header(bid.parts_header)
+    if err != "" {
+        return make([]u8, 0), err
+    }
+    if len(psh_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, psh_bz)
+    }
+    return buf, ""
+}
+
+// Exact Tendermint2/v0.34 CanonicalVote SignBytes (sized Proto3 canonical message).
+func vote_sign_bytes(chain_id str, v Vote) ([]u8, str) {
+    var buf []u8 = make([]u8, 0)
+    if v.vote_type != 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut buf, u64(v.vote_type))
+    }
+    if v.height != 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_8BYTE)
+        amino.encode_int64(mut buf, v.height)
+    }
+    if v.round != 0 {
+        _ = amino.encode_field_key(mut buf, 3, amino.TYP3_8BYTE)
+        amino.encode_int64(mut buf, v.round)
+    }
+    bid_bz, err := encode_canonical_block_id(v.block_id)
+    if err != "" {
+        return make([]u8, 0), err
+    }
+    if len(bid_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, bid_bz)
+    }
+    var ts_bz []u8 = make([]u8, 0)
+    _ = amino.encode_time_value(mut ts_bz, v.timestamp_sec, 0)
+    if len(ts_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, ts_bz)
+    }
+    if len(chain_id) > 0 {
+        _ = amino.encode_field_key(mut buf, 6, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, chain_id)
+    }
+    return amino.marshal_sized(buf), ""
+}
+
+// Exact Tendermint2/v0.34 CanonicalProposal SignBytes (sized Proto3 canonical message).
+func proposal_sign_bytes(chain_id str, p Proposal) ([]u8, str) {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_VARINT)
+    amino.encode_uvarint(mut buf, u64(PROPOSAL_TYPE))
+    if p.height != 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_8BYTE)
+        amino.encode_int64(mut buf, p.height)
+    }
+    if p.round != 0 {
+        _ = amino.encode_field_key(mut buf, 3, amino.TYP3_8BYTE)
+        amino.encode_int64(mut buf, p.round)
+    }
+    if p.pol_round != 0 {
+        _ = amino.encode_field_key(mut buf, 4, amino.TYP3_VARINT)
+        amino.encode_plain_varint(mut buf, p.pol_round)
+    }
+    bid_bz, err := encode_canonical_block_id(p.block_id)
+    if err != "" {
+        return make([]u8, 0), err
+    }
+    if len(bid_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, bid_bz)
+    }
+    var ts_bz []u8 = make([]u8, 0)
+    _ = amino.encode_time_value(mut ts_bz, p.timestamp_sec, 0)
+    if len(ts_bz) > 0 {
+        _ = amino.encode_field_key(mut buf, 6, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, ts_bz)
+    }
+    if len(chain_id) > 0 {
+        _ = amino.encode_field_key(mut buf, 7, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, chain_id)
+    }
+    return amino.marshal_sized(buf), ""
+}
+
+// =========================================================================
+// 2. PartSet (RFC 6962 Chunking + BitArray Completeness + Proof Verify)
+// =========================================================================
+
+func empty_part() Part {
+    return Part{
+        index: 0,
+        bytes: make([]u8, 0),
+        proof: SimpleProof{total: 0, index: 0, leaf_hash: make([]u8, 0), aunts: make([]Bytes, 0)},
+    }
+}
+
+func new_part_set_from_data(data []u8, part_size i64) Ref[PartSet] {
+    var ps_sz i64 = part_size
+    if ps_sz <= 0 {
+        ps_sz = BLOCK_PART_SIZE_BYTES
+    }
+    n := len(data)
+    var chunks []Bytes = make([]Bytes, 0)
+    if n == 0 {
+        push(mut chunks, merkle.bytes_of(make([]u8, 0)))
+    } else {
+        var off i64 = 0
+        for off < n {
+            var end i64 = off + ps_sz
+            if end > n {
+                end = n
+            }
+            var c []u8 = make([]u8, 0)
+            var i i64 = off
+            for i < end {
+                push(mut c, data[i])
+                i++
+            }
+            push(mut chunks, merkle.bytes_of(c))
+            off = end
+        }
+    }
+    root, proofs := merkle.simple_proofs_from_byte_slices(chunks)
+    total := len(chunks)
+    var ba Ref[BitArray] = bitarray.new_bit_array(total)
+    var parts []Part = make([]Part, 0)
+    var has_p []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < total {
+        _ = bitarray.set_index(mut ba, i, true)
+        push(mut parts, Part{index: i, bytes: chunks[i].data, proof: proofs[i]})
+        push(mut has_p, 1)
+        i++
+    }
+    return new(PartSet{
+        total: total,
+        hash: root,
+        parts_ba: ba,
+        parts: parts,
+        has_part: has_p,
+        count: total,
+    })
+}
+
+func new_part_set_from_header(psh PartSetHeader) Ref[PartSet] {
+    var tot i64 = psh.total
+    if tot < 0 { tot = 0 }
+    var ba Ref[BitArray] = bitarray.new_bit_array(tot)
+    var parts []Part = make([]Part, 0)
+    var has_p []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < tot {
+        push(mut parts, empty_part())
+        push(mut has_p, 0)
+        i++
+    }
+    return new(PartSet{
+        total: tot,
+        hash: psh.hash,
+        parts_ba: ba,
+        parts: parts,
+        has_part: has_p,
+        count: 0,
+    })
+}
+
+func part_set_header(ps Ref[PartSet]) PartSetHeader {
+    if is_nil(ps) {
+        return PartSetHeader{total: 0, hash: make([]u8, 0)}
+    }
+    return PartSetHeader{total: ps.total, hash: ps.hash}
+}
+
+func part_set_is_complete(ps Ref[PartSet]) bool {
+    if is_nil(ps) {
+        return false
+    }
+    return ps.count == ps.total && ps.total > 0
+}
+
+func part_set_add_part(mut ps Ref[PartSet], part Part) (bool, str) {
+    if is_nil(ps) {
+        return false, "nil PartSet"
+    }
+    tot := ps.total
+    if tot < 0 {
+        return false, "invalid PartSet total"
+    }
+    if !part_index_valid(part.index, tot) {
+        return false, "part index out of bounds"
+    }
+    if part.index >= len(ps.has_part) {
+        return false, "part storage mismatch"
+    }
+    if ps.has_part[part.index] == 1 {
+        return false, ""
+    }
+    perr := merkle.simple_proof_verify(part.proof, ps.hash, part.bytes)
+    if perr != "" {
+        return false, "invalid part merkle proof: " + perr
+    }
+    var parts []Part = ps.parts
+    parts[part.index] = part
+    ps.parts = parts
+    var hp []i64 = ps.has_part
+    hp[part.index] = 1
+    ps.has_part = hp
+    var ba Ref[BitArray] = ps.parts_ba
+    _ = bitarray.set_index(mut ba, part.index, true)
+    ps.parts_ba = ba
+    ps.count = ps.count + 1
+    return true, ""
+}
+
+func part_set_reassemble(ps Ref[PartSet]) ([]u8, str) {
+    if !part_set_is_complete(ps) {
+        return make([]u8, 0), "PartSet incomplete"
+    }
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < ps.total {
+        bs := ps.parts[i].bytes
+        var j i64 = 0
+        for j < len(bs) {
+            push(mut out, bs[j])
+            j++
+        }
+        i++
+    }
+    return out, ""
+}
+
+// =========================================================================
+// 3. Header, ConsensusParams, Block & Commit Verification (1:1 Upstream Go TM2 Parity)
+// =========================================================================
+
+func amino_leaf_str(s str) []u8 {
+    if len(s) == 0 {
+        return make([]u8, 0)
+    }
+    var b []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut b, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_string(mut b, s)
+    return b
+}
+
+func amino_leaf_sint64(v i64) []u8 {
+    if v == 0 {
+        return make([]u8, 0)
+    }
+    var b []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut b, 1, amino.TYP3_VARINT)
+    amino.encode_varint(mut b, v)
+    return b
+}
+
+func amino_leaf_time_sec(sec i64) []u8 {
+    if sec == 0 {
+        return make([]u8, 0)
+    }
+    var b []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut b, 1, amino.TYP3_VARINT)
+    amino.encode_uvarint(mut b, u64(sec))
+    return b
+}
+
+func amino_leaf_bytes(bz []u8) []u8 {
+    if len(bz) == 0 {
+        return make([]u8, 0)
+    }
+    var b []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut b, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut b, bz)
+    return b
+}
+
+func amino_leaf_block_id(bid BlockID) []u8 {
+    if len(bid.hash) == 0 && bid.parts_header.total == 0 && len(bid.parts_header.hash) == 0 {
+        return make([]u8, 0)
+    }
+    var b []u8 = make([]u8, 0)
+    if len(bid.hash) > 0 {
+        _ = amino.encode_field_key(mut b, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut b, bid.hash)
+    }
+    if bid.parts_header.total != 0 || len(bid.parts_header.hash) > 0 {
+        var ph []u8 = make([]u8, 0)
+        if bid.parts_header.total != 0 {
+            _ = amino.encode_field_key(mut ph, 1, amino.TYP3_VARINT)
+            amino.encode_varint(mut ph, bid.parts_header.total)
+        }
+        if len(bid.parts_header.hash) > 0 {
+            _ = amino.encode_field_key(mut ph, 2, amino.TYP3_BYTE_LENGTH)
+            amino.encode_byte_slice(mut ph, bid.parts_header.hash)
+        }
+        _ = amino.encode_field_key(mut b, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut b, ph)
+    }
+    return b
+}
+
+func amino_leaf_address(addr Address) []u8 {
+    if len(addr.data) == 0 || crypto.address_is_zero(addr) {
+        return make([]u8, 0)
+    }
+    return amino_leaf_str(crypto.address_to_bech32(addr))
+}
+
+// 1:1 upstream gnolang/gno/tm2/pkg/bft/types ConsensusParams.Hash().
+func consensus_params_hash(cp ConsensusParams) []u8 {
+    var blk []u8 = make([]u8, 0)
+    if cp.block.max_tx_bytes != 0 {
+        _ = amino.encode_field_key(mut blk, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut blk, cp.block.max_tx_bytes)
+    }
+    if cp.block.max_data_bytes != 0 {
+        _ = amino.encode_field_key(mut blk, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut blk, cp.block.max_data_bytes)
+    }
+    if cp.block.max_block_bytes != 0 {
+        _ = amino.encode_field_key(mut blk, 3, amino.TYP3_VARINT)
+        amino.encode_varint(mut blk, cp.block.max_block_bytes)
+    }
+    if cp.block.max_gas != 0 {
+        _ = amino.encode_field_key(mut blk, 4, amino.TYP3_VARINT)
+        amino.encode_varint(mut blk, cp.block.max_gas)
+    }
+    if cp.block.time_iota_ms != 0 {
+        _ = amino.encode_field_key(mut blk, 5, amino.TYP3_VARINT)
+        amino.encode_varint(mut blk, cp.block.time_iota_ms)
+    }
+    var val []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(cp.validator.pub_key_type_urls) {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut val, cp.validator.pub_key_type_urls[i])
+        i++
+    }
+    var buf []u8 = make([]u8, 0)
+    if len(blk) > 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, blk)
+    }
+    if len(val) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, val)
+    }
+    return tmhash.sum(buf)
+}
+
+// 1:1 upstream gnolang/gno/tm2/pkg/bft/types Header.Hash() (byte-for-byte Go parity!).
+func header_hash(h Header) []u8 {
+    if len(h.validators_hash) == 0 {
+        return make([]u8, 0)
+    }
+    var fields []Bytes = make([]Bytes, 0)
+    push(mut fields, merkle.bytes_of(amino_leaf_str(h.version)))
+    push(mut fields, merkle.bytes_of(amino_leaf_str(h.chain_id)))
+    push(mut fields, merkle.bytes_of(amino_leaf_sint64(h.height)))
+    push(mut fields, merkle.bytes_of(amino_leaf_time_sec(h.time_sec)))
+    push(mut fields, merkle.bytes_of(amino_leaf_sint64(h.num_txs)))
+    push(mut fields, merkle.bytes_of(amino_leaf_sint64(h.total_txs)))
+    push(mut fields, merkle.bytes_of(amino_leaf_str(h.app_version)))
+    push(mut fields, merkle.bytes_of(amino_leaf_block_id(h.last_block_id)))
+    push(mut fields, merkle.bytes_of(amino_leaf_bytes(h.last_commit_hash)))
+    push(mut fields, merkle.bytes_of(amino_leaf_bytes(h.data_hash)))
+    push(mut fields, merkle.bytes_of(amino_leaf_bytes(h.validators_hash)))
+    push(mut fields, merkle.bytes_of(amino_leaf_bytes(h.next_validators_hash)))
+    push(mut fields, merkle.bytes_of(amino_leaf_bytes(h.consensus_hash)))
+    push(mut fields, merkle.bytes_of(amino_leaf_bytes(h.app_hash)))
+    push(mut fields, merkle.bytes_of(amino_leaf_bytes(h.last_results_hash)))
+    push(mut fields, merkle.bytes_of(amino_leaf_address(h.proposer_address)))
+    return merkle.simple_hash_from_byte_slices(fields)
+}
+
+func txs_hash(txs []Bytes) []u8 {
+    if len(txs) == 0 {
+        return make([]u8, 0)
+    }
+    var hashes []Bytes = make([]Bytes, 0)
+    var i i64 = 0
+    for i < len(txs) {
+        push(mut hashes, merkle.bytes_of(tmhash.sum(txs[i].data)))
+        i++
+    }
+    return merkle.simple_hash_from_byte_slices(hashes)
+}
+
+func empty_vote() Vote {
+    return Vote{
+        vote_type: 0,
+        height: 0,
+        round: 0,
+        block_id: zero_block_id(),
+        timestamp_sec: 0,
+        validator_address: crypto.zero_address(),
+        validator_index: 0,
+        signature: make([]u8, 0),
+    }
+}
+
+func empty_commit() Commit {
+    return Commit{
+        block_id: zero_block_id(),
+        precommits: make([]Vote, 0),
+        has_vote: make([]i64, 0),
+    }
+}
+
+func commit_hash(c Commit) []u8 {
+    if len(c.precommits) == 0 {
+        return make([]u8, 0)
+    }
+    var bzs []Bytes = make([]Bytes, 0)
+    var i i64 = 0
+    for i < len(c.precommits) {
+        if i < len(c.has_vote) && c.has_vote[i] == 1 {
+            push(mut bzs, merkle.bytes_of(encode_vote_amino(c.precommits[i])))
+        } else {
+            push(mut bzs, merkle.bytes_of(make([]u8, 0)))
+        }
+        i++
+    }
+    return merkle.simple_hash_from_byte_slices(bzs)
+}
+
+func make_block(h Header, txs []Bytes, last_commit Commit) Block {
+    var hdr Header = h
+    hdr.num_txs = len(txs)
+    hdr.data_hash = txs_hash(txs)
+    hdr.last_commit_hash = commit_hash(last_commit)
+    return Block{header: hdr, txs: txs, last_commit: last_commit}
+}
+
+func block_hash(b Block) []u8 {
+    return header_hash(b.header)
+}
+
+// Verifies a Commit against `val_set`, `chain_id`, `block_id`, and `height`:
+// - Rejects mismatched validator count, duplicate/wrong validator index, non-precommit votes,
+//   wrong height/block_id, invalid Ed25519 signatures, and < +2/3 Byzantine voting power.
+func verify_commit(vs Ref[ValidatorSet], chain_id str, bid BlockID, height i64, commit Commit) str {
+    if is_nil(vs) || len(vs.validators) == 0 {
+        return "empty validator set"
+    }
+    if height < 1 {
+        return "invalid commit height"
+    }
+    n_vals := len(vs.validators)
+    if len(commit.precommits) != n_vals || len(commit.has_vote) != n_vals {
+        return "commit precommits length mismatch with validator set"
+    }
+    if !block_id_equals(commit.block_id, bid) {
+        return "commit block_id mismatch"
+    }
+    tot := vs.total_voting_power
+    if tot <= 0 || tot > MAX_TOTAL_VOTING_POWER {
+        return "invalid total voting power"
+    }
+    var tallied i64 = 0
+    var commit_round i64 = -1
+    var i i64 = 0
+    for i < n_vals {
+        if commit.has_vote[i] == 1 {
+            v := commit.precommits[i]
+            if v.vote_type != PRECOMMIT_TYPE {
+                return "non-precommit vote in commit"
+            }
+            if v.height != height {
+                return "vote height mismatch in commit"
+            }
+            if commit_round < 0 {
+                commit_round = v.round
+            } else if v.round != commit_round {
+                return "inconsistent round in commit"
+            }
+            if v.validator_index != i {
+                return "vote validator_index mismatch"
+            }
+            val := vs.validators[i]
+            if !crypto.address_equals(v.validator_address, val.address) {
+                return "vote validator_address mismatch"
+            }
+            if !block_id_equals(v.block_id, bid) {
+                return "vote block_id mismatch in commit"
+            }
+            sb, sberr := vote_sign_bytes(chain_id, v)
+            if sberr != "" {
+                return sberr
+            }
+            if !crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
+                return "invalid Ed25519 signature in commit"
+            }
+            if val.voting_power <= 0 {
+                return "non-positive validator voting power"
+            }
+            nt, ok := voting_power_add_safe(tallied, val.voting_power)
+            if !ok {
+                return "tallied power overflow"
+            }
+            tallied = nt
+        }
+        i++
+    }
+    if tallied < 0 {
+        return "invalid tallied power"
+    }
+    if tallied > MAX_TOTAL_VOTING_POWER {
+        return "tallied power exceeds maximum"
+    }
+    if !bft_has_quorum(tot, tallied) {
+        return "insufficient voting power for +2/3 Byzantine commit"
+    }
+    return ""
+}
+
+// =========================================================================
+// 4. VoteSet (BitArray + +2/3 Maj23 + Equivocation Detection + MakeCommit)
+// =========================================================================
+
+func new_vote_set(chain_id str, height i64, round i64, vote_type i64, vs Ref[ValidatorSet]) (Ref[VoteSet], str) {
+    if !height_round_valid(height, round) {
+        return nil, "invalid height or round for VoteSet"
+    }
+    if !vote_msg_type_valid(vote_type) {
+        return nil, "invalid vote type"
+    }
+    if is_nil(vs) || len(vs.validators) == 0 {
+        return nil, "empty validator set"
+    }
+    n := len(vs.validators)
+    var votes []Vote = make([]Vote, 0)
+    var hv []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < n {
+        push(mut votes, empty_vote())
+        push(mut hv, 0)
+        i++
+    }
+    return new(VoteSet{
+        chain_id: chain_id,
+        height: height,
+        round: round,
+        vote_type: vote_type,
+        val_set: vs,
+        votes_ba: bitarray.new_bit_array(n),
+        votes: votes,
+        has_vote: hv,
+        sum: 0,
+        has_maj23: false,
+        maj23: zero_block_id(),
+        by_block_keys: make([]str, 0),
+        by_block_vals: make([]BlockVotes, 0),
+        conflicts: make([]DuplicateVoteEvidence, 0),
+    }), ""
+}
+
+func new_block_votes(bid BlockID, n_vals i64) BlockVotes {
+    var votes []Vote = make([]Vote, 0)
+    var hv []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < n_vals {
+        push(mut votes, empty_vote())
+        push(mut hv, 0)
+        i++
+    }
+    return BlockVotes{
+        block_id: bid,
+        sum: 0,
+        ba: bitarray.new_bit_array(n_vals),
+        votes: votes,
+        has_vote: hv,
+    }
+}
+
+// Adds a verified vote to the VoteSet.
+// Returns (added, conflicting_evidence_found, err).
+func vote_set_add_vote(mut vset Ref[VoteSet], v Vote) (bool, bool, str) {
+    if is_nil(vset) || is_nil(vset.val_set) {
+        return false, false, "nil VoteSet"
+    }
+    if v.height != vset.height || v.round != vset.round || v.vote_type != vset.vote_type {
+        return false, false, "vote height/round/type mismatch"
+    }
+    n_vals := len(vset.val_set.validators)
+    if !vote_val_index_valid(v.validator_index, n_vals) {
+        return false, false, "invalid validator index"
+    }
+    val := vset.val_set.validators[v.validator_index]
+    if !crypto.address_equals(val.address, v.validator_address) {
+        return false, false, "validator address mismatch"
+    }
+    sb, sberr := vote_sign_bytes(vset.chain_id, v)
+    if sberr != "" {
+        return false, false, sberr
+    }
+    if !crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
+        return false, false, "invalid vote Ed25519 signature"
+    }
+
+    idx := v.validator_index
+    // Check if validator already voted
+    if vset.has_vote[idx] == 1 {
+        existing := vset.votes[idx]
+        if block_id_equals(existing.block_id, v.block_id) {
+            return false, false, "" // Idempotent duplicate
+        }
+        // Equivocation! Record DuplicateVoteEvidence!
+        var confs []DuplicateVoteEvidence = vset.conflicts
+        push(mut confs, DuplicateVoteEvidence{pub_key: val.pub_key, vote_a: existing, vote_b: v})
+        vset.conflicts = confs
+        return false, true, "conflicting vote (equivocation detected)"
+    }
+
+    // Record primary vote
+    var vs_votes []Vote = vset.votes
+    vs_votes[idx] = v
+    vset.votes = vs_votes
+    var vs_hv []i64 = vset.has_vote
+    vs_hv[idx] = 1
+    vset.has_vote = vs_hv
+    var ba Ref[BitArray] = vset.votes_ba
+    _ = bitarray.set_index(mut ba, idx, true)
+    vset.votes_ba = ba
+
+    tot := vset.val_set.total_voting_power
+    if vset.sum >= 0 && vset.sum <= MAX_TOTAL_VOTING_POWER && val.voting_power > 0 {
+        ns, ok := voting_power_add_safe(vset.sum, val.voting_power)
+        if ok {
+            vset.sum = ns
+        }
+    }
+
+    // Track per-BlockID votes & check for +2/3 majority
+    bkey := block_id_key(v.block_id)
+    var bidx i64 = -1
+    var i i64 = 0
+    for i < len(vset.by_block_keys) {
+        if vset.by_block_keys[i] == bkey {
+            bidx = i
+            break
+        }
+        i++
+    }
+    var bkeys []str = vset.by_block_keys
+    var bvals []BlockVotes = vset.by_block_vals
+    if bidx < 0 {
+        push(mut bkeys, bkey)
+        push(mut bvals, new_block_votes(v.block_id, n_vals))
+        bidx = len(bvals) - 1
+    }
+    var bv BlockVotes = bvals[bidx]
+    var bvv []Vote = bv.votes
+    bvv[idx] = v
+    bv.votes = bvv
+    var bvh []i64 = bv.has_vote
+    bvh[idx] = 1
+    bv.has_vote = bvh
+    var bba Ref[BitArray] = bv.ba
+    _ = bitarray.set_index(mut bba, idx, true)
+    bv.ba = bba
+    if bv.sum >= 0 && bv.sum <= MAX_TOTAL_VOTING_POWER && val.voting_power > 0 {
+        nbs, bok := voting_power_add_safe(bv.sum, val.voting_power)
+        if bok {
+            bv.sum = nbs
+        }
+    }
+    bvals[bidx] = bv
+    vset.by_block_keys = bkeys
+    vset.by_block_vals = bvals
+
+    if !vset.has_maj23 {
+        bv_sum := bv.sum
+        if tot > 0 && tot <= MAX_TOTAL_VOTING_POWER && bv_sum >= 0 && bv_sum <= MAX_TOTAL_VOTING_POWER {
+            if bft_has_quorum(tot, bv_sum) {
+                vset.has_maj23 = true
+                vset.maj23 = v.block_id
+            }
+        }
+    }
+    return true, false, ""
+}
+
+func vote_set_has_two_thirds_any(vset Ref[VoteSet]) bool {
+    if is_nil(vset) || is_nil(vset.val_set) {
+        return false
+    }
+    tot := vset.val_set.total_voting_power
+    s := vset.sum
+    if tot <= 0 || tot > MAX_TOTAL_VOTING_POWER || s < 0 || s > MAX_TOTAL_VOTING_POWER {
+        return false
+    }
+    return bft_has_quorum(tot, s)
+}
+
+func vote_set_two_thirds_majority(vset Ref[VoteSet]) (BlockID, bool) {
+    if is_nil(vset) || !vset.has_maj23 {
+        return zero_block_id(), false
+    }
+    return vset.maj23, true
+}
+
+func vote_set_make_commit(vset Ref[VoteSet]) (Commit, str) {
+    if is_nil(vset) || vset.vote_type != PRECOMMIT_TYPE {
+        return empty_commit(), "MakeCommit requires Precommit VoteSet"
+    }
+    if !vset.has_maj23 || block_id_is_zero(vset.maj23) {
+        return empty_commit(), "no non-nil +2/3 majority for MakeCommit"
+    }
+    bkey := block_id_key(vset.maj23)
+    var i i64 = 0
+    for i < len(vset.by_block_keys) {
+        if vset.by_block_keys[i] == bkey {
+            bv := vset.by_block_vals[i]
+            return Commit{
+                block_id: vset.maj23,
+                precommits: bv.votes,
+                has_vote: bv.has_vote,
+            }, ""
+        }
+        i++
+    }
+    return empty_commit(), "majority block votes not found"
+}
+
+// =========================================================================
+// 5. Exact Upstream Consensus Wire Messages (NewRoundStep, HasVote) & EvidencePool
+// =========================================================================
+
+const TYPE_URL_NEW_ROUND_STEP str = "/tm.NewRoundStepMessage"
+const TYPE_URL_HAS_VOTE       str = "/tm.HasVoteMessage"
+const EVIDENCE_MAX_AGE_BLOCKS i64 = 100000
+
+// Formally verified evidence age window check (nopanic).
+func evidence_age_valid(ev_height i64, cur_height i64, max_age i64) bool
+    nopanic
+    requires max_age >= 0 && cur_height >= 0
+    ensures result ==> (ev_height >= 1 && ev_height <= cur_height && cur_height - ev_height <= max_age)
+    ensures (ev_height < 1) ==> !result
+    ensures (ev_height > cur_height) ==> !result
+{
+    if ev_height < 1 {
+        return false
+    }
+    if ev_height > cur_height {
+        return false
+    }
+    if cur_height - ev_height > max_age {
+        return false
+    }
+    return true
+}
+
+// 1:1 upstream gnolang/gno/tm2/pkg/bft/consensus NewRoundStepMessage Amino Any encoding.
+func encode_new_round_step_any(height i64, round i64, step i64, secs_since_start i64, last_commit_round i64) []u8 {
+    var val []u8 = make([]u8, 0)
+    if height != 0 {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, height)
+    }
+    if round != 0 {
+        _ = amino.encode_field_key(mut val, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, round)
+    }
+    if step != 0 {
+        _ = amino.encode_field_key(mut val, 3, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut val, u64(step))
+    }
+    if secs_since_start != 0 {
+        _ = amino.encode_field_key(mut val, 4, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, secs_since_start)
+    }
+    if last_commit_round != 0 {
+        _ = amino.encode_field_key(mut val, 5, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, last_commit_round)
+    }
+    return amino.marshal_any(TYPE_URL_NEW_ROUND_STEP, val)
+}
+
+// 1:1 upstream gnolang/gno/tm2/pkg/bft/consensus HasVoteMessage Amino Any encoding.
+func encode_has_vote_any(height i64, round i64, vote_type i64, index i64) []u8 {
+    var val []u8 = make([]u8, 0)
+    if height != 0 {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, height)
+    }
+    if round != 0 {
+        _ = amino.encode_field_key(mut val, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, round)
+    }
+    if vote_type != 0 {
+        _ = amino.encode_field_key(mut val, 3, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut val, u64(vote_type))
+    }
+    if index != 0 {
+        _ = amino.encode_field_key(mut val, 4, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, index)
+    }
+    return amino.marshal_any(TYPE_URL_HAS_VOTE, val)
+}
+
+// Cryptographically verifies Byzantine DuplicateVoteEvidence against ValidatorSet & age window.
+func verify_duplicate_vote_evidence(ev DuplicateVoteEvidence, vs Ref[ValidatorSet], chain_id str, cur_height i64) str {
+    va := ev.vote_a
+    vb := ev.vote_b
+    if va.height != vb.height || va.round != vb.round || va.vote_type != vb.vote_type {
+        return "votes do not match in height/round/type"
+    }
+    if !crypto.address_equals(va.validator_address, vb.validator_address) {
+        return "votes are from different validators"
+    }
+    if block_id_equals(va.block_id, vb.block_id) {
+        return "votes are for the same BlockID (not equivocation)"
+    }
+    if cur_height < 0 {
+        return "negative current height"
+    }
+    if !evidence_age_valid(va.height, cur_height, EVIDENCE_MAX_AGE_BLOCKS) {
+        return "evidence outside valid height window"
+    }
+    _, val, ok := valset_get_by_address(vs, va.validator_address)
+    if !ok {
+        return "validator not in ValidatorSet"
+    }
+    sba, ea := vote_sign_bytes(chain_id, va)
+    if ea != "" { return ea }
+    sbb, eb := vote_sign_bytes(chain_id, vb)
+    if eb != "" { return eb }
+    if !crypto.ed25519_pubkey_verify(val.pub_key, sba, va.signature) {
+        return "invalid signature on VoteA"
+    }
+    if !crypto.ed25519_pubkey_verify(val.pub_key, sbb, vb.signature) {
+        return "invalid signature on VoteB"
+    }
+    return ""
+}
+
+type EvidencePool struct {
+    chain_id str
+    pending  []DuplicateVoteEvidence
+    seen_ids []str
+}
+
+func new_evidence_pool(chain_id str) Ref[EvidencePool] {
+    return new(EvidencePool{
+        chain_id: chain_id,
+        pending: make([]DuplicateVoteEvidence, 0),
+        seen_ids: make([]str, 0),
+    })
+}
+
+func evidence_key(ev DuplicateVoteEvidence) str {
+    return i64_to_str(ev.vote_a.height) + ":" + i64_to_str(ev.vote_a.round) + ":" + i64_to_str(ev.vote_a.vote_type) + ":" + crypto.address_to_bech32(ev.vote_a.validator_address)
+}
+
+func evpool_add_evidence(mut ep Ref[EvidencePool], ev DuplicateVoteEvidence, vs Ref[ValidatorSet], cur_height i64) str {
+    if is_nil(ep) {
+        return "nil EvidencePool"
+    }
+    verr := verify_duplicate_vote_evidence(ev, vs, ep.chain_id, cur_height)
+    if verr != "" {
+        return verr
+    }
+    key := evidence_key(ev)
+    var i i64 = 0
+    for i < len(ep.seen_ids) {
+        if ep.seen_ids[i] == key {
+            return "" // already recorded
+        }
+        i++
+    }
+    var sids []str = ep.seen_ids
+    push(mut sids, key)
+    ep.seen_ids = sids
+    var p []DuplicateVoteEvidence = ep.pending
+    push(mut p, ev)
+    ep.pending = p
+    return ""
+}
+
+func evpool_pending_count(ep Ref[EvidencePool]) i64 {
+    if is_nil(ep) {
+        return 0
+    }
+    return len(ep.pending)
+}

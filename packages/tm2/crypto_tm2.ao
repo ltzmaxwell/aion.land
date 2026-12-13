@@ -1,0 +1,64 @@
+package tm2
+
+import "std/crypto"
+
+// Production Tendermint2 Crypto helpers:
+// - tmhash.SumTruncated (first 20 bytes of SHA-256 of raw Ed25519 pubkey)
+// - PR #6504 small-order Ed25519 public key rejection
+// - Strict RFC 8032 signature verification
+
+func tmhash_sum_hex(raw []u8) str {
+    return sha256_hex(bytes_to_str(raw))
+}
+
+// Exact Tendermint2 PubKeyEd25519.Address(): SHA256(raw_32B_pubkey)[:20] as 40-char lowercase hex.
+func ed25519_tm2_address_hex(pub_hex str) str {
+    raw := crypto.hex_to_bytes(pub_hex)
+    full := sha256_hex(bytes_to_str(raw))
+    if len(full) >= 40 {
+        return str_slice(full, 0, 40)
+    }
+    return full
+}
+
+// PR #6504: Reject all Ed25519 small-order public key encodings (order 1, 2, 4, 8),
+// clearing the top sign bit of byte 31 (index 31) before comparing canonical & non-canonical encodings.
+func ed25519_is_small_order(pub_hex str) i64 {
+    raw := crypto.hex_to_bytes(pub_hex)
+    if len(raw) != 32 {
+        return 1
+    }
+    var norm []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < 32 {
+        var b i64 = raw[i] & 255
+        if i == 31 {
+            b = b & 127
+        }
+        push(mut norm, b)
+        i++
+    }
+    h := bytes_to_hex(norm)
+    switch h {
+    case "0000000000000000000000000000000000000000000000000000000000000000",
+         "0100000000000000000000000000000000000000000000000000000000000000",
+         "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+         "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+         "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+         "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f":
+        return 1
+    default:
+        return 0
+    }
+}
+
+func ed25519_verify_strict(pub_hex str, msg str, sig_hex str) i64 {
+    if len(pub_hex) != 64 || len(sig_hex) != 128 {
+        return 0
+    }
+    if ed25519_is_small_order(pub_hex) == 1 {
+        return 0
+    }
+    return ed25519_verify(pub_hex, msg, sig_hex)
+}

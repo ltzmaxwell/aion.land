@@ -1,0 +1,6 @@
+bin/
+.aion/
+.DS_Store
+__pycache__/
+*.pyc
+testchain/data/

@@ -1,0 +1,47 @@
+package main
+
+import "../../packages/aionland"
+import "../../packages/tm2"
+import "std/crypto"
+
+// `aionkey` — Pure-Aion CLI Wallet, Address Generator & Amino Transaction Signer.
+
+func main() i64 {
+    if args_len() < 3 {
+        print_str("usage:\n  aionkey addr <seed_hex>\n  aionkey sign <seed_hex> <chain_id> <seq> <fee> <msg_type> <target> <payload>\n")
+        return 1
+    }
+    cmd := args_get(1)
+    seed := args_get(2)
+
+    if cmd == "addr" {
+        pub := ed25519_pubkey(seed)
+        aion_addr := crypto.pubkey_to_addr(pub)
+        tm2_addr := tm2.ed25519_tm2_address_hex(pub)
+        pref := tm2.amino_disamb_prefix_hex("tendermint/PubKeyEd25519")
+        print_str("pubkey=" + pub + " addr=" + aion_addr + " tm2_addr=" + tm2_addr + " amino_prefix=" + pref + "\n")
+        return 0
+    }
+
+    if cmd == "sign" && args_len() >= 9 {
+        chain_id := args_get(3)
+        seq := str_to_i64(args_get(4))
+        fee := str_to_i64(args_get(5))
+        msg_type := args_get(6)
+        target := args_get(7)
+        payload := args_get(8)
+        tx := aionland.sdk_sign_tx(seed, chain_id, seq, 500000, fee, msg_type, target, payload)
+        wire := aionland.sdk_encode_tx(tx)
+        dec, dec_ok := aionland.sdk_decode_tx(wire)
+        sender, ver_ok := aionland.sdk_verify_tx(dec)
+        var verified i64 = 0
+        if dec_ok == 1 && ver_ok == 1 && len(sender) > 0 {
+            verified = 1
+        }
+        print_str("sender=" + sender + " sig=" + tx.sig_hex + " wire_bytes=" + i64_to_str(len(wire)) + " verified=" + i64_to_str(verified) + "\n")
+        return 0
+    }
+
+    print_str("unknown command: " + cmd + "\n")
+    return 1
+}

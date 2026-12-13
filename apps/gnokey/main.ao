@@ -1,0 +1,437 @@
+package main
+
+import "../../packages/aionland/pkg/gnoclient"
+import "../../packages/aionland/pkg/gnoland"
+import "../../packages/aionland/pkg/keyscli"
+import "../../packages/aionland/pkg/sdk/vm"
+import "../../packages/tm2/pkg/crypto/tmhash"
+import "../../packages/tm2/pkg/sdk"
+
+// 1:1 pure-Aion gno.land/cmd/gnokey — Offline + Live Remote RPC Client CLI:
+//   gnokey version
+//   gnokey addr <name> <secret>
+//   gnokey query <status|balance|account|render|qeval|paths|file|funcs> [--remote host:port] [args...]
+//   gnokey maketx send [--remote host:port] [--broadcast] <secret> <chain_id> <to_bech32> <amount> [gas] [fee]
+//   gnokey maketx addpkg [--remote host:port] [--broadcast] <secret> <chain_id> <pkg_path> <file.gno> [gas] [fee]
+//   gnokey maketx call [--remote host:port] [--broadcast] <secret> <chain_id> <pkg_path> <func> <args_csv> [gas] [fee]
+//   gnokey maketx run [--remote host:port] [--broadcast] <secret> <chain_id> <file.gno> [gas] [fee]
+//   gnokey cla sign <secret> <text>
+
+const GNOKEY_VERSION str = "aionkey-v1.0.0 (1:1 gno.land/cmd/gnokey pure-Aion)"
+
+func parse_host_port(remote str) (str, i64) {
+    var s str = remote
+    if vm.has_prefix_str(s, "http://") {
+        s = str_slice(s, 7, len(s))
+    }
+    c := str_find(s, ":")
+    if c <= 0 {
+        return "127.0.0.1", 26657
+    }
+    return str_slice(s, 0, c), str_to_i64(str_slice(s, c + 1, len(s)))
+}
+
+func url_encode_basic(s str) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        if b == 32 { out = out + "%20" }
+        else if b == 47 { out = out + "%2F" }
+        else if b == 58 { out = out + "%3A" }
+        else if b == 63 { out = out + "%3F" }
+        else if b == 38 { out = out + "%26" }
+        else if b == 61 { out = out + "%3D" }
+        else if b == 34 { out = out + "%22" }
+        else { out = out + str_slice(s, i, i + 1) }
+        i++
+    }
+    return out
+}
+
+func http_call(host str, port i64, method str, target str, body str) (i64, str) {
+    fd := tcp_connect(host, port)
+    if fd < 0 {
+        return 0, "cannot connect to " + host + ":" + i64_to_str(port)
+    }
+    req := method + " " + target + " HTTP/1.1\r\nHost: " + host + ":" + i64_to_str(port) +
+        "\r\nContent-Type: text/plain\r\nContent-Length: " + i64_to_str(len(body)) +
+        "\r\nConnection: close\r\n\r\n" + body
+    _ = tcp_write(fd, req)
+    raw := tcp_read(fd, 1048576)
+    _ = tcp_close(fd)
+    if len(raw) < 12 {
+        return 0, "empty HTTP response"
+    }
+    code := str_to_i64(str_slice(raw, 9, 12))
+    sep := str_find(raw, "\r\n\r\n")
+    var rbody str = ""
+    if sep >= 0 {
+        rbody = str_slice(raw, sep + 4, len(raw))
+    }
+    return code, rbody
+}
+
+func fetch_account_num_seq(host str, port i64, bech32_addr str) (i64, i64, str) {
+    code, body := http_call(host, port, "GET", "/abci_query_raw?path=" + url_encode_basic("auth/accounts/" + bech32_addr) + "&data=", "")
+    if code != 200 {
+        return 0, 0, "account lookup failed: " + body
+    }
+    an := gnoclient.parse_json_i64_field(body, "account_number")
+    sq := gnoclient.parse_json_i64_field(body, "sequence")
+    return an, sq, ""
+}
+
+func basename_of(p str) str {
+    var last i64 = -1
+    var i i64 = 0
+    for i < len(p) {
+        if str_byte(p, i) == 47 { last = i }
+        i++
+    }
+    if last < 0 { return p }
+    return str_slice(p, last + 1, len(p))
+}
+
+func extract_pkg_name_from_gno(src str) str {
+    idx := str_find(src, "package ")
+    if idx < 0 { return "main" }
+    pos := idx + 8
+    var end i64 = pos
+    for end < len(src) {
+        b := str_byte(src, end)
+        if b == 10 || b == 13 || b == 32 || b == 9 { break }
+        end++
+    }
+    return str_slice(src, pos, end)
+}
+
+func main() i64 {
+    if args_len() < 2 {
+        print_str("usage:\n  gnokey version\n  gnokey addr <name> <secret>\n  gnokey query <status|balance|account|render|qeval|paths|file|funcs> [--remote host:port] [args...]\n  gnokey maketx <send|addpkg|call|run> [--remote host:port] [--broadcast] ...\n  gnokey cla sign <secret> <text>\n")
+        return 0
+    }
+    cmd := args_get(1)
+    if cmd == "version" {
+        print_str(GNOKEY_VERSION + "\n")
+        return 0
+    }
+    if cmd == "addr" && args_len() >= 4 {
+        var kb Ref[KeyBase] = keyscli.new_keybase()
+        rec, err := keyscli.keybase_add_from_secret(mut kb, args_get(2), args_get(3))
+        if err != "" {
+            print_str("error: " + err + "\n")
+            return 1
+        }
+        print_str("name=" + rec.name + " g1=" + rec.bech32_g1 + " aion1=" + rec.bech32_aion1 + "\n")
+        return 0
+    }
+
+    // Parse optional --remote and --broadcast flags anywhere in args[2..]
+    var remote str = "127.0.0.1:26657"
+    var broadcast bool = false
+    var pos_args []str = make([]str, 0)
+    var ai i64 = 2
+    for ai < args_len() {
+        a := args_get(ai)
+        if a == "--remote" && ai + 1 < args_len() {
+            remote = args_get(ai + 1)
+            ai = ai + 2
+        } else if a == "--broadcast" {
+            broadcast = true
+            ai = ai + 1
+        } else {
+            push(mut pos_args, a)
+            ai = ai + 1
+        }
+    }
+    rhost, rport := parse_host_port(remote)
+
+    // Live RPC queries: gnokey query <subcmd> [--remote host:port] [arg1] [arg2]
+    if cmd == "query" && len(pos_args) >= 1 {
+        sub := pos_args[0]
+        if sub == "status" {
+            code, body := http_call(rhost, rport, "GET", "/status", "")
+            print_str(body + "\n")
+            if code == 200 { return 0 }
+            return 1
+        }
+        if sub == "balance" && len(pos_args) >= 2 {
+            code, body := http_call(rhost, rport, "GET", "/abci_query_raw?path=" + url_encode_basic("bank/balances/" + pos_args[1]) + "&data=", "")
+            print_str(body + "\n")
+            if code == 200 { return 0 }
+            return 1
+        }
+        if sub == "account" && len(pos_args) >= 2 {
+            code, body := http_call(rhost, rport, "GET", "/abci_query_raw?path=" + url_encode_basic("auth/accounts/" + pos_args[1]) + "&data=", "")
+            print_str(body + "\n")
+            if code == 200 { return 0 }
+            return 1
+        }
+        if sub == "render" && len(pos_args) >= 2 {
+            var rarg str = ""
+            if len(pos_args) >= 3 { rarg = pos_args[2] }
+            code, body := http_call(rhost, rport, "GET", "/abci_query_raw?path=vm%2Fqrender&data=" + url_encode_basic(pos_args[1] + ":" + rarg), "")
+            print_str(body + "\n")
+            if code == 200 { return 0 }
+            return 1
+        }
+        if sub == "qeval" && len(pos_args) >= 3 {
+            code, body := http_call(rhost, rport, "GET", "/abci_query_raw?path=vm%2Fqeval&data=" + url_encode_basic(pos_args[1] + "." + pos_args[2]), "")
+            print_str(body + "\n")
+            if code == 200 { return 0 }
+            return 1
+        }
+        if sub == "paths" {
+            var pre str = ""
+            if len(pos_args) >= 2 { pre = pos_args[1] }
+            code, body := http_call(rhost, rport, "GET", "/abci_query_raw?path=vm%2Fqpaths&data=" + url_encode_basic(pre), "")
+            print_str(body + "\n")
+            if code == 200 { return 0 }
+            return 1
+        }
+        if sub == "file" && len(pos_args) >= 2 {
+            code, body := http_call(rhost, rport, "GET", "/abci_query_raw?path=vm%2Fqfile&data=" + url_encode_basic(pos_args[1]), "")
+            print_str(body + "\n")
+            if code == 200 { return 0 }
+            return 1
+        }
+        if sub == "funcs" && len(pos_args) >= 2 {
+            code, body := http_call(rhost, rport, "GET", "/abci_query_raw?path=vm%2Fqfuncs&data=" + url_encode_basic(pos_args[1]), "")
+            print_str(body + "\n")
+            if code == 200 { return 0 }
+            return 1
+        }
+        print_str("usage: gnokey query <status|balance|account|render|qeval|paths|file|funcs> [--remote host:port] ...\n")
+        return 1
+    }
+
+    if cmd == "maketx" && len(pos_args) >= 1 {
+        sub := pos_args[0]
+        if sub == "send" && len(pos_args) >= 5 {
+            var kb Ref[KeyBase] = keyscli.new_keybase()
+            rec, kerr := keyscli.keybase_add_from_secret(mut kb, "signer", pos_args[1])
+            if kerr != "" {
+                print_str("error: " + kerr + "\n")
+                return 1
+            }
+            chain_id := pos_args[2]
+            var acc_num i64 = 0
+            var seq i64 = 0
+            var to_b32 str = ""
+            var amt_s str = ""
+            var gas i64 = 200000
+            var fee i64 = 1000
+            if broadcast {
+                an, sq, aerr := fetch_account_num_seq(rhost, rport, rec.bech32_g1)
+                if aerr != "" {
+                    print_str("error: " + aerr + "\n")
+                    return 1
+                }
+                acc_num = an
+                seq = sq
+                to_b32 = pos_args[3]
+                amt_s = pos_args[4]
+                if len(pos_args) >= 6 { gas = str_to_i64(pos_args[5]) }
+                if len(pos_args) >= 7 { fee = str_to_i64(pos_args[6]) }
+            } else if len(pos_args) >= 9 {
+                acc_num = str_to_i64(pos_args[3])
+                seq = str_to_i64(pos_args[4])
+                to_b32 = pos_args[5]
+                amt_s = pos_args[6]
+                gas = str_to_i64(pos_args[7])
+                fee = str_to_i64(pos_args[8])
+            } else {
+                print_str("usage: gnokey maketx send --broadcast <secret> <chain_id> <to_g1> <amount> [gas] [fee]\n")
+                return 1
+            }
+            raw, err := keyscli.keyscli_maketx_send(kb, "signer", chain_id, acc_num, seq, to_b32, amt_s, gas, fee, "")
+            if err != "" {
+                print_str("error: " + err + "\n")
+                return 1
+            }
+            if broadcast {
+                _, bresp := http_call(rhost, rport, "POST", "/broadcast_tx_commit", gnoland.bytes_to_hex(raw))
+                print_str(bresp + "\n")
+                return 0
+            }
+            _, derr := sdk.decode_tx(raw)
+            if derr != "" {
+                print_str("decode error: " + derr + "\n")
+                return 1
+            }
+            print_str("tx_hash=" + tmhash.sum_hex(raw) + " wire_bytes=" + i64_to_str(len(raw)) + " tx_hex=" + gnoland.bytes_to_hex(raw) + "\n")
+            return 0
+        }
+
+        if sub == "addpkg" && len(pos_args) >= 5 {
+            var kb Ref[KeyBase] = keyscli.new_keybase()
+            rec, kerr := keyscli.keybase_add_from_secret(mut kb, "signer", pos_args[1])
+            if kerr != "" {
+                print_str("error: " + kerr + "\n")
+                return 1
+            }
+            chain_id := pos_args[2]
+            pkg_path := pos_args[3]
+            file_path := pos_args[4]
+            src := file_read_text(file_path)
+            if len(src) == 0 {
+                print_str("error: cannot read .gno file: " + file_path + "\n")
+                return 1
+            }
+            var gas i64 = 5000000
+            var fee i64 = 1000
+            if len(pos_args) >= 6 { gas = str_to_i64(pos_args[5]) }
+            if len(pos_args) >= 7 { fee = str_to_i64(pos_args[6]) }
+            var acc_num i64 = 0
+            var seq i64 = 0
+            if broadcast {
+                an, sq, aerr := fetch_account_num_seq(rhost, rport, rec.bech32_g1)
+                if aerr != "" {
+                    print_str("error: " + aerr + "\n")
+                    return 1
+                }
+                acc_num = an
+                seq = sq
+            }
+            var files []MemFile = make([]MemFile, 0)
+            push(mut files, MemFile{name: basename_of(file_path), body: src})
+            mp := MemPackage{name: extract_pkg_name_from_gno(src), path: pkg_path, files: files}
+            raw, err := keyscli.keyscli_maketx_addpkg(kb, "signer", chain_id, acc_num, seq, mp, "", "10000000ugnot", gas, fee, "")
+            if err != "" {
+                print_str("error: " + err + "\n")
+                return 1
+            }
+            if broadcast {
+                _, bresp := http_call(rhost, rport, "POST", "/broadcast_tx_commit", gnoland.bytes_to_hex(raw))
+                print_str(bresp + "\n")
+                return 0
+            }
+            print_str("tx_hash=" + tmhash.sum_hex(raw) + " wire_bytes=" + i64_to_str(len(raw)) + " tx_hex=" + gnoland.bytes_to_hex(raw) + "\n")
+            return 0
+        }
+
+        if sub == "call" && len(pos_args) >= 5 {
+            var kb Ref[KeyBase] = keyscli.new_keybase()
+            rec, kerr := keyscli.keybase_add_from_secret(mut kb, "signer", pos_args[1])
+            if kerr != "" {
+                print_str("error: " + kerr + "\n")
+                return 1
+            }
+            chain_id := pos_args[2]
+            var acc_num i64 = 0
+            var seq i64 = 0
+            var pkg_path str = ""
+            var fn_name str = ""
+            var cargs []str = make([]str, 0)
+            var gas i64 = 2000000
+            var fee i64 = 1000
+            if broadcast {
+                an, sq, aerr := fetch_account_num_seq(rhost, rport, rec.bech32_g1)
+                if aerr != "" {
+                    print_str("error: " + aerr + "\n")
+                    return 1
+                }
+                acc_num = an
+                seq = sq
+                pkg_path = pos_args[3]
+                fn_name = pos_args[4]
+                if len(pos_args) >= 6 && pos_args[5] != "-" && pos_args[5] != "" {
+                    cargs = gnoland.split_char(pos_args[5], 44)
+                }
+                if len(pos_args) >= 7 { gas = str_to_i64(pos_args[6]) }
+                if len(pos_args) >= 8 { fee = str_to_i64(pos_args[7]) }
+            } else if len(pos_args) >= 10 {
+                acc_num = str_to_i64(pos_args[3])
+                seq = str_to_i64(pos_args[4])
+                pkg_path = pos_args[5]
+                fn_name = pos_args[6]
+                push(mut cargs, pos_args[7])
+                gas = str_to_i64(pos_args[8])
+                fee = str_to_i64(pos_args[9])
+            } else {
+                print_str("usage: gnokey maketx call --broadcast <secret> <chain_id> <pkg_path> <func> <args_csv|-> [gas] [fee]\n")
+                return 1
+            }
+            raw, err := keyscli.keyscli_maketx_call(kb, "signer", chain_id, acc_num, seq, pkg_path, fn_name, cargs, "", gas, fee, "")
+            if err != "" {
+                print_str("error: " + err + "\n")
+                return 1
+            }
+            if broadcast {
+                _, bresp := http_call(rhost, rport, "POST", "/broadcast_tx_commit", gnoland.bytes_to_hex(raw))
+                print_str(bresp + "\n")
+                return 0
+            }
+            print_str("tx_hash=" + tmhash.sum_hex(raw) + " wire_bytes=" + i64_to_str(len(raw)) + " tx_hex=" + gnoland.bytes_to_hex(raw) + "\n")
+            return 0
+        }
+
+        if sub == "run" && len(pos_args) >= 4 {
+            var kb Ref[KeyBase] = keyscli.new_keybase()
+            rec, kerr := keyscli.keybase_add_from_secret(mut kb, "signer", pos_args[1])
+            if kerr != "" {
+                print_str("error: " + kerr + "\n")
+                return 1
+            }
+            chain_id := pos_args[2]
+            file_path := pos_args[3]
+            src := file_read_text(file_path)
+            if len(src) == 0 {
+                print_str("error: cannot read .gno file: " + file_path + "\n")
+                return 1
+            }
+            var acc_num i64 = 0
+            var seq i64 = 0
+            if broadcast {
+                an, sq, aerr := fetch_account_num_seq(rhost, rport, rec.bech32_g1)
+                if aerr != "" {
+                    print_str("error: " + aerr + "\n")
+                    return 1
+                }
+                acc_num = an
+                seq = sq
+            }
+            var files []MemFile = make([]MemFile, 0)
+            push(mut files, MemFile{name: "main.gno", body: src})
+            mp := MemPackage{name: "main", path: "", files: files}
+            raw, err := keyscli.keyscli_maketx_run(kb, "signer", chain_id, acc_num, seq, mp, 3000000, 1000, "")
+            if err != "" {
+                print_str("error: " + err + "\n")
+                return 1
+            }
+            if broadcast {
+                _, bresp := http_call(rhost, rport, "POST", "/broadcast_tx_commit", gnoland.bytes_to_hex(raw))
+                print_str(bresp + "\n")
+                return 0
+            }
+            print_str("tx_hash=" + tmhash.sum_hex(raw) + " wire_bytes=" + i64_to_str(len(raw)) + " tx_hex=" + gnoland.bytes_to_hex(raw) + "\n")
+            return 0
+        }
+
+        print_str("usage: gnokey maketx <send|addpkg|call|run> [--remote host:port] [--broadcast] ...\n")
+        return 1
+    }
+
+    if cmd == "cla" && len(pos_args) >= 3 && pos_args[0] == "sign" {
+        var kb Ref[KeyBase] = keyscli.new_keybase()
+        _, kerr := keyscli.keybase_add_from_secret(mut kb, "signer", pos_args[1])
+        if kerr != "" {
+            print_str("error: " + kerr + "\n")
+            return 1
+        }
+        cla, err := keyscli.keyscli_sign_cla(kb, "signer", pos_args[2])
+        if err != "" {
+            print_str("error: " + err + "\n")
+            return 1
+        }
+        ok := keyscli.keyscli_verify_cla(cla, pos_args[2])
+        var v_num i64 = 0
+        if ok { v_num = 1 }
+        print_str("signer=" + cla.signer_bech32 + " doc_hash=" + cla.doc_hash + " verified=" + i64_to_str(v_num) + "\n")
+        return 0
+    }
+
+    print_str("unknown command: " + cmd + "\n")
+    return 1
+}

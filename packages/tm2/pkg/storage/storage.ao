@@ -1,0 +1,953 @@
+package storage
+
+import "../amino"
+import "../bft/abci"
+import "../bft/blockchain"
+import "../bft/blockstore"
+import "../bft/privval"
+import "../bft/types"
+import "../bft/wal"
+import "../crypto"
+import "../db"
+import "../p2p"
+
+// Real crash-safe on-disk persistence for Tendermint2:
+// - `write_file_atomic`: tmp + pwrite + fsync + atomic POSIX rename (1:1 tm2/pkg/os)
+// - `DiskKV`: CRC32C-framed append-log KV database with crash-tail truncation & compaction
+// - `DiskFilePV`: atomic `priv_validator_state.json` persisting (H, R, S) BEFORE returning signatures
+// - `DiskWAL`: CRC32C-framed persistent ConsensusWAL with crash-tail recovery
+// - `DiskBlockStore`: CRC32C-framed persistent Block + SeenCommit store surviving process restarts
+// - `NodeKey` & `GenesisFile` JSON loaders/savers for `--home <dir>` node boot
+
+const DISK_MAX_KEY_LEN  i64 = 1048576   // 1 MiB
+const DISK_MAX_VAL_LEN  i64 = 16777216  // 16 MiB
+const DISK_KV_MAGIC     u64 = 1414345291 // "TM2K" (0x544d324b)
+const DISK_BS_MAGIC     u64 = 1414345282 // "TM2B" (0x544d3242)
+const DISK_KV_OP_SET    u8  = 1
+const DISK_KV_OP_DEL    u8  = 2
+
+// =========================================================================
+// 1. Formally Verified On-Disk Frame & Anti-Double-Sign Kernels (nopanic)
+// =========================================================================
+
+func disk_kv_bounds_ok(klen i64, vlen i64) bool
+    nopanic
+    ensures result ==> (klen >= 0 && klen <= DISK_MAX_KEY_LEN && vlen >= 0 && vlen <= DISK_MAX_VAL_LEN)
+    ensures (klen < 0) ==> !result
+    ensures (klen > DISK_MAX_KEY_LEN) ==> !result
+    ensures (vlen < 0) ==> !result
+    ensures (vlen > DISK_MAX_VAL_LEN) ==> !result
+{
+    if klen < 0 { return false }
+    if klen > DISK_MAX_KEY_LEN { return false }
+    if vlen < 0 { return false }
+    if vlen > DISK_MAX_VAL_LEN { return false }
+    return true
+}
+
+func disk_kv_frame_size(klen i64, vlen i64) i64
+    nopanic
+    requires klen >= 0 && klen <= DISK_MAX_KEY_LEN
+    requires vlen >= 0 && vlen <= DISK_MAX_VAL_LEN
+    ensures result == 17 + klen + vlen + 4
+    ensures result >= 21 && result <= 17825813
+{
+    tot := 17 + klen + vlen + 4
+    proof_assert(tot >= 21 && tot <= 17825813)
+    return tot
+}
+
+func disk_bs_payload_ok(plen i64) bool
+    nopanic
+    ensures result ==> (plen >= 0 && plen <= DISK_MAX_VAL_LEN)
+    ensures (plen < 0) ==> !result
+    ensures (plen > DISK_MAX_VAL_LEN) ==> !result
+{
+    if plen < 0 { return false }
+    if plen > DISK_MAX_VAL_LEN { return false }
+    return true
+}
+
+func disk_bs_frame_size(plen i64) i64
+    nopanic
+    requires plen >= 0 && plen <= DISK_MAX_VAL_LEN
+    ensures result == 12 + plen
+    ensures result >= 12 && result <= 16777228
+{
+    n := 12 + plen
+    proof_assert(n >= 12 && n <= 16777228)
+    return n
+}
+
+// =========================================================================
+// 2. Crash-Safe Atomic File I/O & Minimal Deterministic JSON Helpers
+// =========================================================================
+
+// Writes data to `path.tmp`, fsyncs, closes, and atomically renames over `path`.
+func write_file_atomic(path str, data []u8) str {
+    tmp := path + ".tmp"
+    fd := file_open(tmp, 2) // truncate/create
+    if fd < 0 {
+        return "failed to open temp file: " + tmp
+    }
+    if len(data) > 0 {
+        w := file_pwrite(fd, 0, data)
+        if w != len(data) {
+            _ = file_close(fd)
+            _ = file_remove(tmp)
+            return "short write to temp file: " + tmp
+        }
+    }
+    if file_fsync(fd) < 0 {
+        _ = file_close(fd)
+        _ = file_remove(tmp)
+        return "fsync failed: " + tmp
+    }
+    _ = file_close(fd)
+    if file_rename(tmp, path) < 0 {
+        _ = file_remove(tmp)
+        return "atomic rename failed: " + path
+    }
+    return ""
+}
+
+func read_file_all(path str) ([]u8, str) {
+    if !file_exists(path) {
+        return make([]u8, 0), "file does not exist: " + path
+    }
+    fd := file_open(path, 0)
+    if fd < 0 {
+        return make([]u8, 0), "failed to open file: " + path
+    }
+    sz := file_size(fd)
+    if sz <= 0 {
+        _ = file_close(fd)
+        return make([]u8, 0), ""
+    }
+    raw := file_pread(fd, 0, sz)
+    _ = file_close(fd)
+    return raw, ""
+}
+
+// Simple line/field JSON extractor for flat/structured TM2 config files ("key": "val" or "key": 123).
+func json_find_str(doc str, key str) (str, bool) {
+    pat := "\"" + key + "\":\""
+    plen := len(pat)
+    dlen := len(doc)
+    var i i64 = 0
+    for i + plen <= dlen {
+        if str_slice(doc, i, i + plen) == pat {
+            var j i64 = i + plen
+            for j < dlen {
+                if str_byte(doc, j) == 34 { // '"'
+                    return str_slice(doc, i + plen, j), true
+                }
+                j++
+            }
+            return "", false
+        }
+        i++
+    }
+    return "", false
+}
+
+func parse_i64_dec(s str) (i64, bool) {
+    if len(s) == 0 {
+        return 0, false
+    }
+    var neg bool = false
+    var i i64 = 0
+    if str_byte(s, 0) == 45 {
+        neg = true
+        i = 1
+    }
+    if i >= len(s) {
+        return 0, false
+    }
+    var acc i64 = 0
+    for i < len(s) {
+        ch := str_byte(s, i)
+        if ch < 48 || ch > 57 {
+            return 0, false
+        }
+        acc = (acc * 10) + (ch - 48)
+        i++
+    }
+    if neg {
+        return 0 - acc, true
+    }
+    return acc, true
+}
+
+func json_find_i64(doc str, key str) (i64, bool) {
+    pat := "\"" + key + "\":"
+    plen := len(pat)
+    dlen := len(doc)
+    var i i64 = 0
+    for i + plen <= dlen {
+        if str_slice(doc, i, i + plen) == pat {
+            var j i64 = i + plen
+            for j < dlen {
+                ch := str_byte(doc, j)
+                if (ch >= 48 && ch <= 57) || ch == 45 {
+                    j++
+                } else {
+                    break
+                }
+            }
+            return parse_i64_dec(str_slice(doc, i + plen, j))
+        }
+        i++
+    }
+    return 0, false
+}
+
+// =========================================================================
+// 3. Persistent Crash-Safe DiskKV (CRC32C Append-Log + Compaction)
+// =========================================================================
+
+type DiskKV struct {
+    path      str
+    fd        i64
+    write_off i64
+    mem       Ref[MemDB]
+}
+
+func slice_sub(buf []u8, lo i64, hi i64) []u8 {
+    if lo < 0 || hi < lo || hi > len(buf) {
+        return make([]u8, 0)
+    }
+    n := hi - lo
+    var out []u8 = make([]u8, n)
+    var i i64 = 0
+    for i < n {
+        out[i] = buf[lo + i]
+        i++
+    }
+    return out
+}
+
+func encode_disk_kv_frame(op u8, k []u8, v []u8) ([]u8, str) {
+    klen := len(k)
+    vlen := len(v)
+    if klen < 0 { return make([]u8, 0), "negative key len" }
+    if klen > DISK_MAX_KEY_LEN { return make([]u8, 0), "key exceeds max len" }
+    if vlen < 0 { return make([]u8, 0), "negative val len" }
+    if vlen > DISK_MAX_VAL_LEN { return make([]u8, 0), "val exceeds max len" }
+    _ = disk_kv_frame_size(klen, vlen)
+    var buf []u8 = make([]u8, 0)
+    wal.push_be32(mut buf, DISK_KV_MAGIC)
+    push(mut buf, op)
+    wal.push_be32(mut buf, u64(klen))
+    wal.push_be32(mut buf, u64(vlen))
+    wal.push_be32(mut buf, 0) // reserved flags
+    var i i64 = 0
+    for i < klen {
+        push(mut buf, k[i])
+        i++
+    }
+    i = 0
+    for i < vlen {
+        push(mut buf, v[i])
+        i++
+    }
+    crc := wal.crc32c_bytes(buf)
+    wal.push_be32(mut buf, u64(crc))
+    return buf, ""
+}
+
+// Opens or creates a persistent CRC32C DiskKV log, replaying intact records & truncating crash tails.
+func disk_kv_open(path str) (Ref[DiskKV], str) {
+    var m Ref[MemDB] = db.new_mem_db()
+    var valid_off i64 = 0
+    if file_exists(path) {
+        raw, _ := read_file_all(path)
+        n := len(raw)
+        var pos i64 = 0
+        for pos + 21 <= n {
+            magic := wal.read_be32(raw, pos)
+            if magic != DISK_KV_MAGIC {
+                break
+            }
+            op := raw[pos + 4]
+            klen := i64(wal.read_be32(raw, pos + 5))
+            vlen := i64(wal.read_be32(raw, pos + 9))
+            if klen < 0 { break }
+            if klen > DISK_MAX_KEY_LEN { break }
+            if vlen < 0 { break }
+            if vlen > DISK_MAX_VAL_LEN { break }
+            flen := disk_kv_frame_size(klen, vlen)
+            if pos + flen > n {
+                break
+            }
+            body := slice_sub(raw, pos, pos + flen - 4)
+            got_crc := wal.read_be32(raw, pos + flen - 4)
+            exp_crc := u64(wal.crc32c_bytes(body))
+            if got_crc != exp_crc {
+                break
+            }
+            k := slice_sub(raw, pos + 17, pos + 17 + klen)
+            v := slice_sub(raw, pos + 17 + klen, pos + 17 + klen + vlen)
+            if op == DISK_KV_OP_SET {
+                db.memdb_set(mut m, k, v)
+            } else if op == DISK_KV_OP_DEL {
+                db.memdb_delete(mut m, k)
+            }
+            pos = pos + flen
+        }
+        valid_off = pos
+    }
+    fd := file_open(path, 1) // read/write create (no truncate)
+    if fd < 0 {
+        return nil, "failed to open DiskKV: " + path
+    }
+    return new(DiskKV{path: path, fd: fd, write_off: valid_off, mem: m}), ""
+}
+
+func disk_kv_set(mut dkv Ref[DiskKV], k []u8, v []u8) str {
+    if is_nil(dkv) || dkv.fd < 0 {
+        return "closed DiskKV"
+    }
+    frame, err := encode_disk_kv_frame(DISK_KV_OP_SET, k, v)
+    if err != "" { return err }
+    w := file_pwrite(dkv.fd, dkv.write_off, frame)
+    if w != len(frame) { return "short write to DiskKV" }
+    if file_fsync(dkv.fd) < 0 { return "DiskKV fsync failed" }
+    dkv.write_off = dkv.write_off + w
+    var m Ref[MemDB] = dkv.mem
+    db.memdb_set(mut m, k, v)
+    return ""
+}
+
+func disk_kv_delete(mut dkv Ref[DiskKV], k []u8) str {
+    if is_nil(dkv) || dkv.fd < 0 {
+        return "closed DiskKV"
+    }
+    frame, err := encode_disk_kv_frame(DISK_KV_OP_DEL, k, make([]u8, 0))
+    if err != "" { return err }
+    w := file_pwrite(dkv.fd, dkv.write_off, frame)
+    if w != len(frame) { return "short write to DiskKV" }
+    if file_fsync(dkv.fd) < 0 { return "DiskKV fsync failed" }
+    dkv.write_off = dkv.write_off + w
+    var m Ref[MemDB] = dkv.mem
+    db.memdb_delete(mut m, k)
+    return ""
+}
+
+func disk_kv_get(dkv Ref[DiskKV], k []u8) ([]u8, bool) {
+    if is_nil(dkv) {
+        return make([]u8, 0), false
+    }
+    v, ok, _ := db.memdb_get(dkv.mem, k)
+    return v, ok
+}
+
+func disk_kv_close(mut dkv Ref[DiskKV]) {
+    if !is_nil(dkv) && dkv.fd >= 0 {
+        _ = file_fsync(dkv.fd)
+        _ = file_close(dkv.fd)
+        dkv.fd = -1
+    }
+}
+
+// =========================================================================
+// 4. Persistent Atomic FilePV (priv_validator_key.json & priv_validator_state.json)
+// =========================================================================
+
+func save_priv_validator_key(path str, pv PrivKeyEd25519) str {
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    addr := crypto.address_to_bech32(crypto.ed25519_pubkey_address(pk))
+    js := "{\"address\":\"" + addr + "\",\"pub_key\":\"" + crypto.bytes_to_hex(pk.data) + "\",\"priv_key_seed\":\"" + crypto.bytes_to_hex(pv.seed) + "\"}\n"
+    return write_file_atomic(path, str_to_bytes(js))
+}
+
+func load_priv_validator_key(path str) (PrivKeyEd25519, str) {
+    empty := PrivKeyEd25519{seed: make([]u8, 0), pub: make([]u8, 0)}
+    bz, err := read_file_all(path)
+    if err != "" { return empty, err }
+    doc := bytes_to_str(bz)
+    s_hex, ok := json_find_str(doc, "priv_key_seed")
+    if !ok || len(s_hex) != 64 {
+        return empty, "invalid priv_validator_key.json"
+    }
+    seed := crypto.hex_to_bytes(s_hex)
+    pv, perr := crypto.ed25519_gen_privkey_from_seed(seed)
+    if perr != "" { return empty, perr }
+    return pv, ""
+}
+
+func save_priv_validator_state(path str, fpv Ref[FilePV]) str {
+    if is_nil(fpv) {
+        return "nil FilePV"
+    }
+    st := fpv.state
+    js := "{\"height\":" + i64_to_str(st.height) + ",\"round\":" + i64_to_str(st.round) + ",\"step\":" + i64_to_str(st.step) + ",\"signature\":\"" + crypto.bytes_to_hex(st.signature) + "\",\"signbytes\":\"" + crypto.bytes_to_hex(st.sign_bytes) + "\"}\n"
+    return write_file_atomic(path, str_to_bytes(js))
+}
+
+func load_priv_validator_state(state_path str, pv PrivKeyEd25519) (Ref[FilePV], str) {
+    var fpv Ref[FilePV] = privval.new_file_pv(pv)
+    if !file_exists(state_path) {
+        return fpv, ""
+    }
+    bz, err := read_file_all(state_path)
+    if err != "" { return nil, err }
+    doc := bytes_to_str(bz)
+    h, hok := json_find_i64(doc, "height")
+    r, rok := json_find_i64(doc, "round")
+    s, sok := json_find_i64(doc, "step")
+    if !hok || !rok || !sok {
+        return nil, "corrupt priv_validator_state.json"
+    }
+    var lss LastSignState = fpv.state
+    lss.height = h
+    lss.round = r
+    lss.step = s
+    sig_hex, has_sig := json_find_str(doc, "signature")
+    if has_sig && len(sig_hex) > 0 {
+        lss.signature = crypto.hex_to_bytes(sig_hex)
+    }
+    sb_hex, has_sb := json_find_str(doc, "signbytes")
+    if has_sb && len(sb_hex) > 0 {
+        lss.sign_bytes = crypto.hex_to_bytes(sb_hex)
+    }
+    fpv.state = lss
+    return fpv, ""
+}
+
+// Signs a Vote and ATOMICALLY fsyncs `priv_validator_state.json` BEFORE returning the signature!
+func disk_pv_sign_vote(mut fpv Ref[FilePV], state_path str, chain_id str, v Vote) (Vote, str) {
+    sv, err := privval.privval_sign_vote(mut fpv, chain_id, v)
+    if err != "" {
+        return v, err
+    }
+    serr := save_priv_validator_state(state_path, fpv)
+    if serr != "" {
+        return v, "CRITICAL: failed to persist priv_validator_state: " + serr
+    }
+    return sv, ""
+}
+
+// Signs a Proposal and ATOMICALLY fsyncs `priv_validator_state.json` BEFORE returning the signature!
+func disk_pv_sign_proposal(mut fpv Ref[FilePV], state_path str, chain_id str, p Proposal) (Proposal, str) {
+    sp, err := privval.privval_sign_proposal(mut fpv, chain_id, p)
+    if err != "" {
+        return p, err
+    }
+    serr := save_priv_validator_state(state_path, fpv)
+    if serr != "" {
+        return p, "CRITICAL: failed to persist priv_validator_state: " + serr
+    }
+    return sp, ""
+}
+
+// =========================================================================
+// 5. Persistent ConsensusWAL & BlockStore (Crash-Safe CRC32C Logs)
+// =========================================================================
+
+type DiskWAL struct {
+    path      str
+    fd        i64
+    write_off i64
+    cwal      Ref[ConsensusWAL]
+}
+
+func disk_wal_open(path str) (Ref[DiskWAL], str) {
+    var cw Ref[ConsensusWAL] = wal.new_wal()
+    var woff i64 = 0
+    if file_exists(path) {
+        raw, _ := read_file_all(path)
+        cw = wal.wal_open_from_bytes(raw)
+        woff = len(cw.raw)
+    }
+    fd := file_open(path, 1)
+    if fd < 0 {
+        return nil, "failed to open DiskWAL: " + path
+    }
+    return new(DiskWAL{path: path, fd: fd, write_off: woff, cwal: cw}), ""
+}
+
+func disk_wal_write(mut dw Ref[DiskWAL], kind i64, height i64, payload []u8) str {
+    if is_nil(dw) || dw.fd < 0 {
+        return "closed DiskWAL"
+    }
+    frame, err := wal.wal_encode_record(WALRecord{kind: kind, height: height, payload: payload})
+    if err != "" { return err }
+    w := file_pwrite(dw.fd, dw.write_off, frame)
+    if w != len(frame) { return "short write to DiskWAL" }
+    if file_fsync(dw.fd) < 0 { return "DiskWAL fsync failed" }
+    dw.write_off = dw.write_off + w
+    var cw Ref[ConsensusWAL] = dw.cwal
+    return wal.wal_write(mut cw, kind, height, payload)
+}
+
+func disk_wal_write_end_height(mut dw Ref[DiskWAL], height i64) str {
+    return disk_wal_write(mut dw, wal.WAL_MSG_END_HEIGHT, height, make([]u8, 0))
+}
+
+func disk_wal_close(mut dw Ref[DiskWAL]) {
+    if !is_nil(dw) && dw.fd >= 0 {
+        _ = file_fsync(dw.fd)
+        _ = file_close(dw.fd)
+        dw.fd = -1
+    }
+}
+
+type DiskBlockStore struct {
+    path      str
+    fd        i64
+    write_off i64
+    bs        Ref[BlockStore]
+}
+
+func encode_bs_record(blk Block, seen Commit) ([]u8, str) {
+    var pay []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut pay, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut pay, blockchain.encode_block(blk))
+    _ = amino.encode_field_key(mut pay, 2, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut pay, blockchain.encode_commit(seen))
+    plen := len(pay)
+    if plen < 0 { return make([]u8, 0), "negative payload" }
+    if plen > DISK_MAX_VAL_LEN { return make([]u8, 0), "block record exceeds max size" }
+    _ = disk_bs_frame_size(plen)
+    var frame []u8 = make([]u8, 0)
+    wal.push_be32(mut frame, DISK_BS_MAGIC)
+    wal.push_be32(mut frame, u64(plen))
+    var i i64 = 0
+    for i < plen {
+        push(mut frame, pay[i])
+        i++
+    }
+    crc := wal.crc32c_bytes(frame)
+    wal.push_be32(mut frame, u64(crc))
+    return frame, ""
+}
+
+func decode_bs_payload(pay []u8) (Block, Commit, str) {
+    eb := blockchain.empty_block()
+    ec := types.empty_commit()
+    var blk Block = eb
+    var cm Commit = ec
+    var off i64 = 0
+    for off < len(pay) {
+        fn, tp, hl, err := amino.decode_field_key_at(pay, off)
+        if err != "" { return eb, ec, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(pay, off)
+            if e != "" { return eb, ec, e }
+            b, be := blockchain.decode_block(bs)
+            if be != "" { return eb, ec, be }
+            blk = b
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(pay, off)
+            if e != "" { return eb, ec, e }
+            c, ce := blockchain.decode_commit(bs)
+            if ce != "" { return eb, ec, ce }
+            cm = c
+            off = off + n
+        } else {
+            return eb, ec, "unexpected field in bs_record"
+        }
+    }
+    return blk, cm, ""
+}
+
+func disk_bs_open(path str) (Ref[DiskBlockStore], str) {
+    var bs Ref[BlockStore] = blockstore.new_block_store()
+    var valid_off i64 = 0
+    if file_exists(path) {
+        raw, _ := read_file_all(path)
+        n := len(raw)
+        var pos i64 = 0
+        for pos + 12 <= n {
+            if wal.read_be32(raw, pos) != DISK_BS_MAGIC {
+                break
+            }
+            plen := i64(wal.read_be32(raw, pos + 4))
+            if plen < 0 { break }
+            if plen > DISK_MAX_VAL_LEN { break }
+            flen := disk_bs_frame_size(plen)
+            if pos + flen > n {
+                break
+            }
+            body := slice_sub(raw, pos, pos + flen - 4)
+            got_crc := wal.read_be32(raw, pos + flen - 4)
+            exp_crc := u64(wal.crc32c_bytes(body))
+            if got_crc != exp_crc {
+                break
+            }
+            pay := slice_sub(raw, pos + 8, pos + 8 + plen)
+            blk, cm, derr := decode_bs_payload(pay)
+            if derr != "" {
+                break
+            }
+            parts := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
+            serr := blockstore.bs_save_block(mut bs, blk, parts, cm)
+            if serr != "" {
+                break
+            }
+            pos = pos + flen
+        }
+        valid_off = pos
+    }
+    fd := file_open(path, 1)
+    if fd < 0 {
+        return nil, "failed to open DiskBlockStore: " + path
+    }
+    return new(DiskBlockStore{path: path, fd: fd, write_off: valid_off, bs: bs}), ""
+}
+
+func disk_bs_save_block(mut dbs Ref[DiskBlockStore], blk Block, parts Ref[PartSet], seen Commit) str {
+    if is_nil(dbs) || dbs.fd < 0 {
+        return "closed DiskBlockStore"
+    }
+    frame, err := encode_bs_record(blk, seen)
+    if err != "" { return err }
+    w := file_pwrite(dbs.fd, dbs.write_off, frame)
+    if w != len(frame) { return "short write to DiskBlockStore" }
+    if file_fsync(dbs.fd) < 0 { return "DiskBlockStore fsync failed" }
+    dbs.write_off = dbs.write_off + w
+    var bs Ref[BlockStore] = dbs.bs
+    return blockstore.bs_save_block(mut bs, blk, parts, seen)
+}
+
+func disk_bs_close(mut dbs Ref[DiskBlockStore]) {
+    if !is_nil(dbs) && dbs.fd >= 0 {
+        _ = file_fsync(dbs.fd)
+        _ = file_close(dbs.fd)
+        dbs.fd = -1
+    }
+}
+
+// =========================================================================
+// 6. NodeKey & GenesisFile JSON Persistence for `--home <dir>`
+// =========================================================================
+
+func save_node_key(path str, nk NodeKey) str {
+    js := "{\"node_id\":\"" + p2p.node_key_id(nk) + "\",\"priv_key_seed\":\"" + crypto.bytes_to_hex(nk.priv_key.seed) + "\"}\n"
+    return write_file_atomic(path, str_to_bytes(js))
+}
+
+func load_node_key(path str) (NodeKey, str) {
+    empty := NodeKey{priv_key: PrivKeyEd25519{seed: make([]u8, 0), pub: make([]u8, 0)}}
+    bz, err := read_file_all(path)
+    if err != "" { return empty, err }
+    s_hex, ok := json_find_str(bytes_to_str(bz), "priv_key_seed")
+    if !ok || len(s_hex) != 64 {
+        return empty, "invalid node_key.json"
+    }
+    pv, perr := crypto.ed25519_gen_privkey_from_seed(crypto.hex_to_bytes(s_hex))
+    if perr != "" { return empty, perr }
+    return NodeKey{priv_key: pv}, ""
+}
+
+type GenesisAccount struct {
+    address Address
+    coins   str
+}
+
+type GenesisBundle struct {
+    doc      GenesisDoc
+    accounts []GenesisAccount
+}
+
+// Line-oriented deterministic genesis file format (JSON header + validator & account entries).
+func save_genesis_bundle(path str, gb GenesisBundle) str {
+    var out str = "chain_id=" + gb.doc.chain_id + "\n"
+    out = out + "genesis_time=" + i64_to_str(gb.doc.genesis_time_sec) + "\n"
+    out = out + "initial_height=" + i64_to_str(gb.doc.initial_height) + "\n"
+    var i i64 = 0
+    for i < len(gb.doc.validators) {
+        v := gb.doc.validators[i]
+        out = out + "val=" + crypto.bytes_to_hex(v.pub_key.data) + "," + i64_to_str(v.voting_power) + "\n"
+        i++
+    }
+    i = 0
+    for i < len(gb.accounts) {
+        a := gb.accounts[i]
+        out = out + "acc=" + crypto.address_to_bech32(a.address) + "," + a.coins + "\n"
+        i++
+    }
+    return write_file_atomic(path, str_to_bytes(out))
+}
+
+func split_char(s str, ch i64) []str {
+    var out []str = make([]str, 0)
+    var start i64 = 0
+    var i i64 = 0
+    for i < len(s) {
+        if str_byte(s, i) == ch {
+            push(mut out, str_slice(s, start, i))
+            start = i + 1
+        }
+        i++
+    }
+    if start <= len(s) {
+        push(mut out, str_slice(s, start, len(s)))
+    }
+    return out
+}
+
+func load_genesis_bundle(path str) (GenesisBundle, str) {
+    empty_doc := GenesisDoc{
+        genesis_time_sec: 1700000000,
+        chain_id: "",
+        initial_height: 1,
+        consensus_params: abci.default_consensus_params(),
+        validators: make([]Validator, 0),
+        app_hash: make([]u8, 0),
+        app_state_json: "{}",
+    }
+    empty := GenesisBundle{doc: empty_doc, accounts: make([]GenesisAccount, 0)}
+    bz, err := read_file_all(path)
+    if err != "" { return empty, err }
+    lines := split_char(bytes_to_str(bz), 10)
+    var doc GenesisDoc = empty_doc
+    var vals []Validator = make([]Validator, 0)
+    var accs []GenesisAccount = make([]GenesisAccount, 0)
+    var i i64 = 0
+    for i < len(lines) {
+        ln := lines[i]
+        if len(ln) >= 9 && str_slice(ln, 0, 9) == "chain_id=" {
+            doc.chain_id = str_slice(ln, 9, len(ln))
+        } else if len(ln) >= 13 && str_slice(ln, 0, 13) == "genesis_time=" {
+            v, ok := parse_i64_dec(str_slice(ln, 13, len(ln)))
+            if ok { doc.genesis_time_sec = v }
+        } else if len(ln) >= 15 && str_slice(ln, 0, 15) == "initial_height=" {
+            v, ok := parse_i64_dec(str_slice(ln, 15, len(ln)))
+            if ok { doc.initial_height = v }
+        } else if len(ln) >= 4 && str_slice(ln, 0, 4) == "val=" {
+            parts := split_char(str_slice(ln, 4, len(ln)), 44)
+            if len(parts) == 2 {
+                pk := PubKeyEd25519{data: crypto.hex_to_bytes(parts[0])}
+                vp, ok := parse_i64_dec(parts[1])
+                if ok && len(pk.data) == 32 && vp > 0 {
+                    push(mut vals, types.new_validator(pk, vp))
+                }
+            }
+        } else if len(ln) >= 4 && str_slice(ln, 0, 4) == "acc=" {
+            parts := split_char(str_slice(ln, 4, len(ln)), 44)
+            if len(parts) == 2 {
+                addr, ae := crypto.address_from_bech32(parts[0])
+                if ae == "" {
+                    push(mut accs, GenesisAccount{address: addr, coins: parts[1]})
+                }
+            }
+        }
+        i++
+    }
+    if len(doc.chain_id) == 0 || len(vals) == 0 {
+        return empty, "incomplete genesis file"
+    }
+    doc.validators = vals
+    return GenesisBundle{doc: doc, accounts: accs}, ""
+}
+
+func init_home_dirs(home_dir str) str {
+    if dir_mkdir_all(home_dir + "/config") < 0 {
+        return "failed to mkdir config"
+    }
+    if dir_mkdir_all(home_dir + "/data") < 0 {
+        return "failed to mkdir data"
+    }
+    return ""
+}
+
+// =========================================================================
+// 7. DiskKV Compaction + Standard TM2 config.toml & genesis.json Support
+// =========================================================================
+
+// Rewrites only live keys from `dkv.mem` to a fresh temporary WAL and atomically swaps it in!
+func disk_kv_compact(mut dkv Ref[DiskKV]) str {
+    if is_nil(dkv) || dkv.fd < 0 {
+        return "closed DiskKV"
+    }
+    tmp := dkv.path + ".compact"
+    fd2 := file_open(tmp, 2) // create/truncate
+    if fd2 < 0 {
+        return "failed to open compact file"
+    }
+    it0, ierr := db.memdb_iterator(dkv.mem, make([]u8, 0), make([]u8, 0), false, false)
+    if ierr != "" {
+        _ = file_close(fd2)
+        _ = file_remove(tmp)
+        return ierr
+    }
+    var it Ref[MemIterator] = it0
+    var off i64 = 0
+    for db.iter_valid(it) {
+        k := db.iter_key(it)
+        v := db.iter_value(it)
+        frame, ferr := encode_disk_kv_frame(DISK_KV_OP_SET, k, v)
+        if ferr != "" {
+            db.iter_close(mut it)
+            _ = file_close(fd2)
+            _ = file_remove(tmp)
+            return ferr
+        }
+        w := file_pwrite(fd2, off, frame)
+        if w != len(frame) {
+            db.iter_close(mut it)
+            _ = file_close(fd2)
+            _ = file_remove(tmp)
+            return "short write during compaction"
+        }
+        off = off + w
+        db.iter_next(mut it)
+    }
+    db.iter_close(mut it)
+    if file_fsync(fd2) < 0 {
+        _ = file_close(fd2)
+        _ = file_remove(tmp)
+        return "compact fsync failed"
+    }
+    _ = file_close(fd2)
+    _ = file_close(dkv.fd)
+    if file_rename(tmp, dkv.path) < 0 {
+        _ = file_remove(tmp)
+        return "compact rename failed"
+    }
+    nfd := file_open(dkv.path, 1)
+    if nfd < 0 {
+        return "failed to reopen compacted DiskKV"
+    }
+    dkv.fd = nfd
+    dkv.write_off = off
+    return ""
+}
+
+type TM2Config struct {
+    moniker              str
+    p2p_laddr            str
+    rpc_laddr            str
+    persistent_peers     str
+    timeout_propose_ms   i64
+    timeout_prevote_ms   i64
+    timeout_precommit_ms i64
+    timeout_commit_ms    i64
+}
+
+func default_tm2_config(moniker str, p2p_port i64, rpc_port i64, peers str) TM2Config {
+    return TM2Config{
+        moniker: moniker,
+        p2p_laddr: "tcp://127.0.0.1:" + i64_to_str(p2p_port),
+        rpc_laddr: "tcp://127.0.0.1:" + i64_to_str(rpc_port),
+        persistent_peers: peers,
+        timeout_propose_ms: 800,
+        timeout_prevote_ms: 400,
+        timeout_precommit_ms: 400,
+        timeout_commit_ms: 400,
+    }
+}
+
+func save_config_toml(path str, cfg TM2Config) str {
+    var s str = "# Tendermint2 Configuration (TOML)\n"
+    s = s + "moniker = \"" + cfg.moniker + "\"\n\n"
+    s = s + "[rpc]\n"
+    s = s + "laddr = \"" + cfg.rpc_laddr + "\"\n\n"
+    s = s + "[p2p]\n"
+    s = s + "laddr = \"" + cfg.p2p_laddr + "\"\n"
+    s = s + "persistent_peers = \"" + cfg.persistent_peers + "\"\n\n"
+    s = s + "[consensus]\n"
+    s = s + "timeout_propose_ms = " + i64_to_str(cfg.timeout_propose_ms) + "\n"
+    s = s + "timeout_prevote_ms = " + i64_to_str(cfg.timeout_prevote_ms) + "\n"
+    s = s + "timeout_precommit_ms = " + i64_to_str(cfg.timeout_precommit_ms) + "\n"
+    s = s + "timeout_commit_ms = " + i64_to_str(cfg.timeout_commit_ms) + "\n"
+    return write_file_atomic(path, str_to_bytes(s))
+}
+
+func trim_ws_and_quotes(s str) str {
+    var lo i64 = 0
+    var hi i64 = len(s)
+    for lo < hi && (str_byte(s, lo) == 32 || str_byte(s, lo) == 9 || str_byte(s, lo) == 13) {
+        lo++
+    }
+    for hi > lo && (str_byte(s, hi - 1) == 32 || str_byte(s, hi - 1) == 9 || str_byte(s, hi - 1) == 13) {
+        hi = hi - 1
+    }
+    var out str = str_slice(s, lo, hi)
+    if len(out) >= 2 && str_byte(out, 0) == 34 && str_byte(out, len(out) - 1) == 34 {
+        out = str_slice(out, 1, len(out) - 1)
+    }
+    return out
+}
+
+func load_config_toml(path str) (TM2Config, str) {
+    var cfg TM2Config = default_tm2_config("tm2-node", 26656, 26657, "")
+    bz, err := read_file_all(path)
+    if err != "" { return cfg, err }
+    lines := split_char(bytes_to_str(bz), 10)
+    var section str = ""
+    var i i64 = 0
+    for i < len(lines) {
+        ln := trim_ws_and_quotes(lines[i])
+        if len(ln) == 0 || str_byte(ln, 0) == 35 { // '#'
+            i++
+            continue
+        }
+        if str_byte(ln, 0) == 91 && str_byte(ln, len(ln) - 1) == 93 { // '[' ... ']'
+            section = str_slice(ln, 1, len(ln) - 1)
+            i++
+            continue
+        }
+        kv := split_char(ln, 61) // '='
+        if len(kv) == 2 {
+            k := trim_ws_and_quotes(kv[0])
+            v := trim_ws_and_quotes(kv[1])
+            if k == "moniker" {
+                cfg.moniker = v
+            } else if section == "rpc" && k == "laddr" {
+                cfg.rpc_laddr = v
+            } else if section == "p2p" && k == "laddr" {
+                cfg.p2p_laddr = v
+            } else if section == "p2p" && k == "persistent_peers" {
+                cfg.persistent_peers = v
+            } else if section == "consensus" && k == "timeout_propose_ms" {
+                n, ok := parse_i64_dec(v)
+                if ok { cfg.timeout_propose_ms = n }
+            } else if section == "consensus" && k == "timeout_prevote_ms" {
+                n, ok := parse_i64_dec(v)
+                if ok { cfg.timeout_prevote_ms = n }
+            } else if section == "consensus" && k == "timeout_precommit_ms" {
+                n, ok := parse_i64_dec(v)
+                if ok { cfg.timeout_precommit_ms = n }
+            } else if section == "consensus" && k == "timeout_commit_ms" {
+                n, ok := parse_i64_dec(v)
+                if ok { cfg.timeout_commit_ms = n }
+            }
+        }
+        i++
+    }
+    return cfg, ""
+}
+
+// Saves standard TM2 genesis.json with Amino @type pubkey representation.
+func save_genesis_json(path str, gb GenesisBundle) str {
+    var js str = "{\n"
+    js = js + "  \"genesis_time\":" + i64_to_str(gb.doc.genesis_time_sec) + ",\n"
+    js = js + "  \"chain_id\":\"" + gb.doc.chain_id + "\",\n"
+    js = js + "  \"initial_height\":" + i64_to_str(gb.doc.initial_height) + ",\n"
+    js = js + "  \"validators\":[\n"
+    var i i64 = 0
+    for i < len(gb.doc.validators) {
+        v := gb.doc.validators[i]
+        js = js + "    {\"address\":\"" + crypto.address_to_bech32(v.address) + "\",\"pub_key\":{\"@type\":\"/tm.PubKeyEd25519\",\"value\":\"" + crypto.bytes_to_hex(v.pub_key.data) + "\"},\"power\":" + i64_to_str(v.voting_power) + "}"
+        if i + 1 < len(gb.doc.validators) { js = js + "," }
+        js = js + "\n"
+        i++
+    }
+    js = js + "  ],\n"
+    js = js + "  \"accounts\":[\n"
+    i = 0
+    for i < len(gb.accounts) {
+        a := gb.accounts[i]
+        js = js + "    {\"address\":\"" + crypto.address_to_bech32(a.address) + "\",\"coins\":\"" + a.coins + "\"}"
+        if i + 1 < len(gb.accounts) { js = js + "," }
+        js = js + "\n"
+        i++
+    }
+    js = js + "  ]\n}\n"
+    return write_file_atomic(path, str_to_bytes(js))
+}
