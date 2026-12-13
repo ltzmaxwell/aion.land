@@ -19,7 +19,7 @@ GNOWEB_PORT="${AION_GNOWEB_PORT:-8888}"
 ensure_bins() {
     if [ ! -x ./bin/gnoland ] || [ ! -x ./bin/gnokey ] || [ ! -x ./bin/gnoweb ]; then
         echo "Building pure-Aion gnoland, gnokey, and gnoweb binaries..."
-        bash scripts/verify_aionland.sh
+        make aionland-verify
     fi
 }
 

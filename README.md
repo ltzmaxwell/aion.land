@@ -19,9 +19,13 @@ A pure, zero-GC, capability-isolated, formally verified implementation of the **
 
 ## Quick Start
 
-Requires the `aionc` compiler (default: `../aion/bin/aionc`, override via `AION_ROOT=/path/to/aion`):
+Requires Go 1.22+, a C11 compiler (`clang`, `cc`, or `gcc`), and the [`aion`](https://github.com/ltzmaxwell/aion) compiler checked out alongside `aion.land` (default: `../aion`, override via `AION_ROOT=/path/to/aion`):
 
 ```bash
+# Clone & build the aionc compiler (once)
+git clone https://github.com/ltzmaxwell/aion.git ../aion
+make -C ../aion build
+
 # Build certified pure-Aion GnoVM (./bin/gnovm)
 make gnovm
 
@@ -51,3 +55,4 @@ This repository strictly conforms to upstream [`gnolang/gno`](https://github.com
 
 - **Root & `gnovm` / `aionland` / `aionvm` / `apps/`:** Licensed under the **GNO Network General Public License (GNGL)** — see [`LICENSE.md`](LICENSE.md). Any public network deployment or web interface built from this work must preserve the Strong Attribution notice linking back to [https://gno.land](https://gno.land).
 - **`packages/tm2/`:** Licensed under the **Apache License 2.0** — see [`packages/tm2/LICENSE`](packages/tm2/LICENSE).
+- **`packages/gnovm/tests/gocorpus/`:** Conformance test corpus originating from the Go project (BSD 3-Clause License), mirrored via upstream `gnolang/gno`.
