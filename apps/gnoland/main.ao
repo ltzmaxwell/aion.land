@@ -1207,64 +1207,74 @@ func handle_p2p_route(
     path str,
     query str,
     body str
-) (i64, str, bool, bool) {
+) (i64, str, bool, bool, bool) {
     if path == "/p2p/height" {
-        return 200, i64_to_str(gnoland.gnoland_node_height(nd)), false, false
+        return 200, i64_to_str(gnoland.gnoland_node_height(nd)), false, false, false
     }
     if path == "/p2p/block" {
         h := str_to_i64(weburl.url_query_get(query, "height"))
         frame, ok := gnoland.gnoland_bft_export_sync_block(nd, h)
         if !ok {
-            return 404, "block not found", false, false
+            return 404, "block not found", false, false, false
         }
-        return 200, frame, false, false
+        return 200, frame, false, false, false
     }
     if path == "/p2p/tx" {
         tx_bz := gnoland.hex_to_bytes(body)
         if len(tx_bz) == 0 {
-            return 400, "empty tx", false, false
+            return 400, "empty tx", false, false, false
         }
         _, err := gnoland.gnoland_node_submit_tx(mut nd, tx_bz)
         if err != "" {
-            return 200, "dup_or_err:" + err, false, false
+            return 200, "dup_or_err:" + err, false, false, false
         }
-        return 200, "ok", false, false
+        return 200, "ok", false, false, false
     }
     if path == "/p2p/propose" {
         pv_wire, err := gnoland.gnoland_bft_handle_propose(mut nd, body)
         if err != "" {
-            return 409, err, false, true
+            // Only trigger Fast-Sync when the peer's proposal is strictly ahead of our height
+            // (never dial peers when rejecting a stale lower-height or conflicting same-height proposal!).
+            var peer_is_ahead bool = false
+            nl_p := str_find(body, "\n")
+            var l0_p str = body
+            if nl_p >= 0 { l0_p = str_slice(body, 0, nl_p) }
+            bar_p := str_find(l0_p, "|")
+            if bar_p > 0 && str_to_i64(str_slice(l0_p, 0, bar_p)) > nd.cs.height {
+                peer_is_ahead = true
+            }
+            return 409, err, false, peer_is_ahead, false
         }
         perr := persist_pv_state(pv_state_file, nd)
         if perr != "" {
-            return 500, "priv_validator_state fsync failed: " + perr, false, false
+            return 500, "priv_validator_state fsync failed: " + perr, false, false, false
         }
-        return 200, pv_wire, false, false
+        return 200, pv_wire, false, false, true
     }
     if path == "/p2p/precommit" {
         ts_s := weburl.url_query_get(query, "ts")
         ts := str_to_i64(ts_s)
         pc_wire, err := gnoland.gnoland_bft_handle_precommit(mut nd, body, ts)
         if err != "" {
-            return 409, err, false, false
+            return 409, err, false, false, false
         }
         perr := persist_pv_state(pv_state_file, nd)
         if perr != "" {
-            return 500, "priv_validator_state fsync failed: " + perr, false, false
+            return 500, "priv_validator_state fsync failed: " + perr, false, false, false
         }
-        return 200, pc_wire, false, false
+        return 200, pc_wire, false, false, true
     }
     if path == "/p2p/commit" {
         ah, err := gnoland.gnoland_bft_handle_commit(mut nd, body)
         if err != "" {
-            return 409, err, false, true
+            return 409, err, false, true, false
         }
         persist_committed_block_all(wal_file, mut dbs, mut dkv, nd)
         print_str("[val] committed height=" + i64_to_str(gnoland.gnoland_node_height(nd)) + " app_hash=" + str_slice(ah, 0, 16) + "...\n")
         _ = flush_stdout()
-        return 200, ah, true, false
+        return 200, ah, true, false, true
     }
-    return 404, "unknown p2p route", false, false
+    return 404, "unknown p2p route", false, false, false
 }
 
 func http_reason_for(code i64) str {
@@ -1283,11 +1293,11 @@ func handle_p2p_http(
     mut dbs Ref[DiskBlockStore],
     mut dkv Ref[DiskKV],
     raw str
-) (str, bool, bool) {
+) (str, bool, bool, bool) {
     _, target, body := parse_http_req(raw)
     path, query := split_target_path_query(target)
-    code, rbody, did_commit, want_sync := handle_p2p_route(mut nd, wal_file, pv_state_file, mut dbs, mut dkv, path, query, body)
-    return http_resp(code, http_reason_for(code), "text/plain", rbody), did_commit, want_sync
+    code, rbody, did_commit, want_sync, made_prog := handle_p2p_route(mut nd, wal_file, pv_state_file, mut dbs, mut dkv, path, query, body)
+    return http_resp(code, http_reason_for(code), "text/plain", rbody), did_commit, want_sync, made_prog
 }
 
 // Handles one inbound P2P connection over encrypted X25519 + ChaCha20-Poly1305 SecretConnection + MConnection.
@@ -1298,16 +1308,16 @@ func handle_p2p_sts(
     pv_state_file str,
     mut dbs Ref[DiskBlockStore],
     mut dkv Ref[DiskKV]
-) (bool, bool) {
+) (bool, bool, bool) {
     loc_nk := nd.node_key
     sc0, serr := netnode.tcp_make_secret_connection(pfd, loc_nk)
     if serr != "" {
-        return false, false
+        return false, false, false
     }
     var sc Ref[SecretConnection] = sc0
     _, req_bz, rerr := netnode.tcp_mconn_recv_msg(pfd, mut sc)
     if rerr != "" || len(req_bz) == 0 {
-        return false, false
+        return false, false, false
     }
     req_s := bytes_to_str(req_bz)
     nl := str_find(req_s, "\n")
@@ -1318,13 +1328,14 @@ func handle_p2p_sts(
         body = str_slice(req_s, nl + 1, len(req_s))
     }
     path, query := split_target_path_query(target)
-    code, rbody, did_commit, want_sync := handle_p2p_route(mut nd, wal_file, pv_state_file, mut dbs, mut dkv, path, query, body)
+    code, rbody, did_commit, want_sync, made_prog := handle_p2p_route(mut nd, wal_file, pv_state_file, mut dbs, mut dkv, path, query, body)
     _ = netnode.tcp_mconn_send_msg(pfd, mut sc, u8(32), str_to_bytes(i64_to_str(code) + "\n" + rbody))
-    return did_commit, want_sync
+    return did_commit, want_sync, made_prog
 }
 
 // Drives one full multi-validator BFT2 height for `round` (supports round 0 AND failover rounds 1+!).
 // Enforces real >2/3 voting-power quorum math and deterministic BFT MedianTime across signed votes!
+// Returns `(committed, peer_ahead)` so a lagging proposer immediately fast-syncs when peers are at a higher height.
 func run_proposer_bft2_round(
     mut nd Ref[GnoLandNode],
     round i64,
@@ -1337,25 +1348,26 @@ func run_proposer_bft2_round(
     mut dbs Ref[DiskBlockStore],
     mut dkv Ref[DiskKV],
     ts_sec i64
-) bool {
+) (bool, bool) {
     if !gnoland.gnoland_bft_is_proposer_round(nd, round) {
-        return false
+        return false, false
     }
     po := gnoland.gnoland_bft_propose_round(mut nd, round, ts_sec)
     if po.err != "" {
-        return false
+        return false, false
     }
     perr1 := persist_pv_state(pv_state_file, nd)
     if perr1 != "" {
         print_str("[proposer r=" + i64_to_str(round) + "] CRITICAL priv_validator_state fsync failed: " + perr1 + "\n")
         _ = flush_stdout()
-        return false
+        return false, false
     }
 
     loc_nk := nd.node_key
     my_nid := p2p.node_key_id(loc_nk)
     var prevotes_str str = gnoland.encode_vote_wire(po.self_prevote)
     var pv_cnt i64 = 1
+    var peer_ahead bool = false
     var i i64 = 0
     for i < len(peers) {
         if !is_self_peer(peers[i], my_p2p_port, my_nid) {
@@ -1367,6 +1379,18 @@ func run_proposer_bft2_round(
                     prevotes_str = prevotes_str + "\n" + rb
                     pv_cnt = pv_cnt + 1
                 }
+            } else if c == 409 && str_find(rb, "height mismatch: local=") == 0 {
+                rest_hm := str_slice(rb, 23, len(rb))
+                sp_hm := str_find(rest_hm, " ")
+                var peer_lh i64 = 0
+                if sp_hm > 0 {
+                    peer_lh = str_to_i64(str_slice(rest_hm, 0, sp_hm))
+                } else {
+                    peer_lh = str_to_i64(rest_hm)
+                }
+                if peer_lh > nd.cs.height {
+                    peer_ahead = true
+                }
             }
         }
         i++
@@ -1375,19 +1399,19 @@ func run_proposer_bft2_round(
     if !pv_ok {
         print_str("[proposer r=" + i64_to_str(round) + "] waiting for >2/3 prevote power quorum (" + i64_to_str(pv_power) + "/" + i64_to_str(total_power) + ")\n")
         _ = flush_stdout()
-        return false
+        return false, peer_ahead
     }
 
     med_ts := gnoland.gnoland_bft_verified_median_time(nd, prevotes_str, ts_sec)
     self_pc, spc_err := gnoland.gnoland_bft_handle_precommit(mut nd, prevotes_str, med_ts)
     if spc_err != "" {
-        return false
+        return false, peer_ahead
     }
     perr2 := persist_pv_state(pv_state_file, nd)
     if perr2 != "" {
         print_str("[proposer r=" + i64_to_str(round) + "] CRITICAL priv_validator_state fsync failed: " + perr2 + "\n")
         _ = flush_stdout()
-        return false
+        return false, peer_ahead
     }
     var precommits_str str = self_pc
     var pc_cnt i64 = 1
@@ -1409,14 +1433,14 @@ func run_proposer_bft2_round(
     if !pc_ok {
         print_str("[proposer r=" + i64_to_str(round) + "] waiting for >2/3 precommit power quorum (" + i64_to_str(pc_power) + "/" + i64_to_str(pc_total) + ")\n")
         _ = flush_stdout()
-        return false
+        return false, peer_ahead
     }
 
     ah, cerr := gnoland.gnoland_bft_handle_commit(mut nd, precommits_str)
     if cerr != "" {
         print_str("[proposer r=" + i64_to_str(round) + "] local commit error: " + cerr + "\n")
         _ = flush_stdout()
-        return false
+        return false, peer_ahead
     }
     persist_committed_block_all(wal_file, mut dbs, mut dkv, nd)
 
@@ -1429,7 +1453,7 @@ func run_proposer_bft2_round(
     }
     print_str("[proposer r=" + i64_to_str(round) + "] committed height=" + i64_to_str(gnoland.gnoland_node_height(nd)) + " txs=" + i64_to_str(len(po.blk.txs)) + " power=" + i64_to_str(pc_power) + "/" + i64_to_str(pc_total) + " quorum=" + i64_to_str(pc_cnt) + "/" + i64_to_str(val_count) + " app_hash=" + str_slice(ah, 0, 16) + "...\n")
     _ = flush_stdout()
-    return true
+    return true, false
 }
 
 
@@ -5908,8 +5932,8 @@ func main() i64 {
 
         var eff_block_ms i64 = block_ms
         if eff_block_ms < 200 { eff_block_ms = 200 }
-        failover_ms := eff_block_ms * 2 + 800
-        stagger_sync_ms := eff_block_ms + 400 + val_idx * 350
+        failover_ms := eff_block_ms * 2 + 1200
+        stagger_sync_ms := eff_block_ms + 900 + val_idx * 300
 
         for running && sig_shutdown_requested() == 0 {
             var need_sync bool = false
@@ -5919,18 +5943,21 @@ func main() i64 {
                 _ = tcp_set_timeout(pfd, 1500)
                 var did_commit bool = false
                 var want_sync bool = false
+                var made_prog bool = false
                 if p2p_transport == "http" {
                     praw, prcode := read_http_full(pfd)
                     if prcode == 0 && len(praw) > 0 {
-                        presp, dc, ws := handle_p2p_http(mut nd, wal_file, pv_state_file, mut dbs, mut dkv, praw)
+                        presp, dc, ws, mp := handle_p2p_http(mut nd, wal_file, pv_state_file, mut dbs, mut dkv, praw)
                         _ = tcp_write(pfd, presp)
                         did_commit = dc
                         want_sync = ws
+                        made_prog = mp
                     }
                 } else {
-                    dc, ws := handle_p2p_sts(pfd, mut nd, wal_file, pv_state_file, mut dbs, mut dkv)
+                    dc, ws, mp := handle_p2p_sts(pfd, mut nd, wal_file, pv_state_file, mut dbs, mut dkv)
                     did_commit = dc
                     want_sync = ws
+                    made_prog = mp
                 }
                 if did_commit {
                     now_c := time_ms()
@@ -5939,6 +5966,11 @@ func main() i64 {
                     cur_round = 0
                     did_stagger_sync = false
                     snap_dirty = true
+                } else if made_prog {
+                    // Active 3-phase consensus message (/p2p/propose or /p2p/precommit) succeeded:
+                    // reset stall timer so we never collide with the proposer's imminent /p2p/commit!
+                    last_stall_ms = time_ms()
+                    did_stagger_sync = false
                 }
                 if want_sync {
                     need_sync = true
@@ -6016,7 +6048,7 @@ func main() i64 {
                     if ts <= prev_ts {
                         ts = prev_ts + 1
                     }
-                    committed := run_proposer_bft2_round(mut nd, cur_round, p2p_transport, peers, p2p_port, val_cnt, wal_file, pv_state_file, mut dbs, mut dkv, ts)
+                    committed, peer_ahead := run_proposer_bft2_round(mut nd, cur_round, p2p_transport, peers, p2p_port, val_cnt, wal_file, pv_state_file, mut dbs, mut dkv, ts)
                     if committed {
                         now_ok := time_ms()
                         last_stall_ms = now_ok
@@ -6024,6 +6056,16 @@ func main() i64 {
                         cur_round = 0
                         did_stagger_sync = false
                         snap_dirty = true
+                    } else if peer_ahead {
+                        got_pa := fast_sync_from_peers(mut nd, p2p_transport, peers, p2p_port, wal_file, mut dbs, mut dkv)
+                        now_pa := time_ms()
+                        last_block_ms = now_pa
+                        if got_pa > 0 {
+                            last_stall_ms = now_pa
+                            cur_round = 0
+                            did_stagger_sync = false
+                            snap_dirty = true
+                        }
                     } else {
                         last_block_ms = time_ms()
                     }

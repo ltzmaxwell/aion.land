@@ -608,7 +608,21 @@ func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i
 }
 
 // Step 1b (Peer): Receives ProposalWire (for round 0 or failover round 1+), verifies Ed25519 Proposal + Block, returns signed Prevote!
+// Idempotent on identical same-round retransmission (returns cached already-signed Prevote without violating HRS or losing votes),
+// while any conflicting proposal in the same round is still strictly rejected by cs_receive_proposal!
 func gnoland_bft_handle_propose(mut nd Ref[GnoLandNode], prop_wire str) (str, str) {
+    if !is_nil(nd) && !is_nil(nd.cs) && nd.cs.has_proposal && nd.cs.has_proposal_block && len(nd.last_prop_wire) > 0 && prop_wire == nd.last_prop_wire {
+        var cs0 Ref[ConsensusState] = nd.cs
+        var hvs0 Ref[HeightVoteSet] = cs0.votes
+        pvs0 := consensus.hvs_prevotes(mut hvs0, cs0.round)
+        if !is_nil(pvs0) {
+            my_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(nd.val_pv))
+            my_idx, _, ok_me := types.valset_get_by_address(cs0.state.validators, my_addr)
+            if ok_me && my_idx >= 0 && my_idx < len(pvs0.has_vote) && pvs0.has_vote[my_idx] == 1 {
+                return encode_vote_wire(pvs0.votes[my_idx]), ""
+            }
+        }
+    }
     p_r, ts_sec, verr := gnoland_bft_verify_proposal_only(mut nd, prop_wire)
     if verr != "" {
         return "", verr
@@ -755,6 +769,15 @@ func gnoland_bft_handle_precommit(mut nd Ref[GnoLandNode], prevotes_wire str, ts
         i++
     }
     cur_r := cs.round
+    var hvs_pc Ref[HeightVoteSet] = cs.votes
+    pcs0 := consensus.hvs_precommits(mut hvs_pc, cur_r)
+    if !is_nil(pcs0) {
+        my_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(nd.val_pv))
+        my_idx, _, ok_me := types.valset_get_by_address(cs.state.validators, my_addr)
+        if ok_me && my_idx >= 0 && my_idx < len(pcs0.has_vote) && pcs0.has_vote[my_idx] == 1 {
+            return encode_vote_wire(pcs0.votes[my_idx]), ""
+        }
+    }
     pc, did_pc, pcerr := consensus.cs_enter_precommit(mut cs, cur_r, ts_sec)
     if pcerr != "" || !did_pc {
         return "", "precommit failed: " + pcerr
