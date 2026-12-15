@@ -4,6 +4,14 @@ A pure, zero-GC, capability-isolated, formally verified implementation of the **
 
 > **Attribution:** `aion.land` is built on and derived from [**gno.land**](https://gno.land) (`gnolang/gno`). It preserves upstream license compatibility, including the GNO Network General Public License (GNGL) Strong Attribution terms.
 
+## Why `aion.land`?
+
+1. **Real-World Verification of the Aion Language** — Proves [Aion](https://github.com/ltzmaxwell/aion) at full L1 systems scale: zero-GC memory safety (`0 leaks`), strict capability isolation (`caps strict`), borrow/aliasing discipline, and compositional SMT proofs (`status=proven unknown=0`) across VM, crypto, IAVL+, BFT2, RPC, WebSocket, and web rendering.
+2. **Extra Engineering & Security Gains** — ~12 MB RSS native validator binaries with zero GC pauses, compile-time SMT-proved safety kernels, on-chain `gnoprove` contract verification on `MsgAddPackage`, deterministic BFT2 chaos simulation + auto-shrinking, and a native verifiable AI fraud-proof precompile.
+3. **Independent Second-Client Testbed for `gno.land`** — Wire-compatible with unmodified upstream Go `gnokey` (secp256k1, Amino `SignDoc`, JSON-RPC 2.0, `/websocket`, `.app/simulate`, `/tm.Event`) and executes unmodified upstream `examples/gno.land` packages (`r/demo/counter`, `p/nt/ownable/v0`, `p/nt/avl/v0`), enabling differential testing and fast 4-node local experimentation.
+
+See [`docs/WHY_AION_LAND.md`](docs/WHY_AION_LAND.md) for the full rationale and design overview.
+
 ## Components
 
 - **`packages/gnovm/`** — Pure zero-GC, `caps strict` GnoVM (`master` + `#6344` + `#6495` + `#6580` + embedded `gnoprove` prover) and its conformance test corpus (`packages/gnovm/tests/`). See [`CONFORMANCE.md`](CONFORMANCE.md).
@@ -47,6 +55,12 @@ make tm2-sim-bug
 # Full TM2 & aion.land verification gates
 make tm2-verify
 make aionland-verify
+
+# Boot a live 4-node BFT2 testchain + gnoweb explorer/playground (http://127.0.0.1:8888)
+bash scripts/testchain.sh up
+bash scripts/testchain.sh demo    # Realms + gnoprove reject/accept demo
+bash scripts/testchain.sh chaos   # Proposer-kill failover + Fast-Sync test
+bash scripts/testchain.sh down
 ```
 
 ## Licensing
