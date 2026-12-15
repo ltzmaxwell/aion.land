@@ -177,6 +177,11 @@ import json, sys
 
 base_gen, out_gen, bal_txt, p0, p1, p2, p3 = sys.argv[1:8]
 g = json.load(open(base_gen))
+# Pin consensus_params.Validator explicitly so ConsensusHash is deterministic across
+# upstream gnolang/gno versions (master's DefaultValidatorParams added secp256k1 when omitted).
+cp = g.get("consensus_params") or {}
+cp["Validator"] = {"PubKeyTypeURLs": ["/tm.PubKeyEd25519"]}
+g["consensus_params"] = cp
 vals = []
 for name, p in [("go-val0", p0), ("go-val1", p1), ("aion-val2", p2), ("aion-val3", p3)]:
     pvk = json.load(open(p))

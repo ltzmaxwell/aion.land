@@ -154,6 +154,12 @@ with open(aion_pvk_path, "w") as f:
 with open(gen_path) as f:
     g = json.load(f)
 
+# Pin consensus_params.Validator explicitly so ConsensusHash is deterministic across
+# upstream gnolang/gno versions (master's DefaultValidatorParams added secp256k1 when omitted).
+cp = g.get("consensus_params") or {}
+cp["Validator"] = {"PubKeyTypeURLs": ["/tm.PubKeyEd25519"]}
+g["consensus_params"] = cp
+
 g["validators"] = [
     {
         "address": go_pvk["address"],
