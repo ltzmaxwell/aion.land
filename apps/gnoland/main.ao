@@ -811,9 +811,8 @@ func format_recent_txs_json(nd Ref[GnoLandNode], limit i64) str {
 
 func handle_rpc_http(
     mut nd Ref[GnoLandNode],
-    p2p_transport str,
-    peers []PeerEndpoint,
-    my_p2p_port i64,
+    tx_gossip_ch Chan[str],
+    peer_count i64,
     val_count i64,
     wal_file str,
     pv_state_file str,
@@ -864,7 +863,7 @@ func handle_rpc_http(
         prom = prom + "tendermint_mempool_size " + i64_to_str(mp_m) + "\n"
         prom = prom + "# HELP tendermint_p2p_peers Configured P2P peers\n"
         prom = prom + "# TYPE tendermint_p2p_peers gauge\n"
-        prom = prom + "tendermint_p2p_peers " + i64_to_str(len(peers)) + "\n"
+        prom = prom + "tendermint_p2p_peers " + i64_to_str(peer_count) + "\n"
         prom = prom + "# HELP aionland_blocks_committed_total Total committed blocks\n"
         prom = prom + "# TYPE aionland_blocks_committed_total counter\n"
         prom = prom + "aionland_blocks_committed_total " + i64_to_str(len(nd.committed_blocks)) + "\n"
@@ -964,8 +963,7 @@ func handle_rpc_http(
         if serr != "" {
             return http_resp(200, "OK", "application/json", "{\"code\":" + i64_to_str(chk.base.code) + ",\"log\":\"" + vm.vm_json_escape(serr) + "\",\"hash\":\"" + txh + "\"}"), false
         }
-        loc_nk_g1 := nd.node_key
-        gossip_tx_to_peers(p2p_transport, loc_nk_g1, peers, my_p2p_port, tx_hex)
+        _ = chan_try_send(tx_gossip_ch, tx_hex)
         if val_count == 1 && path == "/broadcast_tx_commit" {
             var ts1 i64 = time_ms() / 1000
             prev_ts1 := nd.cs.state.last_block_time_sec
@@ -1055,8 +1053,7 @@ func handle_rpc_http(
                 err_js := "{\"@type\":\"/abci.StringError\",\"value\":\"" + vm.vm_json_escape(serr) + "\"}"
                 return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"result\":{\"error\":" + err_js + ",\"data\":null,\"log\":\"" + vm.vm_json_escape(serr) + "\",\"hash\":\"" + hb64 + "\"}}"), false
             }
-            loc_nk_g2 := nd.node_key
-            gossip_tx_to_peers(p2p_transport, loc_nk_g2, peers, my_p2p_port, gnoland.bytes_to_hex(rpc_tx))
+            _ = chan_try_send(tx_gossip_ch, gnoland.bytes_to_hex(rpc_tx))
             _ = chk
             return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"result\":{\"error\":null,\"data\":null,\"log\":\"\",\"hash\":\"" + hb64 + "\"}}"), false
         } else if rpc_method == "broadcast_tx_commit" {
@@ -1072,8 +1069,7 @@ func handle_rpc_http(
                 zero_del := "{\"ResponseBase\":{\"Error\":null,\"Data\":null,\"Events\":null,\"Log\":\"\",\"Info\":\"\"},\"GasWanted\":\"0\",\"GasUsed\":\"0\"}"
                 return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"result\":{\"check_tx\":" + chk_js + ",\"deliver_tx\":" + zero_del + ",\"hash\":\"" + hb64 + "\",\"height\":\"0\"}}"), false
             }
-            loc_nk_g3 := nd.node_key
-            gossip_tx_to_peers(p2p_transport, loc_nk_g3, peers, my_p2p_port, gnoland.bytes_to_hex(rpc_tx))
+            _ = chan_try_send(tx_gossip_ch, gnoland.bytes_to_hex(rpc_tx))
             var del_resp ResponseDeliverTx = ResponseDeliverTx{base: abci.response_ok(make([]u8, 0)), gas_wanted: chk.gas_wanted, gas_used: chk.gas_used}
             if val_count == 1 {
                 var ts i64 = time_ms() / 1000
@@ -2306,16 +2302,18 @@ func parse_genesis_validators_json(raw str) ([]Validator, str) {
                         if depth == 0 {
                             obj := str_slice(arr, start, i + 1)
                             pk_idx := str_find(obj, "\"pub_key\"")
-                            if pk_idx >= 0 {
-                                pk_sub := str_slice(obj, pk_idx, len(obj))
-                                pk_b64 := json_extract_str(pk_sub, "value")
-                                pk_bz := decode_base64_bytes(pk_b64)
-                                var pwr i64 = str_to_i64(json_extract_str(obj, "power"))
-                                if pwr == 0 { pwr = json_extract_i64(obj, "power") }
-                                if len(pk_bz) == 32 && pwr > 0 {
-                                    push(mut vals, types.new_validator(PubKeyEd25519{data: pk_bz}, pwr))
-                                }
+                            if pk_idx < 0 {
+                                return make([]Validator, 0), "missing pub_key in genesis.json validator entry"
                             }
+                            pk_sub := str_slice(obj, pk_idx, len(obj))
+                            pk_b64 := json_extract_str(pk_sub, "value")
+                            pk_bz := decode_base64_bytes(pk_b64)
+                            var pwr i64 = str_to_i64(json_extract_str(obj, "power"))
+                            if pwr == 0 { pwr = json_extract_i64(obj, "power") }
+                            if len(pk_bz) != 32 || pwr <= 0 {
+                                return make([]Validator, 0), "unsupported or malformed validator in genesis.json (pubkey_len=" + i64_to_str(len(pk_bz)) + ", power=" + i64_to_str(pwr) + ")"
+                            }
+                            push(mut vals, types.new_validator(PubKeyEd25519{data: pk_bz}, pwr))
                             break
                         }
                     }
@@ -2383,7 +2381,33 @@ func parse_genesis_consensus_params(raw str) ConsensusParams {
     max_gas := json_extract_str_or_i64(sub, "MaxGas", 3000000000)
     iota_ms := json_extract_str_or_i64(sub, "TimeIotaMS", 100)
     var urls []str = make([]str, 0)
-    push(mut urls, "/tm.PubKeyEd25519")
+    var urls_arr str = json_extract_array_slice(sub, "PubKeyTypeURLs")
+    if len(urls_arr) == 0 {
+        urls_arr = json_extract_array_slice(sub, "pub_key_type_urls")
+    }
+    if len(urls_arr) > 0 {
+        var ui i64 = 0
+        for ui < len(urls_arr) {
+            if str_byte(urls_arr, ui) == 34 {
+                us := ui + 1
+                ui = us
+                for ui < len(urls_arr) && str_byte(urls_arr, ui) != 34 {
+                    if str_byte(urls_arr, ui) == 92 && ui + 1 < len(urls_arr) {
+                        ui = ui + 2
+                        continue
+                    }
+                    ui++
+                }
+                if ui > us {
+                    push(mut urls, str_slice(urls_arr, us, ui))
+                }
+            }
+            ui++
+        }
+    }
+    if len(urls) == 0 {
+        push(mut urls, "/tm.PubKeyEd25519")
+    }
     return ConsensusParams{
         block: BlockParams{
             max_tx_bytes: max_tx,
@@ -5384,6 +5408,23 @@ func main() i64 {
         var last_stall_ms i64 = last_block_ms
         var cur_round i64 = 0
         var did_stagger_sync bool = false
+        var tx_gossip_ch Chan[str] = make(Chan[str], 64)
+        g_transport := p2p_transport
+        g_nk_seed := gnoland.bytes_to_hex(nd.node_key.priv_key.seed)
+        g_nk_pub := gnoland.bytes_to_hex(nd.node_key.priv_key.pub)
+        g_peers_csv := peers_csv
+        g_p2p_port := p2p_port
+        tx_gossip_tid := thread_spawn(func() i64 {
+            g_nk := NodeKey{priv_key: PrivKeyEd25519{seed: gnoland.hex_to_bytes(g_nk_seed), pub: gnoland.hex_to_bytes(g_nk_pub)}}
+            g_peers := parse_peer_endpoints(g_peers_csv)
+            for true {
+                txh, ok := chan_recv(tx_gossip_ch)
+                if !ok { break }
+                gossip_tx_to_peers(g_transport, g_nk, g_peers, g_p2p_port, txh)
+            }
+            return 0
+        })
+
         var eff_block_ms i64 = block_ms
         if eff_block_ms < 200 { eff_block_ms = 200 }
         failover_ms := eff_block_ms * 2 + 800
@@ -5441,7 +5482,7 @@ func main() i64 {
             for slow_drained < 8 {
                 slow_work, has_slow := chan_try_recv(rpc_pool.slow_req)
                 if !has_slow { break }
-                rresp, stop := handle_rpc_http(mut nd, p2p_transport, peers, p2p_port, val_cnt, wal_file, pv_state_file, mut dbs, mut dkv, slow_work.raw)
+                rresp, stop := handle_rpc_http(mut nd, tx_gossip_ch, len(peers), val_cnt, wal_file, pv_state_file, mut dbs, mut dkv, slow_work.raw)
                 rpc_reply_slow(slow_work, rresp)
                 snap_dirty = true
                 if stop { running = false }
@@ -5516,6 +5557,8 @@ func main() i64 {
         }
 
         rpc_pool_stop(rpc_pool)
+        _ = chan_close(tx_gossip_ch)
+        _ = thread_join(tx_gossip_tid)
         var wt_i i64 = 0
         for wt_i < len(rpc_worker_tids) {
             _ = thread_join(rpc_worker_tids[wt_i])

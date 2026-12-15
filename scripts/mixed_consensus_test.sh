@@ -109,6 +109,12 @@ if [[ "$INIT_OK" -ne 1 ]]; then
 fi
 rm -rf "$GO_DATA/db" "$GO_DATA/wal"
 
+# Upstream gnolang/gno master switched default validator keys from Ed25519 to secp256k1;
+# ensure Go val0 uses an Ed25519 consensus key (still supported by DefaultValidatorParams).
+if ! python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("pub_key",{}).get("@type") == "/tm.PubKeyEd25519" else 1)' "$GO_DATA/secrets/priv_validator_key.json"; then
+    "$UPSTREAM_GNOLAND" secrets init validator_key -data-dir "$GO_DATA/secrets" -validator-key-type ed25519 -force >/dev/null
+fi
+
 # Generate Pure-Aion val1's Ed25519 priv_validator_key.json (choosing a seed whose
 # validator address sorts BEFORE Go val0's raw 20-byte address so Pure-Aion is
 # deterministically the Height 1 Round 0 Proposer!)

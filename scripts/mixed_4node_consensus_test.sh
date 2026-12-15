@@ -114,6 +114,11 @@ init_go_node() {
         exit 1
     fi
     rm -rf "$d/db" "$d/wal"
+    # Upstream gnolang/gno master switched default validator keys from Ed25519 to secp256k1;
+    # ensure Go validators use Ed25519 consensus keys (supported by DefaultValidatorParams).
+    if ! python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("pub_key",{}).get("@type") == "/tm.PubKeyEd25519" else 1)' "$d/secrets/priv_validator_key.json"; then
+        "$UPSTREAM_GNOLAND" secrets init validator_key -data-dir "$d/secrets" -validator-key-type ed25519 -force >/dev/null
+    fi
 }
 
 init_go_node "$GO0_DATA" "$GO0_RPC" "$GO0_P2P"

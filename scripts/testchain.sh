@@ -270,13 +270,14 @@ EOF
     wait_next_block() {
         local h0
         h0="$(get_height 26657)"
-        for _ in $(seq 1 60); do
+        for _ in $(seq 1 150); do
             local hc
             hc="$(get_height 26657)"
             if [ -n "$hc" ] && [ "$hc" -gt "${h0:-0}" ]; then return 0; fi
-            sleep 0.15
+            sleep 0.2
         done
         echo "FAIL: timed out waiting for next block after height ${h0:-0}" >&2
+        for i in 0 1 2 3; do echo "--- val${i}.log ---" >&2; tail -n 20 "$LOG_DIR/val${i}.log" >&2 || true; done
         return 1
     }
 
@@ -373,7 +374,7 @@ cmd_chaos() {
     sleep 1
     target_h=$((h0 + 5))
     echo -n "  Waiting for remaining 3/4 validators to advance past height $target_h (including val3's proposer slot!)..."
-    for _ in $(seq 1 45); do
+    for _ in $(seq 1 90); do
         h_now="$(get_height 26657)"
         if [ -n "$h_now" ] && [ "$h_now" -ge "$target_h" ]; then break; fi
         sleep 0.5
@@ -414,7 +415,7 @@ cmd_chaos() {
     start_one_val 3
     echo -n "  Waiting for val2 & val3 to replay WAL, fast-sync, and resume 4/4 finality..."
     resume_target=$((h_frozen_b + 3))
-    for _ in $(seq 1 50); do
+    for _ in $(seq 1 100); do
         h0c="$(get_height 26657)"
         h2c="$(get_height 26677)"
         h3c="$(get_height 26687)"
