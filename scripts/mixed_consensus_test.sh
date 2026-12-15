@@ -24,8 +24,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AION_GNOLAND="${AION_GNOLAND:-$ROOT_DIR/bin/gnoland}"
 AION_GNOKEY="${AION_GNOKEY:-$ROOT_DIR/bin/gnokey}"
 UPSTREAM_GNOLAND="${UPSTREAM_GNOLAND:-/tmp/upstream_gnoland}"
-UPSTREAM_GENESIS_DIR="${UPSTREAM_GENESIS_DIR:-/Users/maxwell/aion/.upstream_gno/gno.land/genesis}"
-GNOROOT_DIR="${GNOROOT_DIR:-/Users/maxwell/aion/.upstream_gno}"
+UPSTREAM_GENESIS_DIR="${UPSTREAM_GENESIS_DIR:-$ROOT_DIR/../aion/.upstream_gno/gno.land/genesis}"
+GNOROOT_DIR="${GNOROOT_DIR:-$ROOT_DIR/../aion/.upstream_gno}"
 
 CHAIN_ID="dev"
 GO_RPC_PORT=38957

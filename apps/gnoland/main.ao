@@ -2275,10 +2275,150 @@ func cons_append_block_disk(db_file str, blk Block, commit Commit) {
     }
 }
 
+type ConsPeerConn struct {
+    host         str
+    port         i64
+    is_outbound  bool
+    fd           i64
+    sc           Ref[SecretConnection]
+    rx_buf       []u8
+    moniker      str
+    peer_id      str
+    last_dial_ms i64
+    last_ping_ms i64
+}
+
+type ConsPeerSlot struct {
+    conn Ref[ConsPeerConn]
+}
+
+func cons_parse_peers_csv(peers_csv str) []ConsPeerSlot {
+    var out []ConsPeerSlot = make([]ConsPeerSlot, 0)
+    parts := gnoland.split_char(peers_csv, 44) // ','
+    var i i64 = 0
+    for i < len(parts) {
+        entry := parts[i]
+        col := str_find(entry, ":")
+        if col > 0 {
+            h := str_slice(entry, 0, col)
+            p := str_to_i64(str_slice(entry, col + 1, len(entry)))
+            if len(h) > 0 && p > 0 {
+                push(mut out, ConsPeerSlot{
+                    conn: new(ConsPeerConn{
+                        host: h, port: p, is_outbound: true, fd: -1, sc: nil,
+                        rx_buf: make([]u8, 0), moniker: "", peer_id: "",
+                        last_dial_ms: 0, last_ping_ms: 0,
+                    }),
+                })
+            }
+        }
+        i++
+    }
+    return out
+}
+
+func cons_peer_close(mut p Ref[ConsPeerConn]) {
+    if !is_nil(p) && p.fd >= 0 {
+        _ = tcp_close(p.fd)
+        p.fd = -1
+        p.sc = nil
+        p.rx_buf = make([]u8, 0)
+    }
+}
+
+func cons_peer_send_msg(mut p Ref[ConsPeerConn], ch u8, pay []u8) bool {
+    if is_nil(p) || p.fd < 0 || is_nil(p.sc) {
+        return false
+    }
+    var sc_ref Ref[SecretConnection] = p.sc
+    werr := netnode.tcp_mconn_send_msg(p.fd, mut sc_ref, ch, pay)
+    p.sc = sc_ref
+    if werr != "" {
+        cons_peer_close(mut p)
+        return false
+    }
+    return true
+}
+
+func cons_peer_send_ping(mut p Ref[ConsPeerConn]) bool {
+    if is_nil(p) || p.fd < 0 || is_nil(p.sc) {
+        return false
+    }
+    var sc_ref Ref[SecretConnection] = p.sc
+    werr := netnode.tcp_mconn_send_ping(p.fd, mut sc_ref)
+    p.sc = sc_ref
+    if werr != "" {
+        cons_peer_close(mut p)
+        return false
+    }
+    return true
+}
+
+func cons_peer_send_pong(mut p Ref[ConsPeerConn]) bool {
+    if is_nil(p) || p.fd < 0 || is_nil(p.sc) {
+        return false
+    }
+    var sc_ref Ref[SecretConnection] = p.sc
+    werr := netnode.tcp_mconn_send_pong(p.fd, mut sc_ref)
+    p.sc = sc_ref
+    if werr != "" {
+        cons_peer_close(mut p)
+        return false
+    }
+    return true
+}
+
+func cons_broadcast_msg(peers []ConsPeerSlot, ch u8, pay []u8, skip_idx i64) {
+    var i i64 = 0
+    for i < len(peers) {
+        if i != skip_idx {
+            var p Ref[ConsPeerConn] = peers[i].conn
+            if !is_nil(p) && p.fd >= 0 {
+                _ = cons_peer_send_msg(mut p, ch, pay)
+            }
+        }
+        i++
+    }
+}
+
+func cons_connected_summary(peers []ConsPeerSlot) (i64, str, str) {
+    var cnt i64 = 0
+    var mon str = ""
+    var pid str = ""
+    var i i64 = 0
+    for i < len(peers) {
+        p := peers[i].conn
+        if !is_nil(p) && p.fd >= 0 {
+            if cnt == 0 {
+                mon = p.moniker
+                pid = p.peer_id
+            }
+            cnt++
+        }
+        i++
+    }
+    return cnt, mon, pid
+}
+
+func cons_gossip_voteset_to_peer(mut p Ref[ConsPeerConn], vs Ref[VoteSet], cur_h i64, cur_r i64, vtype i64) {
+    if is_nil(vs) || is_nil(p) || p.fd < 0 {
+        return
+    }
+    var vi i64 = 0
+    for vi < len(vs.has_vote) {
+        if vs.has_vote[vi] == 1 {
+            _ = cons_peer_send_msg(mut p, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_h, cur_r, vtype, vi))
+            _ = cons_peer_send_msg(mut p, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(vs.votes[vi]))
+        }
+        vi++
+    }
+}
+
 func run_consensus_validator(
     genesis_path str,
     priv_val_key_path str,
-    peer_addr str,
+    peers_csv str,
+    p2p_listen_port i64,
     rpc_port i64,
     data_dir str,
     moniker str
@@ -2291,13 +2431,11 @@ func run_consensus_validator(
         print_str("consensus-val error: priv_validator_key.json not found: " + priv_val_key_path + "\n")
         return 1
     }
-    col := str_find(peer_addr, ":")
-    if col <= 0 {
-        print_str("consensus-val error: invalid --peer host:port\n")
+    var peers []ConsPeerSlot = cons_parse_peers_csv(peers_csv)
+    if len(peers) == 0 && p2p_listen_port <= 0 {
+        print_str("consensus-val error: need --peer/--peers host:port or --p2p-port\n")
         return 1
     }
-    phost := str_slice(peer_addr, 0, col)
-    pport := str_to_i64(str_slice(peer_addr, col + 1, len(peer_addr)))
 
     // 1. Load Ed25519 PrivValidator key + genesis.json
     pv_priv, pv_pub, pv_addr, pke := parse_priv_validator_key_json(file_read_text(priv_val_key_path))
@@ -2432,10 +2570,21 @@ func run_consensus_validator(
         rpc_tids = spawn_rpc_worker_pool(rpc_fd, 4, pool)
     }
 
+    var p2p_lfd i64 = -1
+    var adv_p2p_port i64 = 36656
+    if p2p_listen_port > 0 {
+        p2p_lfd = tcp_listen(p2p_listen_port)
+        if p2p_lfd < 0 {
+            print_str("consensus-val error: failed to listen P2P on 127.0.0.1:" + i64_to_str(p2p_listen_port) + "\n")
+            return 1
+        }
+        adv_p2p_port = p2p_listen_port
+    }
+
     print_str("[AION_CONS] READY moniker=" + moniker + " addr=" + crypto.address_to_bech32(pv_addr) +
         " val_idx=" + i64_to_str(my_val_idx) + " power=" + i64_to_str(my_val.voting_power) +
         " restored_height=" + i64_to_str(last_height) + " pv_hrs=" + i64_to_str(pv_state.height) + "/" + i64_to_str(pv_state.round) + "/" + i64_to_str(pv_state.step) +
-        " peer=" + peer_addr + " rpc=" + i64_to_str(rpc_port) + "\n")
+        " peers=" + peers_csv + " p2p_port=" + i64_to_str(p2p_listen_port) + " rpc=" + i64_to_str(rpc_port) + "\n")
     _ = flush_stdout()
 
     // 5. Consensus state machine variables
@@ -2454,6 +2603,7 @@ func run_consensus_validator(
     var sent_prevote bool = false
     var sent_precommit bool = false
     var prevote_wait_ms i64 = 0
+    var precommit_wait_ms i64 = 0
     var buffered_parts []Part = make([]Part, 0)
     var pending_txs []Bytes = make([]Bytes, 0)
     var outbound_txs_queue []Bytes = make([]Bytes, 0)
@@ -2463,15 +2613,26 @@ func run_consensus_validator(
     var cur_prevotes Ref[VoteSet] = pv_set0
     var cur_precommits Ref[VoteSet] = pc_set0
 
-    // Persistent P2P connection state (auto-reconnects cleanly!)
-    var pfd i64 = -1
-    var sc Ref[SecretConnection] = nil
-    var rx_buf []u8 = make([]u8, 0)
-    var peer_moniker str = ""
-    var peer_id str = ""
-    var last_ping_ms i64 = 0
     var last_nrs_ms i64 = 0
     var catchup_req_h i64 = 0
+
+    var chs []u8 = make([]u8, 0)
+    push(mut chs, p2p.CH_BLOCKCHAIN)
+    push(mut chs, p2p.CH_CONS_STATE)
+    push(mut chs, p2p.CH_CONS_DATA)
+    push(mut chs, p2p.CH_CONS_VOTE)
+    push(mut chs, p2p.CH_CONS_VBITS)
+    push(mut chs, p2p.CH_MEMPOOL)
+    push(mut chs, p2p.CH_DISCOVERY)
+    local_ni := NodeInfo{
+        net_address: NetAddress{id: node_id, ip: "127.0.0.1", port: adv_p2p_port},
+        network: chain_id,
+        software: "aion.land",
+        version: "v1.0.0-rc.0",
+        channels: chs,
+        moniker: moniker,
+        rpc_address: "tcp://127.0.0.1:" + i64_to_str(rpc_port),
+    }
 
     for sig_shutdown_requested() == 0 {
         // 5a. Handle any pending slow/write HTTP RPC requests (never blocking consensus!)
@@ -2528,77 +2689,106 @@ func run_consensus_validator(
             _ = chan_send(pool.slow_resp, sresp)
         }
 
-        // 5b. Ensure encrypted SecretConnection + NodeInfo handshake with Go peer
-        if pfd < 0 {
-            cfd := tcp_connect(phost, pport)
-            if cfd < 0 {
-                _ = sleep_ms(120)
-                continue
-            }
-            _ = tcp_set_timeout(cfd, 3000)
-            sc0, serr := netnode.tcp_make_secret_connection(cfd, nk)
-            if serr != "" {
-                _ = tcp_close(cfd)
-                _ = sleep_ms(150)
-                continue
-            }
-            var chs []u8 = make([]u8, 0)
-            push(mut chs, p2p.CH_BLOCKCHAIN)
-            push(mut chs, p2p.CH_CONS_STATE)
-            push(mut chs, p2p.CH_CONS_DATA)
-            push(mut chs, p2p.CH_CONS_VOTE)
-            push(mut chs, p2p.CH_CONS_VBITS)
-            push(mut chs, p2p.CH_MEMPOOL)
-            push(mut chs, p2p.CH_DISCOVERY)
-            local_ni := NodeInfo{
-                net_address: NetAddress{id: node_id, ip: "127.0.0.1", port: 36656},
-                network: chain_id,
-                software: "aion.land",
-                version: "v1.0.0-rc.0",
-                channels: chs,
-                moniker: moniker,
-                rpc_address: "tcp://127.0.0.1:" + i64_to_str(rpc_port),
-            }
-            rx_buf = make([]u8, 0)
-            var sc_tmp Ref[SecretConnection] = sc0
-            rem_ni, nerr := netnode.tcp_exchange_node_info_stream(cfd, mut sc_tmp, local_ni, mut rx_buf)
-            if nerr != "" {
-                _ = tcp_close(cfd)
-                _ = sleep_ms(150)
-                continue
-            }
-            pfd = cfd
-            sc = sc_tmp
-            peer_moniker = rem_ni.moniker
-            peer_id = rem_ni.net_address.id
-            _ = tcp_set_timeout(pfd, 60)
-            print_str("[AION_CONS] PEER_CONNECTED remote=" + peer_moniker + " id=" + peer_id + " at H=" + i64_to_str(cur_height) + " R=" + i64_to_str(cur_round) + "\n")
-            _ = flush_stdout()
-
-            // Immediately announce our RoundState + request Blockchain Status
-            nrs := types.encode_new_round_step_any(cur_height, cur_round, cur_step, 0, last_commit_round)
-            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, nrs)
-            sreq := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_REQUEST, height: 0, block: blockchain.empty_block()})
-            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_BLOCKCHAIN, sreq)
-            last_nrs_ms = time_ms()
-            last_ping_ms = last_nrs_ms
-
-            if rpc_port > 0 {
-                snap_c := cons_build_snapshot(
-                    mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
-                    last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
-                    true, peer_moniker, peer_id, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
-                )
-                rpc_pool_publish(pool, snap_c)
+        // 5b. Multi-Peer P2P: accept inbound peers & dial/reconnect any disconnected outbound peers!
+        now_conn_ms := time_ms()
+        if p2p_lfd >= 0 {
+            afd := tcp_accept_timeout(p2p_lfd, 5)
+            if afd >= 0 {
+                _ = tcp_set_timeout(afd, 3000)
+                sc_in0, serr_in := netnode.tcp_make_secret_connection(afd, nk)
+                if serr_in == "" {
+                    var sc_in Ref[SecretConnection] = sc_in0
+                    var rx_in []u8 = make([]u8, 0)
+                    rem_in, nerr_in := netnode.tcp_exchange_node_info_stream(afd, mut sc_in, local_ni, mut rx_in)
+                    if nerr_in == "" {
+                        _ = tcp_set_timeout(afd, 25)
+                        var p_new Ref[ConsPeerConn] = new(ConsPeerConn{
+                            host: rem_in.net_address.ip, port: rem_in.net_address.port,
+                            is_outbound: false, fd: afd, sc: sc_in, rx_buf: rx_in,
+                            moniker: rem_in.moniker, peer_id: rem_in.net_address.id,
+                            last_dial_ms: now_conn_ms, last_ping_ms: now_conn_ms,
+                        })
+                        push(mut peers, ConsPeerSlot{conn: p_new})
+                        print_str("[AION_CONS] PEER_ACCEPTED remote=" + p_new.moniker + " id=" + p_new.peer_id + " at H=" + i64_to_str(cur_height) + " R=" + i64_to_str(cur_round) + "\n")
+                        _ = flush_stdout()
+                        _ = cons_peer_send_msg(mut p_new, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, cur_step, 0, last_commit_round))
+                        _ = cons_peer_send_msg(mut p_new, p2p.CH_BLOCKCHAIN, blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_REQUEST, height: 0, block: blockchain.empty_block()}))
+                        if rpc_port > 0 {
+                            ccnt, cmon, cpid := cons_connected_summary(peers)
+                            snap_in := cons_build_snapshot(
+                                mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
+                                last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
+                                ccnt > 0, cmon, cpid, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
+                            )
+                            rpc_pool_publish(pool, snap_in)
+                        }
+                    } else {
+                        _ = tcp_close(afd)
+                    }
+                } else {
+                    _ = tcp_close(afd)
+                }
             }
         }
 
-        // Flush any queued outbound mempool txs to Go over CH_MEMPOOL (0x30)
+        var pi_dial i64 = 0
+        for pi_dial < len(peers) {
+            var pd Ref[ConsPeerConn] = peers[pi_dial].conn
+            if !is_nil(pd) && pd.is_outbound && pd.fd < 0 && (pd.last_dial_ms == 0 || now_conn_ms - pd.last_dial_ms >= 500) {
+                pd.last_dial_ms = now_conn_ms
+                cfd := tcp_connect(pd.host, pd.port)
+                if cfd >= 0 {
+                    _ = tcp_set_timeout(cfd, 3000)
+                    sc0, serr := netnode.tcp_make_secret_connection(cfd, nk)
+                    if serr == "" {
+                        var rx0 []u8 = make([]u8, 0)
+                        var sc_tmp Ref[SecretConnection] = sc0
+                        rem_ni, nerr := netnode.tcp_exchange_node_info_stream(cfd, mut sc_tmp, local_ni, mut rx0)
+                        if nerr == "" {
+                            pd.fd = cfd
+                            pd.sc = sc_tmp
+                            pd.rx_buf = rx0
+                            pd.moniker = rem_ni.moniker
+                            pd.peer_id = rem_ni.net_address.id
+                            pd.last_ping_ms = now_conn_ms
+                            _ = tcp_set_timeout(cfd, 25)
+                            print_str("[AION_CONS] PEER_CONNECTED remote=" + pd.moniker + " id=" + pd.peer_id + " at H=" + i64_to_str(cur_height) + " R=" + i64_to_str(cur_round) + "\n")
+                            _ = flush_stdout()
+                            _ = cons_peer_send_msg(mut pd, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, cur_step, 0, last_commit_round))
+                            _ = cons_peer_send_msg(mut pd, p2p.CH_BLOCKCHAIN, blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_REQUEST, height: 0, block: blockchain.empty_block()}))
+                            last_nrs_ms = now_conn_ms
+                            if rpc_port > 0 {
+                                ccnt, cmon, cpid := cons_connected_summary(peers)
+                                snap_c := cons_build_snapshot(
+                                    mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
+                                    last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
+                                    ccnt > 0, cmon, cpid, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
+                                )
+                                rpc_pool_publish(pool, snap_c)
+                            }
+                        } else {
+                            _ = tcp_close(cfd)
+                        }
+                    } else {
+                        _ = tcp_close(cfd)
+                    }
+                }
+            }
+            pi_dial++
+        }
+
+        conn_cnt, _, _ := cons_connected_summary(peers)
+        if conn_cnt == 0 {
+            _ = sleep_ms(80)
+            continue
+        }
+
+        // Flush any queued outbound mempool txs to all connected peers over CH_MEMPOOL (0x30)
         if len(outbound_txs_queue) > 0 {
             var qi i64 = 0
             for qi < len(outbound_txs_queue) {
                 tx_msg := p2p.encode_mempool_tx_msg(outbound_txs_queue[qi].data)
-                _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_MEMPOOL, tx_msg)
+                cons_broadcast_msg(peers, p2p.CH_MEMPOOL, tx_msg, -1)
                 qi++
             }
             outbound_txs_queue = make([]Bytes, 0)
@@ -2670,12 +2860,12 @@ func run_consensus_validator(
                     sent_proposal = true
                     cur_step = CONS_STEP_PROPOSE
 
-                    // Broadcast NewRoundStep + ProposalMessage + all BlockPartMessages!
-                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round))
-                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_DATA, types.encode_proposal_msg_any(my_prop))
+                    // Broadcast NewRoundStep + ProposalMessage + all BlockPartMessages to ALL peers!
+                    cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round), -1)
+                    cons_broadcast_msg(peers, p2p.CH_CONS_DATA, types.encode_proposal_msg_any(my_prop), -1)
                     var pi i64 = 0
                     for pi < ps_mine.total {
-                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_DATA, types.encode_block_part_msg_any(cur_height, cur_round, ps_mine.parts[pi]))
+                        cons_broadcast_msg(peers, p2p.CH_CONS_DATA, types.encode_block_part_msg_any(cur_height, cur_round, ps_mine.parts[pi]), -1)
                         pi++
                     }
                     print_str("[AION_CONS] PROPOSED height=" + i64_to_str(cur_height) + " round=" + i64_to_str(cur_round) + " hash=" + crypto.bytes_to_hex(bid_mine.hash) + " parts=" + i64_to_str(ps_mine.total) + "\n")
@@ -2697,39 +2887,30 @@ func run_consensus_validator(
                             _, _, _ = types.vote_set_add_vote(mut cur_prevotes, my_pv)
                             sent_prevote = true
                             cur_step = CONS_STEP_PREVOTE
-                            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round))
-                            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx))
-                            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pv))
+                            cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round), -1)
+                            cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx), -1)
+                            cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pv), -1)
                         }
                     }
                 }
             }
         }
 
-        // 5e. Periodic NRS heartbeat & Ping keepalive so Go's gossip loops stay awake!
+        // 5e. Periodic NRS heartbeat & Ping keepalive across all connected peers!
         now_ms := time_ms()
         if now_ms - last_nrs_ms >= 600 {
             secs_elapsed := (now_ms - height_start_ms) / 1000
-            werr_n := netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, cur_step, secs_elapsed, last_commit_round))
-            if werr_n != "" {
-                print_str("[AION_CONS] P2P write error (NRS), reconnecting: " + werr_n + "\n")
-                _ = flush_stdout()
-                _ = tcp_close(pfd)
-                pfd = -1
-                continue
-            }
+            cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, cur_step, secs_elapsed, last_commit_round), -1)
             last_nrs_ms = now_ms
         }
-        if now_ms - last_ping_ms >= 2000 {
-            werr_pg := netnode.tcp_mconn_send_ping(pfd, mut sc)
-            if werr_pg != "" {
-                print_str("[AION_CONS] P2P write error (Ping), reconnecting: " + werr_pg + "\n")
-                _ = flush_stdout()
-                _ = tcp_close(pfd)
-                pfd = -1
-                continue
+        var pg_i i64 = 0
+        for pg_i < len(peers) {
+            var pp Ref[ConsPeerConn] = peers[pg_i].conn
+            if !is_nil(pp) && pp.fd >= 0 && (now_ms - pp.last_ping_ms >= 2000) {
+                _ = cons_peer_send_ping(mut pp)
+                pp.last_ping_ms = now_ms
             }
-            last_ping_ms = now_ms
+            pg_i++
         }
 
         // 5f. Proposal timeout when waiting for peer proposer
@@ -2749,223 +2930,249 @@ func run_consensus_validator(
                     _, _, _ = types.vote_set_add_vote(mut cur_prevotes, nil_pv)
                     sent_prevote = true
                     cur_step = CONS_STEP_PREVOTE
-                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round))
-                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx))
-                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(nil_pv))
+                    cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round), -1)
+                    cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx), -1)
+                    cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(nil_pv), -1)
                 }
             }
         }
 
-        // 5g. Read next encrypted MConnection packet from Go peer (60ms timeout)
-        kind, ch, pay, rerr := netnode.tcp_mconn_recv_packet_stream(pfd, mut sc, mut rx_buf)
-        var did_recv_pkt bool = false
-        if rerr != "" {
-            if str_find(rerr, "eof") >= 0 || str_find(rerr, "timeout") >= 0 {
-                // Normal poll timeout on short socket timeout OR peer disconnect?
-                // Distinguish real disconnect via periodic ping failure below
-            } else {
-                print_str("[AION_CONS] P2P stream error, reconnecting: " + rerr + "\n")
-                _ = flush_stdout()
-                _ = tcp_close(pfd)
-                pfd = -1
+        // 5g. Poll encrypted MConnection packets from ALL connected peers (draining bursts + relaying!)
+        var jump_round i64 = -1
+        var pi_rx i64 = 0
+        for pi_rx < len(peers) {
+            var pcur Ref[ConsPeerConn] = peers[pi_rx].conn
+            if is_nil(pcur) || pcur.fd < 0 || is_nil(pcur.sc) {
+                pi_rx++
                 continue
             }
-        } else {
-            did_recv_pkt = true
-        }
-
-        var jump_round i64 = -1
-        if did_recv_pkt {
-            if kind == p2p.PACKET_KIND_PING {
-                werr_p := netnode.tcp_mconn_send_pong(pfd, mut sc)
-                if werr_p != "" {
-                    _ = tcp_close(pfd)
-                    pfd = -1
-                    continue
+            var burst i64 = 0
+            for burst < 8 {
+                if pcur.fd < 0 || is_nil(pcur.sc) { break }
+                var sc_r Ref[SecretConnection] = pcur.sc
+                var rx_r []u8 = pcur.rx_buf
+                kind, ch, pay, rerr := netnode.tcp_mconn_recv_packet_stream(pcur.fd, mut sc_r, mut rx_r)
+                pcur.sc = sc_r
+                pcur.rx_buf = rx_r
+                if rerr != "" {
+                    if str_find(rerr, "eof") >= 0 || str_find(rerr, "timeout") >= 0 {
+                        break
+                    }
+                    print_str("[AION_CONS] P2P stream error on " + pcur.moniker + ", closing: " + rerr + "\n")
+                    _ = flush_stdout()
+                    cons_peer_close(mut pcur)
+                    break
                 }
-            } else if ch == p2p.CH_DISCOVERY {
-                dkind, _, derr := p2p.decode_discovery_msg(pay)
-                if derr == "" && dkind == p2p.DISC_MSG_REQUEST {
-                    var disc_peers []NetAddress = make([]NetAddress, 0)
-                    push(mut disc_peers, NetAddress{id: node_id, ip: "127.0.0.1", port: 36656})
-                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_DISCOVERY, p2p.encode_discovery_response(disc_peers))
-                }
-            } else if ch == p2p.CH_MEMPOOL {
-                tx_bz, mok := p2p.decode_mempool_tx_msg(pay)
-                if mok && len(tx_bz) > 0 {
-                    push(mut pending_txs, merkle.bytes_of(tx_bz))
-                }
-            } else if ch == p2p.CH_BLOCKCHAIN {
-                wm, derr := blockchain.decode_bc_msg(pay)
-                if derr == "" {
-                    if wm.kind == blockchain.BC_MSG_STATUS_REQUEST {
-                        sresp := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_RESPONSE, height: last_height, block: blockchain.empty_block()})
-                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_BLOCKCHAIN, sresp)
-                    } else if wm.kind == blockchain.BC_MSG_STATUS_RESPONSE {
-                        if wm.height >= cur_height && catchup_req_h != cur_height {
-                            catchup_req_h = cur_height
-                            breq := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height, block: blockchain.empty_block()})
-                            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_BLOCKCHAIN, breq)
+                burst++
+                if kind == p2p.PACKET_KIND_PING {
+                    _ = cons_peer_send_pong(mut pcur)
+                } else if ch == p2p.CH_DISCOVERY {
+                    dkind, _, derr := p2p.decode_discovery_msg(pay)
+                    if derr == "" && dkind == p2p.DISC_MSG_REQUEST {
+                        var disc_peers []NetAddress = make([]NetAddress, 0)
+                        push(mut disc_peers, NetAddress{id: node_id, ip: "127.0.0.1", port: adv_p2p_port})
+                        _ = cons_peer_send_msg(mut pcur, p2p.CH_DISCOVERY, p2p.encode_discovery_response(disc_peers))
+                    }
+                } else if ch == p2p.CH_MEMPOOL {
+                    tx_bz, mok := p2p.decode_mempool_tx_msg(pay)
+                    if mok && len(tx_bz) > 0 {
+                        // Deduplicate & relay mempool tx across peers
+                        var dup_tx bool = false
+                        var dti i64 = 0
+                        for dti < len(pending_txs) {
+                            if crypto.bytes_eq_ct(pending_txs[dti].data, tx_bz) {
+                                dup_tx = true
+                                break
+                            }
+                            dti++
                         }
-                    } else if wm.kind == blockchain.BC_MSG_BLOCK_REQUEST {
-                        if map_has(raw_blocks_by_height, wm.height) {
-                            bresp := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_RESPONSE, height: wm.height, block: map_get(raw_blocks_by_height, wm.height)})
-                            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_BLOCKCHAIN, bresp)
-                        } else {
-                            nresp := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_NO_BLOCK, height: wm.height, block: blockchain.empty_block()})
-                            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_BLOCKCHAIN, nresp)
-                        }
-                    } else if wm.kind == blockchain.BC_MSG_BLOCK_RESPONSE {
-                        if wm.block.header.height == cur_height {
-                            // Catchup block from Go!
-                            ps_c := types.block_make_part_set(wm.block, types.BLOCK_PART_SIZE_BYTES)
-                            bid_c := BlockID{hash: types.block_hash(wm.block), parts_header: types.part_set_header(ps_c)}
-                            last_app_hash = cons_apply_block_to_app(mut app, chain_id, wm.block, mut tracked_addrs, mut txs_by_hash)
-                            map_set(mut blocks_by_height, wm.block.header.height, format_tm2_block_result_json(wm.block, bid_c))
-                            map_set(mut raw_blocks_by_height, wm.block.header.height, wm.block)
-                            cons_append_block_disk(blocks_db_path, wm.block, types.empty_commit())
-                            last_height = wm.block.header.height
-                            last_bid = bid_c
-                            last_total_txs = last_total_txs + len(wm.block.txs)
-                            last_time_sec = wm.block.header.time_sec
-                            last_time_nsec = wm.block.header.time_nsec
-                            valset_last = types.valset_copy(valset_cur)
-                            valset_cur = types.valset_copy(valset_next)
-                            valset_next = types.valset_copy(valset_next)
-                            types.valset_increment_proposer_priority(mut valset_next, 1)
-                            cur_height = last_height + 1
-                            cur_round = 0
-                            catchup_req_h = 0
-                            has_proposal = false
-                            has_prop_block = false
-                            prop_parts = nil
-                            sent_proposal = false
-                            sent_prevote = false
-                            sent_precommit = false
-                            prevote_wait_ms = 0
-                            buffered_parts = make([]Part, 0)
-                            pv_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
-                            pc_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
-                            cur_prevotes = pv_n
-                            cur_precommits = pc_n
-                            round_start_ms = time_ms()
-                            height_start_ms = round_start_ms
+                        if !dup_tx {
+                            push(mut pending_txs, merkle.bytes_of(tx_bz))
+                            cons_broadcast_msg(peers, p2p.CH_MEMPOOL, pay, pi_rx)
                         }
                     }
-                }
-            } else if ch == p2p.CH_CONS_STATE {
-                env, eerr := amino.unmarshal_any(pay, 0)
-                if eerr == "" {
-                    if env.type_url == types.TYPE_URL_NEW_ROUND_STEP {
-                        ph, pr, pstep, _, _, nderr := types.decode_new_round_step_value(env.value)
-                        if nderr == "" {
-                            if ph == cur_height && pr > cur_round {
-                                jump_round = pr
-                            } else if ph == cur_height && pr == cur_round {
-                                // Peer just entered/announced our (H, R) (e.g., after SwitchToConsensus from fastSync!):
-                                // Re-gossip our Proposal + BlockParts + Votes just like TM2 gossipData/gossipVotes!
-                                if i_am_proposer && sent_proposal && has_proposal && !is_nil(prop_parts) && pstep <= CONS_STEP_PROPOSE {
-                                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_DATA, types.encode_proposal_msg_any(cur_proposal))
-                                    var rpi i64 = 0
-                                    for rpi < prop_parts.total {
-                                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_DATA, types.encode_block_part_msg_any(cur_height, cur_round, prop_parts.parts[rpi]))
-                                        rpi++
-                                    }
-                                }
-                                if sent_prevote && my_val_idx < len(cur_prevotes.has_vote) && cur_prevotes.has_vote[my_val_idx] == 1 {
-                                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx))
-                                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(cur_prevotes.votes[my_val_idx]))
-                                }
-                                if sent_precommit && my_val_idx < len(cur_precommits.has_vote) && cur_precommits.has_vote[my_val_idx] == 1 {
-                                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PRECOMMIT_TYPE, my_val_idx))
-                                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(cur_precommits.votes[my_val_idx]))
-                                }
-                            } else if ph > cur_height && catchup_req_h != cur_height {
+                } else if ch == p2p.CH_BLOCKCHAIN {
+                    wm, derr := blockchain.decode_bc_msg(pay)
+                    if derr == "" {
+                        if wm.kind == blockchain.BC_MSG_STATUS_REQUEST {
+                            sresp := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_RESPONSE, height: last_height, block: blockchain.empty_block()})
+                            _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, sresp)
+                        } else if wm.kind == blockchain.BC_MSG_STATUS_RESPONSE {
+                            if wm.height >= cur_height && catchup_req_h != cur_height {
                                 catchup_req_h = cur_height
                                 breq := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height, block: blockchain.empty_block()})
-                                _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_BLOCKCHAIN, breq)
+                                _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq)
                             }
-                        }
-                    }
-                }
-            } else if ch == p2p.CH_CONS_DATA {
-                env, eerr := amino.unmarshal_any(pay, 0)
-                if eerr == "" {
-                    if env.type_url == types.TYPE_URL_PROPOSAL_MSG {
-                        p_in, pe := types.decode_proposal_msg_value(env.value)
-                        if pe == "" && p_in.height == cur_height {
-                            if p_in.round > cur_round {
-                                jump_round = p_in.round
-                            }
-                            if p_in.round == cur_round && !has_proposal {
-                                // Verify proposer's Ed25519 signature over CanonicalProposal!
-                                psb_in, psbe_in := types.proposal_sign_bytes(chain_id, p_in)
-                                if psbe_in == "" && crypto.ed25519_pubkey_verify(proposer_v.pub_key, psb_in, p_in.signature) {
-                                    cur_proposal = p_in
-                                    has_proposal = true
-                                    prop_parts = types.new_part_set_from_header(p_in.block_id.parts_header)
-                                    // Drain any buffered parts that arrived before ProposalMessage
-                                    var bpi i64 = 0
-                                    for bpi < len(buffered_parts) {
-                                        _, _ = types.part_set_add_part(mut prop_parts, buffered_parts[bpi])
-                                        bpi++
-                                    }
-                                    buffered_parts = make([]Part, 0)
-                                    print_str("[AION_CONS] RECV_PROPOSAL height=" + i64_to_str(p_in.height) + " round=" + i64_to_str(p_in.round) + " hash=" + crypto.bytes_to_hex(p_in.block_id.hash) + " sig=VALID\n")
-                                    _ = flush_stdout()
-                                } else {
-                                    print_str("[AION_CONS] REJECT_PROPOSAL invalid Ed25519 sig at H=" + i64_to_str(p_in.height) + " R=" + i64_to_str(p_in.round) + "\n")
-                                    _ = flush_stdout()
-                                }
-                            }
-                        }
-                    } else if env.type_url == types.TYPE_URL_BLOCK_PART_MSG {
-                        bph, bpr, part_in, bpe := types.decode_block_part_msg_value(env.value)
-                        if bpe == "" && bph == cur_height && bpr == cur_round {
-                            if has_proposal && !is_nil(prop_parts) {
-                                _, perr_add := types.part_set_add_part(mut prop_parts, part_in)
-                                if perr_add != "" {
-                                    print_str("[AION_CONS] REJECT_BLOCK_PART merkle proof err=" + perr_add + "\n")
-                                    _ = flush_stdout()
-                                }
+                        } else if wm.kind == blockchain.BC_MSG_BLOCK_REQUEST {
+                            if map_has(raw_blocks_by_height, wm.height) {
+                                bresp := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_RESPONSE, height: wm.height, block: map_get(raw_blocks_by_height, wm.height)})
+                                _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, bresp)
                             } else {
-                                push(mut buffered_parts, part_in)
+                                nresp := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_NO_BLOCK, height: wm.height, block: blockchain.empty_block()})
+                                _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, nresp)
+                            }
+                        } else if wm.kind == blockchain.BC_MSG_BLOCK_RESPONSE {
+                            if wm.block.header.height == cur_height {
+                                ps_c := types.block_make_part_set(wm.block, types.BLOCK_PART_SIZE_BYTES)
+                                bid_c := BlockID{hash: types.block_hash(wm.block), parts_header: types.part_set_header(ps_c)}
+                                last_app_hash = cons_apply_block_to_app(mut app, chain_id, wm.block, mut tracked_addrs, mut txs_by_hash)
+                                map_set(mut blocks_by_height, wm.block.header.height, format_tm2_block_result_json(wm.block, bid_c))
+                                map_set(mut raw_blocks_by_height, wm.block.header.height, wm.block)
+                                cons_append_block_disk(blocks_db_path, wm.block, types.empty_commit())
+                                last_height = wm.block.header.height
+                                last_bid = bid_c
+                                last_total_txs = last_total_txs + len(wm.block.txs)
+                                last_time_sec = wm.block.header.time_sec
+                                last_time_nsec = wm.block.header.time_nsec
+                                valset_last = types.valset_copy(valset_cur)
+                                valset_cur = types.valset_copy(valset_next)
+                                valset_next = types.valset_copy(valset_next)
+                                types.valset_increment_proposer_priority(mut valset_next, 1)
+                                cur_height = last_height + 1
+                                cur_round = 0
+                                catchup_req_h = 0
+                                has_proposal = false
+                                has_prop_block = false
+                                prop_parts = nil
+                                sent_proposal = false
+                                sent_prevote = false
+                                sent_precommit = false
+                                prevote_wait_ms = 0
+                                precommit_wait_ms = 0
+                                buffered_parts = make([]Part, 0)
+                                pv_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
+                                pc_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
+                                cur_prevotes = pv_n
+                                cur_precommits = pc_n
+                                round_start_ms = time_ms()
+                                height_start_ms = round_start_ms
+                                if rpc_port > 0 {
+                                    ccnt, cmon, cpid := cons_connected_summary(peers)
+                                    snap_cu := cons_build_snapshot(
+                                        mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
+                                        last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
+                                        ccnt > 0, cmon, cpid, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
+                                    )
+                                    rpc_pool_publish(pool, snap_cu)
+                                }
+                                break
                             }
                         }
                     }
-                }
-            } else if ch == p2p.CH_CONS_VOTE {
-                env, eerr := amino.unmarshal_any(pay, 0)
-                if eerr == "" && env.type_url == types.TYPE_URL_VOTE_MSG {
-                    v_in, ve_in := types.decode_vote_msg_value(env.value)
-                    if ve_in == "" && v_in.height == cur_height {
-                        if v_in.round > cur_round {
-                            jump_round = v_in.round
-                        }
-                        if v_in.round == cur_round {
-                            if v_in.vote_type == types.PREVOTE_TYPE {
-                                added, _, verr_v := types.vote_set_add_vote(mut cur_prevotes, v_in)
-                                if added {
-                                    print_str("[AION_CONS] RECV_PREVOTE height=" + i64_to_str(v_in.height) + " round=" + i64_to_str(v_in.round) + " val=" + i64_to_str(v_in.validator_index) + " nil=" + cons_bool_str(types.block_id_is_zero(v_in.block_id)) + " sig=VALID\n")
-                                    _ = flush_stdout()
-                                } else if verr_v != "" {
-                                    print_str("[AION_CONS] REJECT_PREVOTE err=" + verr_v + "\n")
-                                    _ = flush_stdout()
+                } else if ch == p2p.CH_CONS_STATE {
+                    env, eerr := amino.unmarshal_any(pay, 0)
+                    if eerr == "" {
+                        if env.type_url == types.TYPE_URL_NEW_ROUND_STEP {
+                            ph, pr, pstep, _, _, nderr := types.decode_new_round_step_value(env.value)
+                            if nderr == "" {
+                                if ph == cur_height && pr > cur_round && pr > jump_round {
+                                    jump_round = pr
+                                } else if ph == cur_height && pr == cur_round {
+                                    if has_proposal && !is_nil(prop_parts) && pstep <= CONS_STEP_PROPOSE {
+                                        _ = cons_peer_send_msg(mut pcur, p2p.CH_CONS_DATA, types.encode_proposal_msg_any(cur_proposal))
+                                        var rpi i64 = 0
+                                        for rpi < prop_parts.total {
+                                            if prop_parts.has_part[rpi] == 1 {
+                                                _ = cons_peer_send_msg(mut pcur, p2p.CH_CONS_DATA, types.encode_block_part_msg_any(cur_height, cur_round, prop_parts.parts[rpi]))
+                                            }
+                                            rpi++
+                                        }
+                                    }
+                                    cons_gossip_voteset_to_peer(mut pcur, cur_prevotes, cur_height, cur_round, types.PREVOTE_TYPE)
+                                    cons_gossip_voteset_to_peer(mut pcur, cur_precommits, cur_height, cur_round, types.PRECOMMIT_TYPE)
+                                } else if ph > cur_height && catchup_req_h != cur_height {
+                                    catchup_req_h = cur_height
+                                    breq := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height, block: blockchain.empty_block()})
+                                    _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq)
                                 }
-                            } else if v_in.vote_type == types.PRECOMMIT_TYPE {
-                                added, _, verr_v := types.vote_set_add_vote(mut cur_precommits, v_in)
-                                if added {
-                                    print_str("[AION_CONS] RECV_PRECOMMIT height=" + i64_to_str(v_in.height) + " round=" + i64_to_str(v_in.round) + " val=" + i64_to_str(v_in.validator_index) + " nil=" + cons_bool_str(types.block_id_is_zero(v_in.block_id)) + " sig=VALID\n")
-                                    _ = flush_stdout()
-                                } else if verr_v != "" {
-                                    print_str("[AION_CONS] REJECT_PRECOMMIT err=" + verr_v + "\n")
-                                    _ = flush_stdout()
+                            }
+                        }
+                    }
+                } else if ch == p2p.CH_CONS_DATA {
+                    env, eerr := amino.unmarshal_any(pay, 0)
+                    if eerr == "" {
+                        if env.type_url == types.TYPE_URL_PROPOSAL_MSG {
+                            p_in, pe := types.decode_proposal_msg_value(env.value)
+                            if pe == "" && p_in.height == cur_height {
+                                if p_in.round > cur_round && p_in.round > jump_round {
+                                    jump_round = p_in.round
+                                }
+                                if p_in.round == cur_round && !has_proposal {
+                                    psb_in, psbe_in := types.proposal_sign_bytes(chain_id, p_in)
+                                    if psbe_in == "" && crypto.ed25519_pubkey_verify(proposer_v.pub_key, psb_in, p_in.signature) {
+                                        cur_proposal = p_in
+                                        has_proposal = true
+                                        prop_parts = types.new_part_set_from_header(p_in.block_id.parts_header)
+                                        var bpi i64 = 0
+                                        for bpi < len(buffered_parts) {
+                                            _, _ = types.part_set_add_part(mut prop_parts, buffered_parts[bpi])
+                                            bpi++
+                                        }
+                                        buffered_parts = make([]Part, 0)
+                                        print_str("[AION_CONS] RECV_PROPOSAL height=" + i64_to_str(p_in.height) + " round=" + i64_to_str(p_in.round) + " hash=" + crypto.bytes_to_hex(p_in.block_id.hash) + " sig=VALID\n")
+                                        _ = flush_stdout()
+                                        cons_broadcast_msg(peers, p2p.CH_CONS_DATA, pay, pi_rx)
+                                    } else {
+                                        print_str("[AION_CONS] REJECT_PROPOSAL invalid Ed25519 sig at H=" + i64_to_str(p_in.height) + " R=" + i64_to_str(p_in.round) + "\n")
+                                        _ = flush_stdout()
+                                    }
+                                }
+                            }
+                        } else if env.type_url == types.TYPE_URL_BLOCK_PART_MSG {
+                            bph, bpr, part_in, bpe := types.decode_block_part_msg_value(env.value)
+                            if bpe == "" && bph == cur_height && bpr == cur_round {
+                                if has_proposal && !is_nil(prop_parts) {
+                                    added_pt, perr_add := types.part_set_add_part(mut prop_parts, part_in)
+                                    if added_pt {
+                                        cons_broadcast_msg(peers, p2p.CH_CONS_DATA, pay, pi_rx)
+                                    } else if perr_add != "" {
+                                        print_str("[AION_CONS] REJECT_BLOCK_PART merkle proof err=" + perr_add + "\n")
+                                        _ = flush_stdout()
+                                    }
+                                } else {
+                                    push(mut buffered_parts, part_in)
+                                }
+                            }
+                        }
+                    }
+                } else if ch == p2p.CH_CONS_VOTE {
+                    env, eerr := amino.unmarshal_any(pay, 0)
+                    if eerr == "" && env.type_url == types.TYPE_URL_VOTE_MSG {
+                        v_in, ve_in := types.decode_vote_msg_value(env.value)
+                        if ve_in == "" && v_in.height == cur_height {
+                            if v_in.round > cur_round && v_in.round > jump_round {
+                                jump_round = v_in.round
+                            }
+                            if v_in.round == cur_round {
+                                if v_in.vote_type == types.PREVOTE_TYPE {
+                                    added, _, verr_v := types.vote_set_add_vote(mut cur_prevotes, v_in)
+                                    if added {
+                                        print_str("[AION_CONS] RECV_PREVOTE height=" + i64_to_str(v_in.height) + " round=" + i64_to_str(v_in.round) + " val=" + i64_to_str(v_in.validator_index) + " nil=" + cons_bool_str(types.block_id_is_zero(v_in.block_id)) + " sig=VALID\n")
+                                        _ = flush_stdout()
+                                        cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(v_in.height, v_in.round, types.PREVOTE_TYPE, v_in.validator_index), pi_rx)
+                                        cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, pay, pi_rx)
+                                    } else if verr_v != "" {
+                                        print_str("[AION_CONS] REJECT_PREVOTE err=" + verr_v + "\n")
+                                        _ = flush_stdout()
+                                    }
+                                } else if v_in.vote_type == types.PRECOMMIT_TYPE {
+                                    added, _, verr_v := types.vote_set_add_vote(mut cur_precommits, v_in)
+                                    if added {
+                                        print_str("[AION_CONS] RECV_PRECOMMIT height=" + i64_to_str(v_in.height) + " round=" + i64_to_str(v_in.round) + " val=" + i64_to_str(v_in.validator_index) + " nil=" + cons_bool_str(types.block_id_is_zero(v_in.block_id)) + " sig=VALID\n")
+                                        _ = flush_stdout()
+                                        cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(v_in.height, v_in.round, types.PRECOMMIT_TYPE, v_in.validator_index), pi_rx)
+                                        cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, pay, pi_rx)
+                                    } else if verr_v != "" {
+                                        print_str("[AION_CONS] REJECT_PRECOMMIT err=" + verr_v + "\n")
+                                        _ = flush_stdout()
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            pi_rx++
         }
 
         // Handle round jump requested by peer being at a higher round of the same height!
@@ -2981,13 +3188,14 @@ func run_consensus_validator(
             sent_prevote = false
             sent_precommit = false
             prevote_wait_ms = 0
+            precommit_wait_ms = 0
             buffered_parts = make([]Part, 0)
             pv_j, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
             pc_j, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
             cur_prevotes = pv_j
             cur_precommits = pc_j
             round_start_ms = time_ms()
-            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round))
+            cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round), -1)
             last_nrs_ms = round_start_ms
             continue
         }
@@ -3016,9 +3224,8 @@ func run_consensus_validator(
                     vote_bid = cur_proposal.block_id
                     vt_sec = blk_dec.header.time_sec
                     vt_nsec = blk_dec.header.time_nsec
-                    // Notify peer we have complete valid block parts!
                     nvb := types.encode_new_valid_block_any(cur_height, cur_round, cur_proposal.block_id.parts_header, prop_parts.parts_ba, false)
-                    _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, nvb)
+                    cons_broadcast_msg(peers, p2p.CH_CONS_STATE, nvb, -1)
                 }
             }
             if !sent_prevote {
@@ -3037,9 +3244,9 @@ func run_consensus_validator(
                         _, _, _ = types.vote_set_add_vote(mut cur_prevotes, my_pv)
                         sent_prevote = true
                         cur_step = CONS_STEP_PREVOTE
-                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round))
-                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx))
-                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pv))
+                        cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round), -1)
+                        cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx), -1)
+                        cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pv), -1)
                     }
                 }
             }
@@ -3065,7 +3272,6 @@ func run_consensus_validator(
                     prevote_wait_ms = time_ms()
                     cur_step = CONS_STEP_PREVOTE_WAIT
                 } else if time_ms() - prevote_wait_ms >= 250 {
-                    // +2/3 prevotes with no polka (e.g. split vote) -> Precommit nil (BFT2 round change!)
                     do_precommit = true
                     pc_bid = types.zero_block_id()
                 }
@@ -3086,9 +3292,9 @@ func run_consensus_validator(
                         _, _, _ = types.vote_set_add_vote(mut cur_precommits, my_pc)
                         sent_precommit = true
                         cur_step = CONS_STEP_PRECOMMIT
-                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PRECOMMIT, 0, last_commit_round))
-                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PRECOMMIT_TYPE, my_val_idx))
-                        _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pc))
+                        cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PRECOMMIT, 0, last_commit_round), -1)
+                        cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PRECOMMIT_TYPE, my_val_idx), -1)
+                        cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pc), -1)
                     }
                 }
             }
@@ -3110,7 +3316,6 @@ func run_consensus_validator(
                 map_set(mut raw_blocks_by_height, cur_height, prop_block)
                 cons_append_block_disk(blocks_db_path, prop_block, commit_obj)
 
-                // Clear any pending txs that were committed in this block
                 if len(prop_block.txs) > 0 {
                     pending_txs = make([]Bytes, 0)
                 }
@@ -3136,17 +3341,16 @@ func run_consensus_validator(
                     " hash=" + crypto.bytes_to_hex(last_bid.hash) + "\n")
                 _ = flush_stdout()
 
-                // Publish immutable Send snapshot to 4 concurrent RPC worker threads!
                 if rpc_port > 0 {
+                    ccnt, cmon, cpid := cons_connected_summary(peers)
                     snap_ok := cons_build_snapshot(
                         mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
                         last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
-                        true, peer_moniker, peer_id, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
+                        ccnt > 0, cmon, cpid, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
                     )
                     rpc_pool_publish(pool, snap_ok)
                 }
 
-                // Advance to next height!
                 cur_height = last_height + 1
                 cur_round = 0
                 cur_step = CONS_STEP_PROPOSE
@@ -3157,6 +3361,7 @@ func run_consensus_validator(
                 sent_prevote = false
                 sent_precommit = false
                 prevote_wait_ms = 0
+                precommit_wait_ms = 0
                 buffered_parts = make([]Part, 0)
                 pv_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
                 pc_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
@@ -3164,34 +3369,51 @@ func run_consensus_validator(
                 cur_precommits = pc_n
                 round_start_ms = time_ms()
                 height_start_ms = round_start_ms
-                _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_NEW_HEIGHT, 0, last_commit_round))
+                cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_NEW_HEIGHT, 0, last_commit_round), -1)
                 last_nrs_ms = round_start_ms
             }
-        } else if types.vote_set_has_two_thirds_any(cur_precommits) {
-            // +2/3 precommits for nil (or split) -> cleanly advance to Round R+1!
-            print_str("[AION_CONS] ROUND_CHANGE height=" + i64_to_str(cur_height) + " round=" + i64_to_str(cur_round) + " -> " + i64_to_str(cur_round + 1) + "\n")
-            _ = flush_stdout()
-            cur_round = cur_round + 1
-            cur_step = CONS_STEP_PROPOSE
-            has_proposal = false
-            has_prop_block = false
-            prop_parts = nil
-            sent_proposal = false
-            sent_prevote = false
-            sent_precommit = false
-            prevote_wait_ms = 0
-            buffered_parts = make([]Part, 0)
-            pv_r, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
-            pc_r, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
-            cur_prevotes = pv_r
-            cur_precommits = pc_r
-            round_start_ms = time_ms()
-            _ = netnode.tcp_mconn_send_msg(pfd, mut sc, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round))
-            last_nrs_ms = round_start_ms
+        } else if (pc_has_maj && types.block_id_is_zero(pc_maj_bid)) || types.vote_set_has_two_thirds_any(cur_precommits) {
+            var advance_round bool = false
+            if pc_has_maj && types.block_id_is_zero(pc_maj_bid) {
+                advance_round = true
+            } else if precommit_wait_ms == 0 {
+                precommit_wait_ms = time_ms()
+                cur_step = CONS_STEP_PRECOMMIT_WT
+            } else if time_ms() - precommit_wait_ms >= 250 {
+                advance_round = true
+            }
+            if advance_round {
+                print_str("[AION_CONS] ROUND_CHANGE height=" + i64_to_str(cur_height) + " round=" + i64_to_str(cur_round) + " -> " + i64_to_str(cur_round + 1) + "\n")
+                _ = flush_stdout()
+                cur_round = cur_round + 1
+                cur_step = CONS_STEP_PROPOSE
+                has_proposal = false
+                has_prop_block = false
+                prop_parts = nil
+                sent_proposal = false
+                sent_prevote = false
+                sent_precommit = false
+                prevote_wait_ms = 0
+                precommit_wait_ms = 0
+                buffered_parts = make([]Part, 0)
+                pv_r, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
+                pc_r, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
+                cur_prevotes = pv_r
+                cur_precommits = pc_r
+                round_start_ms = time_ms()
+                cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round), -1)
+                last_nrs_ms = round_start_ms
+            }
         }
     }
 
-    if pfd >= 0 { _ = tcp_close(pfd) }
+    var cl_i i64 = 0
+    for cl_i < len(peers) {
+        var pc Ref[ConsPeerConn] = peers[cl_i].conn
+        cons_peer_close(mut pc)
+        cl_i++
+    }
+    if p2p_lfd >= 0 { _ = tcp_close(p2p_lfd) }
     if rpc_port > 0 {
         rpc_pool_stop(pool)
         var ti i64 = 0
@@ -3480,7 +3702,8 @@ func main() i64 {
     if cmd == "consensus-val" {
         var c_genesis str = ""
         var c_pvkey str = ""
-        var c_peer str = "127.0.0.1:26656"
+        var c_peers str = ""
+        var c_p2p_port i64 = 0
         var c_rpc_port i64 = 0
         var c_data_dir str = ""
         var c_moniker str = "aion-val"
@@ -3493,8 +3716,15 @@ func main() i64 {
             } else if ca == "--priv-val-key" && ci + 1 < args_len() {
                 c_pvkey = args_get(ci + 1)
                 ci = ci + 2
-            } else if ca == "--peer" && ci + 1 < args_len() {
-                c_peer = args_get(ci + 1)
+            } else if (ca == "--peer" || ca == "--peers") && ci + 1 < args_len() {
+                if len(c_peers) > 0 {
+                    c_peers = c_peers + "," + args_get(ci + 1)
+                } else {
+                    c_peers = args_get(ci + 1)
+                }
+                ci = ci + 2
+            } else if ca == "--p2p-port" && ci + 1 < args_len() {
+                c_p2p_port = str_to_i64(args_get(ci + 1))
                 ci = ci + 2
             } else if ca == "--rpc-port" && ci + 1 < args_len() {
                 c_rpc_port = str_to_i64(args_get(ci + 1))
@@ -3509,7 +3739,10 @@ func main() i64 {
                 ci++
             }
         }
-        return run_consensus_validator(c_genesis, c_pvkey, c_peer, c_rpc_port, c_data_dir, c_moniker)
+        if len(c_peers) == 0 && c_p2p_port == 0 {
+            c_peers = "127.0.0.1:26656"
+        }
+        return run_consensus_validator(c_genesis, c_pvkey, c_peers, c_p2p_port, c_rpc_port, c_data_dir, c_moniker)
     }
     if cmd == "p2p-bridge" {
         var peer_addr str = "127.0.0.1:26656"

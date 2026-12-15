@@ -1,5 +1,6 @@
 package store
 
+import "../bptree"
 import "../crypto"
 import "../iavl"
 
@@ -54,4 +55,32 @@ func test_root_multi_store_cache_rollback_and_commit_proof() {
     assert(qok && bytes_to_str(val) == "1000ugnot", "tx1 committed, tx2 rolled back")
     assert(iavl.verify_existence_proof(ep, store_root, str_to_bytes("alice"), val) == "", "IAVL proof verifies against committed store root")
     assert(crypto.bytes_eq_ct(cid1.hash, commit_info_hash(ci1)), "AppHash matches CommitInfo Merkle root")
+}
+
+// Verifies 1:1 RootMultiStore mounting upstream gno.land's exact ("main"=bptree, "base"=plain)
+// layout produces the exact 32-byte AppHash computed by upstream Go rootmulti.Commit()!
+func test_root_multi_store_bptree_matches_upstream_go_apphash() {
+    var rms Ref[RootMultiStore] = new_root_multi_store()
+    assert(rms_mount_bptree_store(mut rms, "main") == "", "mount main bptree")
+    assert(rms_mount_plain_store(mut rms, "base") == "", "mount base plain")
+
+    var cms Ref[CacheMultiStore] = rms_cache_multi_store(rms)
+    var main_kv Ref[CacheKVStore] = cms_get_kv_store(cms, "main")
+    var base_kv Ref[CacheKVStore] = cms_get_kv_store(cms, "base")
+    cache_kv_set(mut main_kv, str_to_bytes("alpha"), str_to_bytes("1"))
+    cache_kv_set(mut base_kv, str_to_bytes("stdlib/errors"), str_to_bytes("ignored-in-hash"))
+    cms_write(mut cms)
+
+    cid, ci, err := rms_commit(mut rms)
+    assert(err == "" && cid.version == 1 && len(ci.store_infos) == 2, "commit bptree multistore")
+    // Exact upstream Go vector: merkle.SimpleHashFromMap({"base": nil, "main": bptree("alpha"->"1")})
+    assert(crypto.bytes_to_hex(cid.hash) == "6e8a5dfbc13186a6fef53276e977e157882ab341cbc72694ef4776916c9802d0", "AppHash must match upstream Go rootmulti+bptree byte-for-byte")
+
+    // Verify ICS23 membership proof against the committed bptree root
+    bpt := rms_get_bptree_store(rms, "main")
+    bp_root := bptree.bp_hash(bpt)
+    assert(crypto.bytes_to_hex(bp_root) == "93d81df22f7adb4a59097f381cf3187aaf36a1a9ff80d43f24229acc47859c94", "main bptree root hash exact")
+    proof, perr := bptree.bp_get_membership_proof(bpt, str_to_bytes("alpha"))
+    assert(perr == "", "membership proof generated")
+    assert(bptree.bp_verify_membership(bp_root, proof, str_to_bytes("alpha"), str_to_bytes("1")), "ICS23 membership proof verifies")
 }

@@ -17,7 +17,7 @@ echo " Aion.land Unified Upstream Drift Gate (Full Monorepo + Live Go Interop)"
 echo "========================================================================="
 
 echo ""
-echo "=== [1/9] GnoVM Certification (--gnoprove) + Interrealm (226/226) + Core (19/19) + Milestone D Natives ==="
+echo "=== [1/10] GnoVM Certification (--gnoprove) + Interrealm (226/226) + Core (19/19) + Milestone D Natives ==="
 make gnovm
 python3 scripts/gnovm_test.py interrealm
 python3 scripts/gnovm_test.py core_
@@ -43,35 +43,39 @@ print("MILESTONE_D_NATIVES_OK (keccak256 + modexp + encoding/json struct tags)")
 PY
 
 echo ""
-echo "=== [2/9] TM2 1:1 Pure-Aion Full Verification Gate (28 packages + bin/tm2d + 5-process live cluster) ==="
+echo "=== [2/10] TM2 1:1 Pure-Aion Full Verification Gate (29 packages incl. bptree + bin/tm2d + 5-process live cluster) ==="
 bash scripts/verify_tm2.sh
 
 echo ""
-echo "=== [3/9] Aion.land 1:1 Full Verification Gate (14 packages + packages/llm + bin/{gnoland,gnokey,gnoweb}) ==="
+echo "=== [3/10] Aion.land 1:1 Full Verification Gate (14 packages + packages/llm + bin/{gnoland,gnokey,gnoweb}) ==="
 bash scripts/verify_aionland.sh
 
 echo ""
-echo "=== [4/9] Live Differential Testbed vs Real Upstream Go gnoland (DIFF_TESTBED_PASS) ==="
+echo "=== [4/10] Live Differential Testbed vs Real Upstream Go gnoland (DIFF_TESTBED_PASS) ==="
 bash scripts/diff_testbed.sh
 
 echo ""
-echo "=== [5/9] Live Mixed Go <-> Pure-Aion Encrypted TCP P2P Gate (MIXED_P2P_PASS) ==="
+echo "=== [5/10] Live Mixed Go <-> Pure-Aion Encrypted TCP P2P Gate (MIXED_P2P_PASS) ==="
 bash scripts/mixed_p2p_test.sh
 
 echo ""
-echo "=== [6/9] Live Mixed Go <-> Pure-Aion 2-Validator 50/50 BFT2 Consensus Gate (MIXED_CONSENSUS_PASS) ==="
+echo "=== [6/10] Live Mixed Go <-> Pure-Aion 2-Validator 50/50 BFT2 Consensus Gate (MIXED_CONSENSUS_PASS) ==="
 bash scripts/mixed_consensus_test.sh
 
 echo ""
-echo "=== [7/9] Live Multi-Threaded Snapshot-Isolated Concurrent RPC Benchmark vs Go (BENCH_CONCURRENT_PASS) ==="
+echo "=== [7/10] Live Mixed 4-Validator (2 Go + 2 Pure-Aion) BFT2 Consensus Gate (MIXED_4NODE_CONSENSUS_PASS) ==="
+bash scripts/mixed_4node_consensus_test.sh
+
+echo ""
+echo "=== [8/10] Live Multi-Threaded Snapshot-Isolated Concurrent RPC Benchmark vs Go (BENCH_CONCURRENT_PASS) ==="
 bash scripts/bench_concurrent.sh
 
 echo ""
-echo "=== [8/9] Indexed Compacting Persistent Storage Scale Benchmark: 10k Accounts + 500 Blocks (BENCH_STORAGE_SCALE_PASS) ==="
+echo "=== [9/10] Indexed Compacting Persistent Storage Scale Benchmark: 10k Accounts + 500 Blocks (BENCH_STORAGE_SCALE_PASS) ==="
 bash scripts/bench_storage_scale.sh
 
 echo ""
-echo "=== [9/9] Local 4-Validator Testchain Lifecycle + Demo + Chaos Failover ==="
+echo "=== [10/10] Local 4-Validator Testchain Lifecycle + Demo + Chaos Failover ==="
 bash scripts/testchain.sh up
 trap 'bash scripts/testchain.sh down >/dev/null 2>&1 || true' EXIT
 bash scripts/testchain.sh demo

@@ -73,6 +73,7 @@ TM2_SDK_DEPS=(
     --dep-cert "$CERTS/tm2_std.cert.json"
     --dep-cert "$CERTS/tm2_db.cert.json"
     --dep-cert "$CERTS/tm2_iavl.cert.json"
+    --dep-cert "$CERTS/tm2_bptree.cert.json"
     --dep-cert "$CERTS/tm2_store.cert.json"
     --dep-cert "$CERTS/tm2_abci.cert.json"
     --dep-cert "$CERTS/tm2_sdk.cert.json"

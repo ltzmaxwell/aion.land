@@ -21,8 +21,8 @@ AION_GNOLAND="${AION_GNOLAND:-$ROOT_DIR/bin/gnoland}"
 AION_GNOKEY="${AION_GNOKEY:-$ROOT_DIR/bin/gnokey}"
 UPSTREAM_GNOLAND="${UPSTREAM_GNOLAND:-/tmp/upstream_gnoland}"
 UPSTREAM_GNOKEY="${UPSTREAM_GNOKEY:-/tmp/upstream_gnokey}"
-UPSTREAM_GENESIS_DIR="${UPSTREAM_GENESIS_DIR:-/Users/maxwell/aion/.upstream_gno/gno.land/genesis}"
-GNOROOT_DIR="${GNOROOT_DIR:-/Users/maxwell/aion/.upstream_gno}"
+UPSTREAM_GENESIS_DIR="${UPSTREAM_GENESIS_DIR:-$ROOT_DIR/../aion/.upstream_gno/gno.land/genesis}"
+GNOROOT_DIR="${GNOROOT_DIR:-$ROOT_DIR/../aion/.upstream_gno}"
 
 CHAIN_ID="dev"
 UP_RPC_PORT=36657

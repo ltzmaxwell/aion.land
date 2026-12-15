@@ -4,11 +4,22 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Nightly upstream gnolang/gno drift check (04:00 UTC)
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  verify:
+  core-verify:
+    name: Pure-Aion Full Verification (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
@@ -26,23 +37,118 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.24"
+
+      - name: Install Z3 SMT solver
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            sudo apt-get update && sudo apt-get install -y z3
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            brew install z3
+          fi
 
       - name: Build aionc
         working-directory: aion
         run: make aionc
 
-      - name: Build certified GnoVM
-        working-directory: aion.land
-        run: make gnovm
-
-      - name: Run GnoVM smoke & gnoprove tests
+      - name: "[1/5] GnoVM Certification (--gnoprove) + Interrealm (226/226) + Core (19/19) + Natives"
         working-directory: aion.land
         run: |
-          ./bin/gnovm run packages/gnovm/tests/gnoprove/verified_vault.gno
+          make gnovm
+          ./bin/gnovm run   packages/gnovm/tests/gnoprove/verified_vault.gno
           ./bin/gnovm prove packages/gnovm/tests/gnoprove/verified_vault.gno
-          python3 scripts/gnovm_test.py zrealm_lend
+          python3 scripts/gnovm_test.py interrealm
+          python3 scripts/gnovm_test.py core_
+          python3 - <<'PY'
+          import subprocess
+          out = subprocess.check_output(["./bin/gnovm", "packages/gnovm/tests/files/milestone_d_natives.gno"]).decode()
+          assert "keccak_empty: c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470" in out
+          assert "modexp_3_5_13: 09" in out
+          assert 'json_marshal: {"user_name":"alice","bio":"builder"} err: <nil>' in out
+          print("MILESTONE_D_NATIVES_OK")
+          PY
 
-      - name: Run 25-seed BFT2 chaos simulation
+      - name: "[2/5] TM2 1:1 Verification Gate (29 packages incl. bptree + bin/tm2d + 5-process cluster)"
         working-directory: aion.land
-        run: ../aion/bin/aionc sim --seeds 1..25 --drop-bps 1500 --delay-ms 5..40 --partition --crash-wal apps/tm2-sim/main.ao
+        run: bash scripts/verify_tm2.sh
+
+      - name: "[3/5] Aion.land 1:1 Verification Gate (14 packages + packages/llm + CLIs)"
+        working-directory: aion.land
+        run: bash scripts/verify_aionland.sh
+
+      - name: "[4/5] Deterministic BFT2 Chaos Sim + Indexed Compacting Storage Scale Gate (10k accs + 500 blks)"
+        working-directory: aion.land
+        run: |
+          ../aion/bin/aionc sim --seeds 1..50 --drop-bps 1500 --delay-ms 5..40 --partition --crash-wal apps/tm2-sim/main.ao
+          bash scripts/bench_storage_scale.sh
+
+      - name: "[5/5] 4-Node Live BFT2 Testchain Lifecycle + Demo + Round-1 Failover Chaos"
+        working-directory: aion.land
+        run: |
+          trap 'bash scripts/testchain.sh down >/dev/null 2>&1 || true' EXIT
+          bash scripts/testchain.sh up
+          bash scripts/testchain.sh demo
+          bash scripts/testchain.sh chaos
+          bash scripts/testchain.sh down
+          trap - EXIT
+
+  upstream-go-interop:
+    name: Live Upstream gnolang/gno Interop & Mixed Consensus Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout aion.land
+        uses: actions/checkout@v4
+        with:
+          path: aion.land
+
+      - name: Checkout aion compiler
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/aion
+          path: aion
+
+      - name: Checkout upstream gnolang/gno (master)
+        uses: actions/checkout@v4
+        with:
+          repository: gnolang/gno
+          ref: master
+          fetch-depth: 1
+          path: upstream_gno
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Install Z3 SMT solver
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Build aionc & Pure-Aion aion.land binaries
+        run: |
+          make -C aion aionc
+          cd aion.land
+          make gnovm
+          bash scripts/verify_tm2.sh
+          bash scripts/verify_aionland.sh
+
+      - name: Build upstream Go gnoland & gnokey
+        working-directory: upstream_gno
+        run: |
+          go build -o /tmp/upstream_gnoland ./gno.land/cmd/gnoland
+          go build -o /tmp/upstream_gnokey  ./gno.land/cmd/gnokey
+
+      - name: Run Live Go <-> Pure-Aion Differential, P2P, Mixed BFT2 Consensus (2-Node & 4-Node) & Concurrent RPC Gates
+        working-directory: aion.land
+        env:
+          UPSTREAM_GNOLAND: /tmp/upstream_gnoland
+          UPSTREAM_GNOKEY: /tmp/upstream_gnokey
+          GNOROOT_DIR: ${{ github.workspace }}/upstream_gno
+          UPSTREAM_GENESIS_DIR: ${{ github.workspace }}/upstream_gno/gno.land/genesis
+        run: |
+          bash scripts/diff_testbed.sh
+          bash scripts/mixed_p2p_test.sh
+          bash scripts/mixed_consensus_test.sh
+          bash scripts/mixed_4node_consensus_test.sh
+          bash scripts/bench_concurrent.sh

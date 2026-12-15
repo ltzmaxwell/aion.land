@@ -1,12 +1,17 @@
 package store
 
+import "../bptree"
 import "../crypto"
 import "../crypto/merkle"
 import "../iavl"
 
 // 1:1 pure-Aion implementation of gnolang/gno/tm2/pkg/store
 // (CommitID, StoreInfo, CommitInfo RFC 6962 AppHash, CacheKVStore with atomic Write/Rollback,
-//  RootMultiStore mounting named IAVL+ stores, and CacheMultiStore transactional branching).
+//  RootMultiStore mounting named IAVL+, B+32 bptree, or plain stores, and CacheMultiStore branching).
+
+const STORE_KIND_IAVL   i64 = 0
+const STORE_KIND_BPTREE i64 = 1
+const STORE_KIND_PLAIN  i64 = 2
 
 type CommitID struct {
     version i64
@@ -23,17 +28,21 @@ type CommitInfo struct {
     store_infos []StoreInfo
 }
 
-// Staged overlay over an IAVL+ store. Uncommitted writes live only in `dirty`/`deleted`
-// until `cache_kv_write` flushes them atomically into `parent`. Dropping without writing = O(1) rollback.
+// Staged overlay over an IAVL+, B+32 bptree, or plain KV store. Uncommitted writes live only in
+// `dirty`/`deleted` until `cache_kv_write` flushes them atomically into parent.
 type CacheKVStore struct {
-    parent  Ref[Tree]
-    dirty   Map[str, str]
-    deleted Map[str, i64]
+    kind      i64
+    parent    Ref[Tree]
+    bp_parent Ref[BPTree]
+    dirty     Map[str, str]
+    deleted   Map[str, i64]
 }
 
 type NamedStore struct {
-    name str
-    tree Ref[Tree]
+    name    str
+    kind    i64
+    tree    Ref[Tree]
+    bp_tree Ref[BPTree]
 }
 
 type RootMultiStore struct {
@@ -93,7 +102,29 @@ func commit_info_hash(ci CommitInfo) []u8 {
 
 func new_cache_kv_store(parent Ref[Tree]) Ref[CacheKVStore] {
     return new(CacheKVStore{
+        kind: STORE_KIND_IAVL,
         parent: parent,
+        bp_parent: nil,
+        dirty: make(Map[str, str]),
+        deleted: make(Map[str, i64]),
+    })
+}
+
+func new_cache_kv_store_bptree(parent Ref[BPTree]) Ref[CacheKVStore] {
+    return new(CacheKVStore{
+        kind: STORE_KIND_BPTREE,
+        parent: nil,
+        bp_parent: parent,
+        dirty: make(Map[str, str]),
+        deleted: make(Map[str, i64]),
+    })
+}
+
+func new_cache_kv_store_plain(parent Ref[BPTree]) Ref[CacheKVStore] {
+    return new(CacheKVStore{
+        kind: STORE_KIND_PLAIN,
+        parent: nil,
+        bp_parent: parent,
         dirty: make(Map[str, str]),
         deleted: make(Map[str, i64]),
     })
@@ -109,6 +140,9 @@ func cache_kv_get(c Ref[CacheKVStore], key []u8) ([]u8, bool) {
     }
     if map_has(c.dirty, ks) {
         return str_to_bytes(map_get(c.dirty, ks)), true
+    }
+    if c.kind == STORE_KIND_BPTREE || c.kind == STORE_KIND_PLAIN {
+        return bptree.bp_get(c.bp_parent, key)
     }
     return iavl.tree_get(c.parent, key)
 }
@@ -142,9 +176,32 @@ func cache_kv_delete(mut c Ref[CacheKVStore], key []u8) {
     }
 }
 
-// Atomically flushes staged deletes & sets in deterministic sorted order into parent IAVL tree.
+// Atomically flushes staged deletes & sets in deterministic sorted order into parent store.
 func cache_kv_write(mut c Ref[CacheKVStore]) {
-    if !is_nil(c) && !is_nil(c.parent) {
+    if is_nil(c) {
+        return
+    }
+    if (c.kind == STORE_KIND_BPTREE || c.kind == STORE_KIND_PLAIN) && !is_nil(c.bp_parent) {
+        var bpp Ref[BPTree] = c.bp_parent
+        dkeys := map_keys(c.deleted)
+        var i i64 = 0
+        for i < len(dkeys) {
+            _, _ = bptree.bp_remove(mut bpp, str_to_bytes(dkeys[i]))
+            i++
+        }
+        wkeys := map_keys(c.dirty)
+        i = 0
+        for i < len(wkeys) {
+            k := wkeys[i]
+            v := map_get(c.dirty, k)
+            _ = bptree.bp_set(mut bpp, str_to_bytes(k), str_to_bytes(v))
+            i++
+        }
+        c.dirty = make(Map[str, str])
+        c.deleted = make(Map[str, i64])
+        return
+    }
+    if !is_nil(c.parent) {
         var parent Ref[Tree] = c.parent
         dkeys := map_keys(c.deleted)
         var i i64 = 0
@@ -188,7 +245,41 @@ func rms_mount_store(mut rms Ref[RootMultiStore], name str) str {
         i++
     }
     var ss []NamedStore = rms.stores
-    push(mut ss, NamedStore{name: name, tree: iavl.new_tree()})
+    push(mut ss, NamedStore{name: name, kind: STORE_KIND_IAVL, tree: iavl.new_tree(), bp_tree: nil})
+    rms.stores = ss
+    return ""
+}
+
+func rms_mount_bptree_store(mut rms Ref[RootMultiStore], name str) str {
+    if is_nil(rms) {
+        return "nil RootMultiStore"
+    }
+    var i i64 = 0
+    for i < len(rms.stores) {
+        if rms.stores[i].name == name {
+            return "store already mounted: " + name
+        }
+        i++
+    }
+    var ss []NamedStore = rms.stores
+    push(mut ss, NamedStore{name: name, kind: STORE_KIND_BPTREE, tree: nil, bp_tree: bptree.new_bptree()})
+    rms.stores = ss
+    return ""
+}
+
+func rms_mount_plain_store(mut rms Ref[RootMultiStore], name str) str {
+    if is_nil(rms) {
+        return "nil RootMultiStore"
+    }
+    var i i64 = 0
+    for i < len(rms.stores) {
+        if rms.stores[i].name == name {
+            return "store already mounted: " + name
+        }
+        i++
+    }
+    var ss []NamedStore = rms.stores
+    push(mut ss, NamedStore{name: name, kind: STORE_KIND_PLAIN, tree: nil, bp_tree: bptree.new_bptree()})
     rms.stores = ss
     return ""
 }
@@ -201,6 +292,20 @@ func rms_get_store(rms Ref[RootMultiStore], name str) Ref[Tree] {
     for i < len(rms.stores) {
         if rms.stores[i].name == name {
             return rms.stores[i].tree
+        }
+        i++
+    }
+    return nil
+}
+
+func rms_get_bptree_store(rms Ref[RootMultiStore], name str) Ref[BPTree] {
+    if is_nil(rms) {
+        return nil
+    }
+    var i i64 = 0
+    for i < len(rms.stores) {
+        if rms.stores[i].name == name {
+            return rms.stores[i].bp_tree
         }
         i++
     }
@@ -220,9 +325,17 @@ func rms_cache_multi_store(rms Ref[RootMultiStore]) Ref[CacheMultiStore] {
         var i i64 = 0
         for i < len(rms.stores) {
             ns := rms.stores[i]
+            var ck Ref[CacheKVStore] = nil
+            if ns.kind == STORE_KIND_BPTREE {
+                ck = new_cache_kv_store_bptree(ns.bp_tree)
+            } else if ns.kind == STORE_KIND_PLAIN {
+                ck = new_cache_kv_store_plain(ns.bp_tree)
+            } else {
+                ck = new_cache_kv_store(ns.tree)
+            }
             push(mut caches, NamedCacheStore{
                 name: ns.name,
-                cache: new_cache_kv_store(ns.tree),
+                cache: ck,
             })
             i++
         }
@@ -235,7 +348,7 @@ func cache_kv_clone(src Ref[CacheKVStore]) Ref[CacheKVStore] {
     var d Map[str, str] = make(Map[str, str])
     var del Map[str, i64] = make(Map[str, i64])
     if is_nil(src) {
-        return new(CacheKVStore{parent: nil, dirty: d, deleted: del})
+        return new(CacheKVStore{kind: STORE_KIND_IAVL, parent: nil, bp_parent: nil, dirty: d, deleted: del})
     }
     dks := map_keys(src.dirty)
     var i i64 = 0
@@ -251,7 +364,7 @@ func cache_kv_clone(src Ref[CacheKVStore]) Ref[CacheKVStore] {
         map_set(mut del, k, map_get(src.deleted, k))
         j++
     }
-    return new(CacheKVStore{parent: src.parent, dirty: d, deleted: del})
+    return new(CacheKVStore{kind: src.kind, parent: src.parent, bp_parent: src.bp_parent, dirty: d, deleted: del})
 }
 
 // Clones an entire CacheMultiStore (used for BaseApp persistent checkState nonce pipelining).
@@ -316,15 +429,30 @@ func rms_commit(mut rms Ref[RootMultiStore]) (CommitID, CommitInfo, str) {
     var infos []StoreInfo = make([]StoreInfo, 0)
     var i i64 = 0
     for i < len(rms.stores) {
-        var tr Ref[Tree] = rms.stores[i].tree
-        h, v, err := iavl.tree_save_version(mut tr)
-        if err != "" {
-            return empty_id, empty_ci, err
+        ns := rms.stores[i]
+        if ns.kind == STORE_KIND_BPTREE {
+            var bpt Ref[BPTree] = ns.bp_tree
+            h, v := bptree.bp_save_version(mut bpt)
+            push(mut infos, StoreInfo{
+                name: ns.name,
+                commit_id: CommitID{version: v, hash: h},
+            })
+        } else if ns.kind == STORE_KIND_PLAIN {
+            push(mut infos, StoreInfo{
+                name: ns.name,
+                commit_id: CommitID{version: 0, hash: make([]u8, 0)},
+            })
+        } else {
+            var tr Ref[Tree] = ns.tree
+            h, v, err := iavl.tree_save_version(mut tr)
+            if err != "" {
+                return empty_id, empty_ci, err
+            }
+            push(mut infos, StoreInfo{
+                name: ns.name,
+                commit_id: CommitID{version: v, hash: h},
+            })
         }
-        push(mut infos, StoreInfo{
-            name: rms.stores[i].name,
-            commit_id: CommitID{version: v, hash: h},
-        })
         i++
     }
     ci := CommitInfo{version: nv, store_infos: infos}

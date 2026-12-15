@@ -10,8 +10,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 AION_GNOLAND="${AION_GNOLAND:-$ROOT_DIR/bin/gnoland}"
 UPSTREAM_GNOLAND="${UPSTREAM_GNOLAND:-/tmp/upstream_gnoland}"
-UPSTREAM_GENESIS_DIR="${UPSTREAM_GENESIS_DIR:-/Users/maxwell/aion/.upstream_gno/gno.land/genesis}"
-GNOROOT_DIR="${GNOROOT_DIR:-/Users/maxwell/aion/.upstream_gno}"
+UPSTREAM_GENESIS_DIR="${UPSTREAM_GENESIS_DIR:-$ROOT_DIR/../aion/.upstream_gno/gno.land/genesis}"
+GNOROOT_DIR="${GNOROOT_DIR:-$ROOT_DIR/../aion/.upstream_gno}"
 
 CONCURRENCY="${CONCURRENCY:-50}"
 TOTAL_REQS="${TOTAL_REQS:-2000}"

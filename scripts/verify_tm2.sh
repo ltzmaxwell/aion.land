@@ -93,7 +93,7 @@ verify_pkg packages/tm2/pkg/std "$CERTS/tm2_std.cert.json" yes \
     --dep-cert "$CERTS/tm2_overflow.cert.json"
 
 # -------------------------------------------------------------------------
-# Phase 2: Storage & State Layer (3 packages)
+# Phase 2: Storage & State Layer (4 packages: db, iavl, bptree, store)
 # -------------------------------------------------------------------------
 verify_pkg packages/tm2/pkg/db "$CERTS/tm2_db.cert.json" yes \
     --dep-cert "$CERTS/binary.cert.json" \
@@ -110,6 +110,10 @@ verify_pkg packages/tm2/pkg/iavl "$CERTS/tm2_iavl.cert.json" yes \
     --dep-cert "$CERTS/tm2_crypto.cert.json" \
     --dep-cert "$CERTS/tm2_db.cert.json"
 
+verify_pkg packages/tm2/pkg/bptree "$CERTS/tm2_bptree.cert.json" yes \
+    --dep-cert "$CERTS/tm2_amino.cert.json" \
+    --dep-cert "$CERTS/tm2_tmhash.cert.json"
+
 verify_pkg packages/tm2/pkg/store "$CERTS/tm2_store.cert.json" yes \
     --dep-cert "$CERTS/binary.cert.json" \
     --dep-cert "$CERTS/tm2_amino.cert.json" \
@@ -118,7 +122,8 @@ verify_pkg packages/tm2/pkg/store "$CERTS/tm2_store.cert.json" yes \
     --dep-cert "$CERTS/tm2_merkle.cert.json" \
     --dep-cert "$CERTS/tm2_crypto.cert.json" \
     --dep-cert "$CERTS/tm2_db.cert.json" \
-    --dep-cert "$CERTS/tm2_iavl.cert.json"
+    --dep-cert "$CERTS/tm2_iavl.cert.json" \
+    --dep-cert "$CERTS/tm2_bptree.cert.json"
 
 # -------------------------------------------------------------------------
 # Phase 3: BFT Core & Consensus Engine (8 packages)
@@ -215,6 +220,7 @@ verify_pkg packages/tm2/pkg/sdk "$CERTS/tm2_sdk.cert.json" yes \
     --dep-cert "$CERTS/tm2_std.cert.json" \
     --dep-cert "$CERTS/tm2_db.cert.json" \
     --dep-cert "$CERTS/tm2_iavl.cert.json" \
+    --dep-cert "$CERTS/tm2_bptree.cert.json" \
     --dep-cert "$CERTS/tm2_store.cert.json" \
     --dep-cert "$CERTS/tm2_abci.cert.json"
 
@@ -257,6 +263,7 @@ verify_pkg packages/tm2/pkg/bft/rpc "$CERTS/tm2_rpc.cert.json" yes \
     --dep-cert "$CERTS/tm2_std.cert.json" \
     --dep-cert "$CERTS/tm2_db.cert.json" \
     --dep-cert "$CERTS/tm2_iavl.cert.json" \
+    --dep-cert "$CERTS/tm2_bptree.cert.json" \
     --dep-cert "$CERTS/tm2_store.cert.json" \
     --dep-cert "$CERTS/tm2_p2p.cert.json" \
     --dep-cert "$CERTS/tm2_abci.cert.json" \
@@ -280,6 +287,7 @@ verify_pkg packages/tm2/pkg/bft/node "$CERTS/tm2_node.cert.json" yes \
     --dep-cert "$CERTS/tm2_std.cert.json" \
     --dep-cert "$CERTS/tm2_db.cert.json" \
     --dep-cert "$CERTS/tm2_iavl.cert.json" \
+    --dep-cert "$CERTS/tm2_bptree.cert.json" \
     --dep-cert "$CERTS/tm2_store.cert.json" \
     --dep-cert "$CERTS/tm2_p2p.cert.json" \
     --dep-cert "$CERTS/tm2_abci.cert.json" \
@@ -355,6 +363,7 @@ verify_shell_pkg packages/tm2/pkg/netnode "$CERTS/tm2_netnode.cert.json" \
     --dep-cert "$CERTS/tm2_std.cert.json" \
     --dep-cert "$CERTS/tm2_db.cert.json" \
     --dep-cert "$CERTS/tm2_iavl.cert.json" \
+    --dep-cert "$CERTS/tm2_bptree.cert.json" \
     --dep-cert "$CERTS/tm2_store.cert.json" \
     --dep-cert "$CERTS/tm2_p2p.cert.json" \
     --dep-cert "$CERTS/tm2_abci.cert.json" \
@@ -387,6 +396,7 @@ echo "--- Building standalone bin/tm2d daemon binary ---"
     --dep-cert "$CERTS/tm2_std.cert.json" \
     --dep-cert "$CERTS/tm2_db.cert.json" \
     --dep-cert "$CERTS/tm2_iavl.cert.json" \
+    --dep-cert "$CERTS/tm2_bptree.cert.json" \
     --dep-cert "$CERTS/tm2_store.cert.json" \
     --dep-cert "$CERTS/tm2_p2p.cert.json" \
     --dep-cert "$CERTS/tm2_abci.cert.json" \
@@ -423,5 +433,5 @@ fi
 bash scripts/verify_tm2_cluster.sh
 
 echo "========================================================================="
-echo "OK: ALL 28 TM2 packages + bin/tm2d + 5-process live cluster + Go interop passed!"
+echo "OK: ALL 29 TM2 packages + bin/tm2d + 5-process live cluster + Go interop passed!"
 echo "========================================================================="
