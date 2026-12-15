@@ -319,7 +319,7 @@ func bc_eval_binop(mut m Ref[GnoMachine], pkg Ref[GnoPkg], op i64, lv_in Ref[Gno
     if lv.is_const != 1 && lv.is_const != 3 && rv.is_const != 1 && rv.is_const != 3 {
         ltn := gno_resolve_alias_tn(pkg, lv.type_name)
         rtn := gno_resolve_alias_tn(pkg, rv.type_name)
-        if len(ltn) > 0 && len(rtn) > 0 && ltn != "any" && rtn != "any" && ltn != "nil" && rtn != "nil" && ltn != rtn {
+        if len(ltn) > 0 && len(rtn) > 0 && ltn != "any" && rtn != "any" && ltn != "nil" && rtn != "nil" && gno_same_defined_type(pkg, lv, rv, ltn, rtn) == 0 {
             if lv.is_const == 2 && rv.is_const == 2 {
                 m_panic(mut m, val_str("invalid operation: (mismatched types " + gno_qual_type_name(m, lv) + " and " + gno_qual_type_name(m, rv) + ")"))
             } else {
@@ -605,7 +605,11 @@ func bc_store_into_cell(mut m Ref[GnoMachine], pkg Ref[GnoPkg], lc i64, cont_cid
     if old.ro_tainted == 1 || m.frame_ro_mode != 0 {
         vv.ro_tainted = 1
     }
-    if len(old.owner_pkg) > 0 { vv.owner_pkg = old.owner_pkg }
+    if len(old.owner_pkg) > 0 {
+        vv.owner_pkg = old.owner_pkg
+    } else if old.is_global == 0 && cont_cid < 0 {
+        vv.owner_pkg = ""
+    }
     if old.alloc_gen > 0 { vv.alloc_gen = old.alloc_gen }
     heap_set(mut m, lc, vv)
     return 0
@@ -755,7 +759,7 @@ func bc_prepare_frame(
         if fv.bound_recv >= 0 && heap_get(m, fv.bound_recv).elem_type == "iface" {
             is_iface_call = 1
         }
-        if is_iface_call == 0 {
+        if is_iface_call == 0 || is_p_path(fv.pkg_name) == 1 {
             is_direct_named = 1
         }
     }
@@ -1076,6 +1080,8 @@ func bc_call_native_or_special(
        (len(fv.type_name) > 13 && str_slice(fv.type_name, 0, 13) == "realm_method:") ||
        (len(fv.type_name) > 14 && str_slice(fv.type_name, 0, 14) == "banker_method:") ||
        (len(fv.type_name) > 12 && str_slice(fv.type_name, 0, 12) == "addr_method:") ||
+       (len(fv.type_name) > 13 && str_slice(fv.type_name, 0, 13) == "coins_method:") ||
+       (len(fv.type_name) > 12 && str_slice(fv.type_name, 0, 12) == "time_method:") ||
        (len(fv.type_name) > 14 && str_slice(fv.type_name, 0, 14) == "stdlib_method:") ||
        (len(fv.type_name) > 14 && str_slice(fv.type_name, 0, 14) == "regexp_method:") ||
        (len(fv.type_name) > 14 && str_slice(fv.type_name, 0, 14) == "binary_method:") ||
@@ -1430,8 +1436,14 @@ func bc_exec_loop(
                 if ins.a >= 0 && ins.a < len(fr.locals) {
                     cid := fr.locals[ins.a]
                     if ins.b == 5 || ins.b == 6 {
-                        // b=5: synthetic switch tag; b=6: zero-init var decl (already fresh from BC_ZERO_VAL, skip R3 copy!)
-                        nc := heap_alloc(mut m, raw_v)
+                        // b=5: synthetic switch tag; b=6: zero-init var decl (fresh local slot in this frame!)
+                        var zv_loc Ref[GnoVal] = raw_v
+                        if !is_nil(zv_loc) {
+                            zv_loc.owner_pkg = ""
+                            zv_loc.is_global = 0
+                            zv_loc.alloc_gen = m.frame_alloc_gen
+                        }
+                        nc := heap_alloc(mut m, zv_loc)
                         with mut locs := fr.locals {
                             locs[ins.a] = nc
                         }
@@ -1504,6 +1516,11 @@ func bc_exec_loop(
                             vv.is_const = ins.b
                         }
                         if ins.b == 0 {
+                            if !is_nil(vv) && (vv.kind == 0 || vv.kind == 1 || vv.kind == 2 || vv.kind == 3 || vv.kind == 7 || vv.kind == 9 || vv.kind == 11) {
+                                vv.owner_pkg = ""
+                                vv.is_global = 0
+                                vv.alloc_gen = m.frame_alloc_gen
+                            }
                             nc := heap_alloc(mut m, vv)
                             with mut locs := fr.locals {
                                 locs[ins.a] = nc
@@ -2326,8 +2343,19 @@ func bc_exec_loop(
                 if !is_nil(ins.ty) {
                     var eff_mty Ref[GnoType] = ins.ty
                     var mt_disp str = canonical_type_str(m, pkg, ins.ty)
-                    if ins.ty.kind == 0 && !is_nil(pkg) && map_has(pkg.types, ins.ty.name) == 1 {
-                        eff_mty = map_get(pkg.types, ins.ty.name)
+                    if ins.ty.kind == 0 {
+                        if len(ins.ty.pkg) > 0 && !is_nil(pkg) && map_has(pkg.imports, ins.ty.pkg) == 1 {
+                            mdp_b := map_get(pkg.imports, ins.ty.pkg)
+                            mt_disp = ins.ty.name
+                            if map_has(m.pkgs, mdp_b) == 1 {
+                                xpk_mb := map_get(m.pkgs, mdp_b)
+                                if !is_nil(xpk_mb) && map_has(xpk_mb.types, ins.ty.name) == 1 {
+                                    eff_mty = map_get(xpk_mb.types, ins.ty.name)
+                                }
+                            }
+                        } else if !is_nil(pkg) && map_has(pkg.types, ins.ty.name) == 1 {
+                            eff_mty = map_get(pkg.types, ins.ty.name)
+                        }
                     }
                     if eff_mty.kind == 2 {
                         var slen i64 = 0
@@ -2872,13 +2900,7 @@ func bc_exec_loop(
                 if map_has(idx_map, bi) == 1 {
                     ev = val_copy(mut m, elems_in[map_get(idx_map, bi)])
                     if m.panicking == 1 { break }
-                    if len(et) > 0 && gno_is_iface_tn(pkg, et) == 1 {
-                        ev.iface_slot = 1
-                        if ev.kind == 7 { ev.elem_type = "iface" }
-                    } else if len(et) > 0 && gno_is_iface_tn(pkg, et) == 0 && (ev.kind == 1 || ev.kind == 2 || ev.kind == 3 || ev.kind == 4 || ev.kind == 5 || ev.kind == 6 || ev.kind == 8 || ev.kind == 9 || ev.kind == 11) {
-                        ev.type_name = gno_resolve_alias_tn(pkg, et)
-                        if !is_nil(pkg) && gno_is_builtin_type_name(ev.type_name) == 0 { ev.def_pkg = pkg.pkgpath }
-                    }
+                    gno_stamp_typed_elem(m, pkg, eff_ty.elem, et, mut ev)
                 } else {
                     ev = zero_val_for_type(mut m, pkg, eff_ty.elem)
                     if m.panicking == 1 { break }
@@ -2997,13 +3019,7 @@ func bc_exec_loop(
                 if map_has(idx_map, bi) == 1 {
                     ev = val_copy(mut m, elems_in[map_get(idx_map, bi)])
                     if m.panicking == 1 { break }
-                    if len(et) > 0 && gno_is_iface_tn(pkg, et) == 1 {
-                        ev.iface_slot = 1
-                        if ev.kind == 7 { ev.elem_type = "iface" }
-                    } else if len(et) > 0 && gno_is_iface_tn(pkg, et) == 0 && (ev.kind == 1 || ev.kind == 2 || ev.kind == 3 || ev.kind == 4 || ev.kind == 5 || ev.kind == 6 || ev.kind == 8 || ev.kind == 9 || ev.kind == 11) {
-                        ev.type_name = gno_resolve_alias_tn(pkg, et)
-                        if !is_nil(pkg) && gno_is_builtin_type_name(ev.type_name) == 0 { ev.def_pkg = pkg.pkgpath }
-                    }
+                    gno_stamp_typed_elem(m, pkg, eff_ty.elem, et, mut ev)
                 } else {
                     ev = zero_val_for_type(mut m, pkg, eff_ty.elem)
                     if m.panicking == 1 { break }
@@ -3503,13 +3519,25 @@ func bc_exec_loop(
                     push(mut stack, bfv)
                     continue
                 }
-                // Check stdlib methods (`strings.Builder`, `bytes.Buffer`, `bufio.Scanner`, `error.Error()`)
+                // Check stdlib methods (`time.Time`, `strings.Builder`, `bytes.Buffer`, `bufio.Scanner`, `error.Error()`)
                 var sb_chk Ref[GnoVal] = bv
                 if sb_chk.kind == 7 && sb_chk.target_cell >= 0 { sb_chk = heap_get(m, sb_chk.target_cell) }
-                if (sb_chk.kind == 6 && (sb_chk.type_name == "strings.Builder" || sb_chk.type_name == "bytes.Buffer" || sb_chk.type_name == "bytes.Reader" || sb_chk.type_name == "bufio.Scanner" || sb_chk.type_name == "time.Time")) || (sb_chk.kind == 1 && sb_chk.type_name == "time.Duration") || (sb_chk.kind == 3 && ins.sval == "Error") {
+                if sb_chk.kind == 6 && sb_chk.type_name == "time.Time" {
+                    var tfv Ref[GnoVal] = make_val(9, "time_method:" + ins.sval)
+                    tfv.bound_recv = bc
+                    push(mut stack, tfv)
+                    continue
+                }
+                if (sb_chk.kind == 6 && (sb_chk.type_name == "strings.Builder" || sb_chk.type_name == "bytes.Buffer" || sb_chk.type_name == "bytes.Reader" || sb_chk.type_name == "bufio.Scanner")) || (sb_chk.kind == 1 && sb_chk.type_name == "time.Duration") || (sb_chk.kind == 3 && ins.sval == "Error") {
                     var sfv Ref[GnoVal] = make_val(9, "stdlib_method:" + ins.sval)
                     sfv.bound_recv = bc
                     push(mut stack, sfv)
+                    continue
+                }
+                if sb_chk.kind == 5 && (sb_chk.type_name == "chain.Coins" || sb_chk.type_name == "[]chain.Coin") {
+                    var cfv Ref[GnoVal] = make_val(9, "coins_method:" + ins.sval)
+                    cfv.bound_recv = bc
+                    push(mut stack, cfv)
                     continue
                 }
                 if sb_chk.type_name == "strings.Replacer" {

@@ -332,6 +332,152 @@ func md_is_table_sep(ln str) bool {
     return true
 }
 
+func md_trim_left_spaces(s str) (i64, str) {
+    var i i64 = 0
+    for i < len(s) && (str_byte(s, i) == 32 || str_byte(s, i) == 9) {
+        i++
+    }
+    return i, str_slice(s, i, len(s))
+}
+
+func md_trim_spaces(s str) str {
+    _, t := md_trim_left_spaces(s)
+    var e i64 = len(t)
+    for e > 0 && (str_byte(t, e - 1) == 32 || str_byte(t, e - 1) == 9) {
+        e--
+    }
+    return str_slice(t, 0, e)
+}
+
+// Extracts an HTML attribute value (name="val" or name='val') from a GnoMD tag safely.
+func md_extract_attr(tag str, attr str) str {
+    n := len(tag)
+    k1 := attr + "=\""
+    p1 := str_find(tag, k1)
+    if p1 >= 0 {
+        start := p1 + len(k1)
+        var e i64 = start
+        for e < n && str_byte(tag, e) != 34 {
+            e++
+        }
+        return str_slice(tag, start, e)
+    }
+    k2 := attr + "='"
+    p2 := str_find(tag, k2)
+    if p2 >= 0 {
+        start := p2 + len(k2)
+        var e i64 = start
+        for e < n && str_byte(tag, e) != 39 {
+            e++
+        }
+        return str_slice(tag, start, e)
+    }
+    return ""
+}
+
+func md_has_bool_attr(tag str, attr str) bool {
+    return str_find(tag, " " + attr + " ") >= 0 || str_find(tag, " " + attr + ">") >= 0 || str_find(tag, " " + attr + "/") >= 0 || str_find(tag, " " + attr + "=") >= 0
+}
+
+func md_safe_input_type(raw str) str {
+    low := to_lower_ascii(raw)
+    if low == "text" || low == "number" || low == "email" || low == "url" || low == "search" || low == "checkbox" || low == "radio" || low == "hidden" || low == "date" {
+        return low
+    }
+    return "text"
+}
+
+func md_is_ordered_list_line(trimmed str) (bool, str) {
+    var i i64 = 0
+    for i < len(trimmed) && str_byte(trimmed, i) >= 48 && str_byte(trimmed, i) <= 57 {
+        i++
+    }
+    if i > 0 && i + 1 < len(trimmed) && str_byte(trimmed, i) == 46 && str_byte(trimmed, i + 1) == 32 {
+        return true, str_slice(trimmed, i + 2, len(trimmed))
+    }
+    return false, ""
+}
+
+func md_is_gno_keyword(w str) bool {
+    if w == "package" || w == "import" || w == "func" || w == "var" || w == "const" || w == "type" { return true }
+    if w == "struct" || w == "interface" || w == "return" || w == "if" || w == "else" || w == "for" { return true }
+    if w == "range" || w == "switch" || w == "case" || w == "default" || w == "defer" || w == "break" { return true }
+    if w == "continue" || w == "map" || w == "realm" || w == "cross" || w == "cur" || w == "nil" { return true }
+    if w == "true" || w == "false" || w == "string" || w == "int" || w == "int64" || w == "uint64" || w == "bool" || w == "byte" || w == "error" { return true }
+    return false
+}
+
+// XSS-safe syntax highlighter for Gno/Go fenced code lines.
+func highlight_gno_line(ln str) str {
+    var out str = ""
+    n := len(ln)
+    var i i64 = 0
+    for i < n {
+        b := str_byte(ln, i)
+        // Line comment //
+        if b == 47 && i + 1 < n && str_byte(ln, i + 1) == 47 {
+            out = out + "<span class=\"tok-cmt\">" + html_escape(str_slice(ln, i, n)) + "</span>"
+            break
+        }
+        // Double-quoted string literal
+        if b == 34 {
+            var j i64 = i + 1
+            for j < n {
+                c := str_byte(ln, j)
+                if c == 92 && j + 1 < n {
+                    j = j + 2
+                    continue
+                }
+                j++
+                if c == 34 { break }
+            }
+            out = out + "<span class=\"tok-str\">" + html_escape(str_slice(ln, i, j)) + "</span>"
+            i = j
+            continue
+        }
+        // Identifier / keyword
+        is_id0 := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if is_id0 {
+            var j i64 = i + 1
+            for j < n {
+                c := str_byte(ln, j)
+                if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 {
+                    j++
+                } else {
+                    break
+                }
+            }
+            word := str_slice(ln, i, j)
+            if md_is_gno_keyword(word) {
+                out = out + "<span class=\"tok-kw\">" + html_escape(word) + "</span>"
+            } else {
+                out = out + html_escape(word)
+            }
+            i = j
+            continue
+        }
+        out = out + html_escape(str_slice(ln, i, i + 1))
+        i++
+    }
+    return out
+}
+
+func close_list_tag(kind i64) str {
+    if kind == 1 { return "</ul>\n" }
+    if kind == 2 { return "</ol>\n" }
+    return ""
+}
+
+func render_list_item_body(item str) str {
+    if md_has_prefix(item, "[x] ") || md_has_prefix(item, "[X] ") {
+        return "<input type=\"checkbox\" disabled checked /> " + render_inline(str_slice(item, 4, len(item)))
+    }
+    if md_has_prefix(item, "[ ] ") {
+        return "<input type=\"checkbox\" disabled /> " + render_inline(str_slice(item, 4, len(item)))
+    }
+    return render_inline(item)
+}
+
 // =========================================================================
 // 4. Full Block-Level GnoMD Renderer
 // =========================================================================
@@ -347,10 +493,15 @@ func render_markdown(md str) RenderResult {
     n := len(md)
     var pos i64 = 0
     var in_code bool = false
-    var in_list bool = false
+    var code_lang str = ""
+    var list_kind i64 = 0 // 0=none, 1=ul, 2=ol
     var in_table bool = false
     var table_has_body bool = false
     var depth i64 = 0
+    var in_foreign i64 = 0
+    var in_form bool = false
+    var in_select bool = false
+    var in_frame i64 = 0
 
     for pos <= n {
         var end i64 = pos
@@ -361,48 +512,60 @@ func render_markdown(md str) RenderResult {
         if len(ln) > 0 && str_byte(ln, len(ln) - 1) == 13 {
             ln = str_slice(ln, 0, len(ln) - 1)
         }
+        indent, trimmed := md_trim_left_spaces(ln)
+        tln := md_trim_spaces(ln)
 
         // Fenced code blocks ```
-        if md_has_prefix(ln, "```") {
+        if md_has_prefix(trimmed, "```") {
             if !in_code {
-                if in_list {
-                html = html + "</ul>\n"
-                in_list = false
-            }
+                if list_kind != 0 {
+                    html = html + close_list_tag(list_kind)
+                    list_kind = 0
+                }
                 if in_table {
                     if table_has_body { html = html + "</tbody>" }
                     html = html + "</table>\n"
                     in_table = false
                     table_has_body = false
                 }
-                lang := str_slice(ln, 3, len(ln))
-                html = html + "<pre class=\"code-block\" data-lang=\"" + html_escape(lang) + "\"><code>"
+                lang := md_trim_spaces(str_slice(trimmed, 3, len(trimmed)))
+                code_lang = to_lower_ascii(lang)
+                var cls str = ""
+                if code_lang != "" {
+                    cls = " class=\"language-" + html_escape(code_lang) + "\""
+                }
+                html = html + "<pre class=\"code-block\" data-lang=\"" + html_escape(lang) + "\"><code" + cls + ">"
                 in_code = true
             } else {
                 html = html + "</code></pre>\n"
                 in_code = false
+                code_lang = ""
             }
             if end == n { break }
             pos = end + 1
             continue
         }
         if in_code {
-            html = html + html_escape(ln) + "\n"
+            if code_lang == "gno" || code_lang == "go" {
+                html = html + highlight_gno_line(ln) + "\n"
+            } else {
+                html = html + html_escape(ln) + "\n"
+            }
             if end == n { break }
             pos = end + 1
             continue
         }
 
         // GFM Tables: | col1 | col2 |
-        if len(ln) >= 3 && str_byte(ln, 0) == 124 && str_find(str_slice(ln, 1, len(ln)), "|") >= 0 {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if len(trimmed) >= 3 && str_byte(trimmed, 0) == 124 && str_find(str_slice(trimmed, 1, len(trimmed)), "|") >= 0 {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             if !in_table {
                 in_table = true
                 table_has_body = false
-                cells := md_split_table_cells(ln)
+                cells := md_split_table_cells(trimmed)
                 html = html + "<table><thead><tr>"
                 var ci i64 = 0
                 for ci < len(cells) {
@@ -410,14 +573,14 @@ func render_markdown(md str) RenderResult {
                     ci++
                 }
                 html = html + "</tr></thead>\n"
-            } else if md_is_table_sep(ln) {
+            } else if md_is_table_sep(trimmed) {
                 // separator row | --- | --- |
             } else {
                 if !table_has_body {
                     html = html + "<tbody>\n"
                     table_has_body = true
                 }
-                cells := md_split_table_cells(ln)
+                cells := md_split_table_cells(trimmed)
                 html = html + "<tr>"
                 var ci i64 = 0
                 for ci < len(cells) {
@@ -437,29 +600,228 @@ func render_markdown(md str) RenderResult {
             table_has_body = false
         }
 
+        // Anti-phishing <gno-foreign> / </gno-foreign> sandbox (boards2 user-generated content!)
+        if tln == "<gno-foreign>" && md_nest_depth_ok(in_foreign + 1) {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
+            }
+            in_foreign = in_foreign + 1
+            html = html + "<div class=\"gno-foreign\" data-gno-foreign=\"true\">\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if tln == "</gno-foreign>" && in_foreign > 0 {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
+            }
+            in_foreign = in_foreign - 1
+            html = html + "</div>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(tln, "<gno-foreign>") && len(tln) >= 27 && str_slice(tln, len(tln) - 14, len(tln)) == "</gno-foreign>" {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
+            }
+            inner_f := str_slice(tln, 13, len(tln) - 14)
+            html = html + "<div class=\"gno-foreign\" data-gno-foreign=\"true\">" + render_inline(inner_f) + "</div>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+
+        // GnoMD interactive extensions: <gno-form>, <gno-input>, <gno-select>, <gno-textarea>, <gno-frame>, <gno-button>, <gno-icon>
+        // Strictly BLOCKED/ESCAPED inside <gno-foreign> anti-phishing sandbox!
+        if md_has_prefix(tln, "<gno-form") && (len(tln) == 10 || str_byte(tln, 9) == 32 || str_byte(tln, 9) == 62) {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
+            }
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else if !in_form {
+                fpath := md_extract_attr(tln, "path")
+                in_form = true
+                html = html + "<form class=\"gno-form\" method=\"POST\" action=\"\" data-gno-path=\"" + html_escape(fpath) + "\">\n"
+                if fpath != "" {
+                    html = html + "<input type=\"hidden\" name=\"__gno_path\" value=\"" + html_escape(fpath) + "\" />\n"
+                }
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if tln == "</gno-form>" {
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else if in_form {
+                if in_select {
+                    html = html + "</select></div>\n"
+                    in_select = false
+                }
+                in_form = false
+                html = html + "<button type=\"submit\" class=\"btn btn-blue gno-form-submit\">Submit</button>\n</form>\n"
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(tln, "<gno-input") {
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else {
+                iname := md_extract_attr(tln, "name")
+                itype := md_safe_input_type(md_extract_attr(tln, "type"))
+                iplace := md_extract_attr(tln, "placeholder")
+                idesc := md_extract_attr(tln, "description")
+                ival := md_extract_attr(tln, "value")
+                var ro_attr str = ""
+                if md_has_bool_attr(tln, "readonly") { ro_attr = " readonly" }
+                var desc_html str = ""
+                if idesc != "" { desc_html = "<span class=\"gno-input-desc\">" + html_escape(idesc) + "</span> " }
+                html = html + "<div class=\"gno-input\"><label>" + desc_html + "<input class=\"field-in\" type=\"" + itype + "\" name=\"" + html_escape(iname) + "\" value=\"" + html_escape(ival) + "\" placeholder=\"" + html_escape(iplace) + "\"" + ro_attr + " /></label></div>\n"
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(tln, "<gno-select") {
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else {
+                sname := md_extract_attr(tln, "name")
+                sval := md_extract_attr(tln, "value")
+                sdesc := md_extract_attr(tln, "description")
+                var sd str = ""
+                if sdesc != "" { sd = "<span class=\"gno-input-desc\">" + html_escape(sdesc) + "</span> " }
+                if str_find(tln, "/>") >= 0 && sval != "" {
+                    html = html + "<div class=\"gno-select\"><label>" + sd + "<input type=\"radio\" name=\"" + html_escape(sname) + "\" value=\"" + html_escape(sval) + "\" /> " + html_escape(sval) + "</label></div>\n"
+                } else {
+                    in_select = true
+                    html = html + "<div class=\"gno-select\"><label>" + sd + "<select class=\"field-in\" name=\"" + html_escape(sname) + "\">\n"
+                }
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if tln == "</gno-select>" {
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else if in_select {
+                in_select = false
+                html = html + "</select></label></div>\n"
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(tln, "<gno-textarea") {
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else {
+                tname := md_extract_attr(tln, "name")
+                tplace := md_extract_attr(tln, "placeholder")
+                tdesc := md_extract_attr(tln, "description")
+                var td str = ""
+                if tdesc != "" { td = "<span class=\"gno-input-desc\">" + html_escape(tdesc) + "</span><br/>" }
+                html = html + "<div class=\"gno-textarea\"><label>" + td + "<textarea class=\"field-in\" name=\"" + html_escape(tname) + "\" placeholder=\"" + html_escape(tplace) + "\" rows=\"4\"></textarea></label></div>\n"
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(tln, "<gno-frame") && md_nest_depth_ok(in_frame + 1) {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
+            }
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else {
+                ftitle := md_extract_attr(tln, "title")
+                in_frame = in_frame + 1
+                html = html + "<section class=\"gno-frame\">\n"
+                if ftitle != "" {
+                    html = html + "<h3 class=\"gno-frame-title\">" + html_escape(ftitle) + "</h3>\n"
+                }
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if tln == "</gno-frame>" && in_frame > 0 {
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else {
+                in_frame = in_frame - 1
+                html = html + "</section>\n"
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(tln, "<gno-button") {
+            if in_foreign > 0 {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else {
+                bhref := md_extract_attr(tln, "href")
+                var blabel str = md_extract_attr(tln, "label")
+                if blabel == "" {
+                    gt := str_find(tln, ">")
+                    lt := str_find(tln, "</gno-button>")
+                    if gt >= 0 && lt > gt {
+                        blabel = str_slice(tln, gt + 1, lt)
+                    } else {
+                        blabel = "Action"
+                    }
+                }
+                if is_safe_href(bhref) {
+                    html = html + "<a class=\"btn btn-blue gno-button\" href=\"" + html_escape(bhref) + "\">" + html_escape(blabel) + "</a>\n"
+                } else {
+                    html = html + "<span class=\"gno-button-disabled\">" + html_escape(blabel) + "</span>\n"
+                }
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(tln, "<gno-icon") {
+            iname := md_extract_attr(tln, "name")
+            html = html + "<span class=\"gno-icon\" data-icon=\"" + html_escape(iname) + "\"></span>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+
         // Safe <details> / <summary>...</summary> / </details>
-        if ln == "<details>" {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if tln == "<details>" {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "<details>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
-        if ln == "</details>" {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if tln == "</details>" {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "</details>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
-        if md_has_prefix(ln, "<summary>") && len(ln) >= 19 && str_slice(ln, len(ln) - 10, len(ln)) == "</summary>" {
-            inner_s := str_slice(ln, 9, len(ln) - 10)
+        if md_has_prefix(tln, "<summary>") && len(tln) >= 19 && str_slice(tln, len(tln) - 10, len(tln)) == "</summary>" {
+            inner_s := str_slice(tln, 9, len(tln) - 10)
             html = html + "<summary>" + render_inline(inner_s) + "</summary>\n"
             if end == n { break }
             pos = end + 1
@@ -467,10 +829,10 @@ func render_markdown(md str) RenderResult {
         }
 
         // Gno-flavored <gno-columns> / </gno-columns>
-        if ln == "<gno-columns>" && md_nest_depth_ok(depth + 1) {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if tln == "<gno-columns>" && md_nest_depth_ok(depth + 1) {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             depth = depth + 1
             html = html + "<div class=\"gno-columns\"><div class=\"gno-col\">\n"
@@ -478,20 +840,20 @@ func render_markdown(md str) RenderResult {
             pos = end + 1
             continue
         }
-        if ln == "|||" && depth > 0 {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if tln == "|||" && depth > 0 {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "</div><div class=\"gno-col\">\n"
             if end == n { break }
             pos = end + 1
             continue
         }
-        if ln == "</gno-columns>" && depth > 0 {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if tln == "</gno-columns>" && depth > 0 {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             depth = depth - 1
             html = html + "</div></div>\n"
@@ -502,15 +864,15 @@ func render_markdown(md str) RenderResult {
 
         // Headings # .. ######
         var h_lvl i64 = 0
-        for h_lvl < len(ln) && h_lvl < 6 && str_byte(ln, h_lvl) == 35 {
+        for h_lvl < len(trimmed) && h_lvl < 6 && str_byte(trimmed, h_lvl) == 35 {
             h_lvl++
         }
-        if h_lvl > 0 && h_lvl < len(ln) && str_byte(ln, h_lvl) == 32 && md_heading_level_valid(h_lvl) {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if h_lvl > 0 && h_lvl < len(trimmed) && str_byte(trimmed, h_lvl) == 32 && md_heading_level_valid(h_lvl) {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
-            title := str_slice(ln, h_lvl + 1, len(ln))
+            title := str_slice(trimmed, h_lvl + 1, len(trimmed))
             slug := slugify_heading(title)
             push(mut toc, TocEntry{level: h_lvl, id: slug, title: title})
             tag := "h" + i64_to_str(h_lvl)
@@ -521,10 +883,10 @@ func render_markdown(md str) RenderResult {
         }
 
         // Horizontal rule
-        if ln == "---" || ln == "***" {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if tln == "---" || tln == "***" {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "<hr />\n"
             if end == n { break }
@@ -533,92 +895,111 @@ func render_markdown(md str) RenderResult {
         }
 
         // All 5 GitHub/GnoMD Alerts & Blockquotes
-        if md_has_prefix(ln, "> [!NOTE]") {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if md_has_prefix(trimmed, "> [!NOTE]") {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "<div class=\"gno-alert gno-alert-note\"><strong>Note</strong></div>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
-        if md_has_prefix(ln, "> [!TIP]") {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if md_has_prefix(trimmed, "> [!TIP]") {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "<div class=\"gno-alert gno-alert-tip\"><strong>Tip</strong></div>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
-        if md_has_prefix(ln, "> [!IMPORTANT]") {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if md_has_prefix(trimmed, "> [!IMPORTANT]") {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "<div class=\"gno-alert gno-alert-important\"><strong>Important</strong></div>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
-        if md_has_prefix(ln, "> [!WARNING]") {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if md_has_prefix(trimmed, "> [!WARNING]") {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "<div class=\"gno-alert gno-alert-warning\"><strong>Warning</strong></div>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
-        if md_has_prefix(ln, "> [!CAUTION]") {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if md_has_prefix(trimmed, "> [!CAUTION]") {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
             html = html + "<div class=\"gno-alert gno-alert-caution\"><strong>Caution</strong></div>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
-        if md_has_prefix(ln, "> ") {
-            if in_list {
-                html = html + "</ul>\n"
-                in_list = false
+        if md_has_prefix(trimmed, "> ") {
+            if list_kind != 0 {
+                html = html + close_list_tag(list_kind)
+                list_kind = 0
             }
-            html = html + "<blockquote>" + render_inline(str_slice(ln, 2, len(ln))) + "</blockquote>\n"
+            html = html + "<blockquote>" + render_inline(str_slice(trimmed, 2, len(trimmed))) + "</blockquote>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
 
-        // Unordered list items
-        if md_has_prefix(ln, "- ") || md_has_prefix(ln, "* ") {
-            if !in_list {
+        // Unordered list items (including GFM task lists & nested indentation)
+        if md_has_prefix(trimmed, "- ") || md_has_prefix(trimmed, "* ") {
+            if list_kind != 1 {
+                if list_kind != 0 { html = html + close_list_tag(list_kind) }
                 html = html + "<ul>\n"
-                in_list = true
+                list_kind = 1
             }
-            html = html + "<li>" + render_inline(str_slice(ln, 2, len(ln))) + "</li>\n"
+            var li_cls str = ""
+            if indent >= 2 { li_cls = " class=\"gno-nested-li\"" }
+            html = html + "<li" + li_cls + ">" + render_list_item_body(str_slice(trimmed, 2, len(trimmed))) + "</li>\n"
             if end == n { break }
             pos = end + 1
             continue
         }
 
-        if in_list {
-            html = html + "</ul>\n"
-            in_list = false
+        // Ordered list items (1. item, 2. item, ...)
+        is_ol, ol_body := md_is_ordered_list_line(trimmed)
+        if is_ol {
+            if list_kind != 2 {
+                if list_kind != 0 { html = html + close_list_tag(list_kind) }
+                html = html + "<ol>\n"
+                list_kind = 2
+            }
+            var li_cls str = ""
+            if indent >= 2 { li_cls = " class=\"gno-nested-li\"" }
+            html = html + "<li" + li_cls + ">" + render_list_item_body(ol_body) + "</li>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
         }
 
-        if len(ln) > 0 {
+        if list_kind != 0 {
+            html = html + close_list_tag(list_kind)
+            list_kind = 0
+        }
+
+        if len(tln) > 0 {
             if desc == "" {
-                desc = ln
+                desc = tln
                 if len(desc) > 160 {
                     desc = str_slice(desc, 0, 160)
                 }
             }
-            html = html + "<p>" + render_inline(ln) + "</p>\n"
+            html = html + "<p>" + render_inline(trimmed) + "</p>\n"
         }
 
         if end == n {
@@ -630,12 +1011,26 @@ func render_markdown(md str) RenderResult {
     if in_code {
         html = html + "</code></pre>\n"
     }
-    if in_list {
-        html = html + "</ul>\n"
+    if list_kind != 0 {
+        html = html + close_list_tag(list_kind)
     }
     if in_table {
         if table_has_body { html = html + "</tbody>" }
         html = html + "</table>\n"
+    }
+    if in_select {
+        html = html + "</select></label></div>\n"
+    }
+    if in_form {
+        html = html + "</form>\n"
+    }
+    for in_frame > 0 {
+        html = html + "</section>\n"
+        in_frame = in_frame - 1
+    }
+    for in_foreign > 0 {
+        html = html + "</div>\n"
+        in_foreign = in_foreign - 1
     }
     return RenderResult{html: html, toc: toc, description: desc}
 }

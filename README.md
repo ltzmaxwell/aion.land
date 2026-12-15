@@ -6,11 +6,11 @@ A pure, zero-GC, capability-isolated, formally verified implementation of the **
 
 ## Why `aion.land`?
 
-1. **Real-World Verification of the Aion Language** — Proves [Aion](https://github.com/ltzmaxwell/aion) at full L1 systems scale: zero-GC memory safety (`0 leaks`), strict capability isolation (`caps strict`), borrow/aliasing discipline, and compositional SMT proofs (`status=proven unknown=0`) across VM, crypto, IAVL+, BFT2, RPC, WebSocket, and web rendering.
-2. **Extra Engineering & Security Gains** — ~12 MB RSS native validator binaries with zero GC pauses, compile-time SMT-proved safety kernels, on-chain `gnoprove` contract verification on `MsgAddPackage`, deterministic BFT2 chaos simulation + auto-shrinking, and a native verifiable AI fraud-proof precompile.
-3. **Independent Second-Client Testbed for `gno.land`** — Wire-compatible with unmodified upstream Go `gnokey` (secp256k1, Amino `SignDoc`, JSON-RPC 2.0, `/websocket`, `.app/simulate`, `/tm.Event`) and executes unmodified upstream `examples/gno.land` packages (`r/demo/counter`, `p/nt/ownable/v0`, `p/nt/avl/v0`), enabling differential testing and fast 4-node local experimentation.
+1. **Real-World Verification of the Aion Language** — Proves [Aion](https://github.com/ltzmaxwell/aion) at full L1 systems scale: zero-GC memory safety (`0 leaks`), strict capability isolation (`caps strict` on 37/41 package modules), borrow/aliasing discipline, and **1,687 compositional SMT proof obligations** (`status=proven unknown=0`) across 43 certified packages.
+2. **Concrete Language-Level Gains (Backed by Upstream `gnolang/gno` History)** — Eliminates recurring Go-host bug classes by construction: canonical sorted `Map[K, V]` (`gnolang/gno#4580` map-order divergence impossible in host code), default trapping integer math + SMT proofs (`#6504`/`#6164`/`#6034`/`#6176`), transitive `caps strict` banning ambient clock/RNG/I/O, CoW + `mut` exclusivity (`#6011`/`#5431`), zero-GC native binaries (6.1 MB `gnoland` / 997 KB `gnokey`, 2.6–7.7 MB RSS), on-chain `gnoprove` contract verification, and deterministic BFT2 chaos shrinking.
+3. **Independent Second-Client Testbed for `gno.land`** — Passes bidirectional Go ↔ Pure-Aion differential testing (`scripts/diff_testbed.sh`), live encrypted TCP P2P interop (`scripts/mixed_p2p_test.sh`: X25519/ChaCha20-Poly1305/Ed25519 + `MempoolReactor` tx mined by real Go `gnoland`), and deploys/executes/renders **52/52 unmodified upstream production packages & realms** (`boards2/v0`, `wugnot`, `coins`, `blog`, `events`, `home`, `gov/dao/*/v0`, `grc20reg/v0`, `sys/users`).
 
-See [`docs/WHY_AION_LAND.md`](docs/WHY_AION_LAND.md) for the full rationale and design overview.
+See [`docs/WHY_AION_LAND.md`](docs/WHY_AION_LAND.md) for the rationale and [`docs/LANGUAGE_GAINS.md`](docs/LANGUAGE_GAINS.md) for the primary-source audit of upstream `gnolang/gno` bugs vs. Aion's guarantees (including honest caveats and remaining 1:1 differences).
 
 ## Components
 

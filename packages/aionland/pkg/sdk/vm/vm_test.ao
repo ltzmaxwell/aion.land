@@ -226,3 +226,48 @@ func test_vm_inert_enable_and_reject_refund() {
     bal_after := std.coins_amount_of(sdk.bank_get_coins(ctx_bal_after, alice), ugnot.DENOM)
     assert(bal_after == bal_before)
 }
+
+// Regression test mirroring upstream gnolang/gno#4580 (TestVMKeeper_RealmDiffIterationDeterminism):
+// In Go, iterating realmDiffs (map[string]int64) required manual slices.SortFunc to prevent
+// non-deterministic deposit errors across validators. In Aion (SPEC.md §2.2), Map[K, V] is
+// canonically sorted by language spec, so map_keys yields identical sorted order regardless
+// of insertion order without any manual sort.
+func test_aion_canonical_map_determinism_issue_4580() {
+    var realms []str = make([]str, 0)
+    push(mut realms, "gno.land/r/test/realm_aaa")
+    push(mut realms, "gno.land/r/test/realm_zzz")
+    push(mut realms, "gno.land/r/test/realm_mmm")
+    push(mut realms, "gno.land/r/test/realm_001")
+    push(mut realms, "gno.land/r/test/realm_999")
+    push(mut realms, "gno.land/r/test/realm_abc")
+    push(mut realms, "gno.land/r/test/realm_xyz")
+    push(mut realms, "gno.land/r/test/realm_123")
+    push(mut realms, "gno.land/r/test/realm_789")
+    push(mut realms, "gno.land/r/test/realm_def")
+
+    var m_fwd Map[str, i64] = make(Map[str, i64])
+    var i i64 = 0
+    for i < len(realms) {
+        map_set(mut m_fwd, realms[i], (i + 1) * 100)
+        i++
+    }
+
+    var m_rev Map[str, i64] = make(Map[str, i64])
+    var j i64 = len(realms) - 1
+    for j >= 0 {
+        map_set(mut m_rev, realms[j], (j + 1) * 100)
+        j = j - 1
+    }
+
+    kf := map_keys(m_fwd)
+    kr := map_keys(m_rev)
+    assert(len(kf) == 10 && len(kr) == 10)
+    assert(kf[0] == "gno.land/r/test/realm_001")
+    assert(kf[9] == "gno.land/r/test/realm_zzz")
+    var k i64 = 0
+    for k < len(kf) {
+        assert(kf[k] == kr[k])
+        assert(map_get(m_fwd, kf[k]) == map_get(m_rev, kr[k]))
+        k++
+    }
+}

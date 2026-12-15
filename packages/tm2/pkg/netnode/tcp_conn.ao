@@ -201,8 +201,10 @@ func tcp_secret_read_chunk(fd i64, mut sc Ref[SecretConnection]) ([]u8, str) {
     return plain, oerr
 }
 
-// Exchanges exact upstream Amino-sized NodeInfo over an established SecretConnection!
-func tcp_exchange_node_info(fd i64, mut sc Ref[SecretConnection], local_ni NodeInfo) (NodeInfo, str) {
+// Exchanges exact upstream Amino-sized NodeInfo over an established SecretConnection,
+// reading via the stream buffer so multi-chunk NodeInfo AND coalesced trailing MConnection
+// packets in the peer's initial TCP burst are preserved intact in `rx_buf`.
+func tcp_exchange_node_info_stream(fd i64, mut sc Ref[SecretConnection], local_ni NodeInfo, mut rx_buf []u8) (NodeInfo, str) {
     empty := NodeInfo{
         net_address: NetAddress{id: "", ip: "", port: 0},
         network: "", software: "", version: "",
@@ -213,7 +215,7 @@ func tcp_exchange_node_info(fd i64, mut sc Ref[SecretConnection], local_ni NodeI
     if werr != "" {
         return empty, "send NodeInfo failed: " + werr
     }
-    rem_wire, rerr := tcp_secret_read_chunk(fd, mut sc)
+    rem_wire, rerr := tcp_mconn_read_raw_packet(fd, mut sc, mut rx_buf)
     if rerr != "" {
         return empty, "recv NodeInfo failed: " + rerr
     }
@@ -222,6 +224,12 @@ func tcp_exchange_node_info(fd i64, mut sc Ref[SecretConnection], local_ni NodeI
         return empty, "decode NodeInfo failed: " + derr
     }
     return rem_ni, ""
+}
+
+// Exchanges exact upstream Amino-sized NodeInfo over an established SecretConnection!
+func tcp_exchange_node_info(fd i64, mut sc Ref[SecretConnection], local_ni NodeInfo) (NodeInfo, str) {
+    var rx_buf []u8 = make([]u8, 0)
+    return tcp_exchange_node_info_stream(fd, mut sc, local_ni, mut rx_buf)
 }
 
 func tcp_mconn_send_ping(fd i64, mut sc Ref[SecretConnection]) str {

@@ -164,14 +164,83 @@ func build_jsonrpc_body(id str, method str, params_json str) str {
     return "{\"jsonrpc\":\"2.0\",\"id\":\"" + vm.vm_json_escape(id) + "\",\"method\":\"" + vm.vm_json_escape(method) + "\",\"params\":" + params_json + "}"
 }
 
+func client_http_post_jsonrpc(host str, port i64, body str) (i64, str) {
+    fd := tcp_connect(host, port)
+    if fd < 0 {
+        return 0, "cannot connect to remote RPC " + host + ":" + i64_to_str(port)
+    }
+    _ = tcp_set_timeout(fd, 15000)
+    req := "POST / HTTP/1.1\r\nHost: " + host + ":" + i64_to_str(port) +
+        "\r\nContent-Type: application/json\r\nContent-Length: " + i64_to_str(len(body)) +
+        "\r\nConnection: close\r\n\r\n" + body
+    _ = tcp_write(fd, req)
+    var raw str = ""
+    var tries i64 = 0
+    for tries < 64 {
+        chunk := tcp_read(fd, 262144)
+        if len(chunk) == 0 { break }
+        raw = raw + chunk
+        tries++
+    }
+    _ = tcp_close(fd)
+    if len(raw) < 12 {
+        return 0, "empty HTTP response from remote RPC"
+    }
+    code := str_to_i64(str_slice(raw, 9, 12))
+    sep := str_find(raw, "\r\n\r\n")
+    if sep >= 0 {
+        return code, str_slice(raw, sep + 4, len(raw))
+    }
+    return code, raw
+}
+
+func client_remote_abci_query(host str, port i64, path str, data []u8) (ResponseQuery, str) {
+    empty := ResponseQuery{base: abci.response_err(1, "remote query failed"), key: data, value: make([]u8, 0), height: 0, proof_ok: false}
+    data_hex := gnoland.bytes_to_hex(data)
+    params_js := "{\"path\":\"" + vm.vm_json_escape(path) + "\",\"data\":\"" + data_hex + "\",\"height\":\"0\",\"prove\":false}"
+    code, body := client_http_post_jsonrpc(host, port, build_jsonrpc_body("q", "abci_query", params_js))
+    if code != 200 {
+        return empty, "remote abci_query HTTP " + i64_to_str(code) + ": " + body
+    }
+    if str_find(body, "\"error\":{") >= 0 || str_find(body, "\"error\": {") >= 0 {
+        return empty, "remote abci_query RPC error: " + body
+    }
+    if str_find(body, "\"Error\":{") >= 0 || str_find(body, "\"Error\": {") >= 0 {
+        var lmsg str = parse_json_str_field(body, "Log")
+        if lmsg == "" { lmsg = body }
+        return ResponseQuery{base: abci.response_err(2, lmsg), key: data, value: make([]u8, 0), height: 0, proof_ok: false}, lmsg
+    }
+    // Support both upstream Amino `Data` (base64) and Tendermint `value` (base64)
+    var val_b64 str = parse_json_str_field(body, "Data")
+    if val_b64 == "" {
+        val_b64 = parse_json_str_field(body, "value")
+    }
+    var val_bz []u8 = make([]u8, 0)
+    if len(val_b64) > 0 {
+        val_bz = gnoland.gnoland_decode_base64(val_b64)
+    }
+    var h i64 = parse_json_i64_field(body, "Height")
+    if h == 0 { h = parse_json_i64_field(body, "height") }
+    return ResponseQuery{
+        base: abci.response_ok(val_bz),
+        key: data,
+        value: val_bz,
+        height: h,
+        proof_ok: false,
+    }, ""
+}
+
 // =========================================================================
 // 3. Client Queries (1:1 client_queries.go)
 // =========================================================================
 
 func client_abci_query(mut cli Ref[GnoClient], path str, data []u8) (ResponseQuery, str) {
     empty := ResponseQuery{base: abci.response_err(1, "query failed"), key: data, value: make([]u8, 0), height: 0, proof_ok: false}
-    if is_nil(cli) || is_nil(cli.node) {
-        return empty, "client has no connected in-memory node"
+    if is_nil(cli) {
+        return empty, "nil client"
+    }
+    if is_nil(cli.node) {
+        return client_remote_abci_query(cli.rpc_host, cli.rpc_port, path, data)
     }
     var app Ref[GnoLandApp] = cli.node.app
     resp := gnoland.gnoland_query(mut app, RequestQuery{path: path, data: data, height: 0, prove: false})
@@ -326,15 +395,27 @@ func client_qinertpaths(mut cli Ref[GnoClient], prefix str) (str, str) {
 }
 
 func client_latest_height(cli Ref[GnoClient]) i64 {
-    if is_nil(cli) || is_nil(cli.node) {
+    if is_nil(cli) {
         return 0
+    }
+    if is_nil(cli.node) {
+        code, body := client_http_post_jsonrpc(cli.rpc_host, cli.rpc_port, build_jsonrpc_body("st", "status", "{}"))
+        if code != 200 { return 0 }
+        return parse_json_i64_field(body, "latest_block_height")
     }
     return gnoland.gnoland_node_height(cli.node)
 }
 
 func client_status(mut cli Ref[GnoClient]) (str, str) {
-    if is_nil(cli) || is_nil(cli.node) {
-        return "", "no connected node"
+    if is_nil(cli) {
+        return "", "nil client"
+    }
+    if is_nil(cli.node) {
+        code, body := client_http_post_jsonrpc(cli.rpc_host, cli.rpc_port, build_jsonrpc_body("status", "status", "{}"))
+        if code != 200 {
+            return "", "remote status failed HTTP " + i64_to_str(code) + ": " + body
+        }
+        return body, ""
     }
     var nd Ref[GnoLandNode] = cli.node
     resp := gnoland.gnoland_rpc_dispatch(mut nd, RPCRequest{
@@ -359,8 +440,8 @@ func client_sign_and_broadcast_msgs(mut cli Ref[GnoClient], cfg BaseTxCfg, msgs 
         height: 0,
         err: "failed",
     }
-    if is_nil(cli) || !cli.has_sign || is_nil(cli.node) {
-        return empty_res, "client missing signer or node"
+    if is_nil(cli) || !cli.has_sign {
+        return empty_res, "client missing signer"
     }
     if !client_gas_wanted_valid(cfg.gas_wanted) {
         return empty_res, "invalid gas_wanted"
@@ -382,6 +463,40 @@ func client_sign_and_broadcast_msgs(mut cli Ref[GnoClient], cfg BaseTxCfg, msgs 
     }
     fee := Fee{gas_wanted: cfg.gas_wanted, gas_fee: cfg.gas_fee}
     raw_tx := gnoland.build_signed_tx(cli.signer.priv_key, cli.signer.chain_id, acc_num, seq, msgs, fee, cfg.memo)
+
+    if is_nil(cli.node) {
+        tx_b64 := gnoland.gnoland_encode_base64(raw_tx)
+        params_js := "{\"tx\":\"" + tx_b64 + "\"}"
+        code, body := client_http_post_jsonrpc(cli.rpc_host, cli.rpc_port, build_jsonrpc_body("btx", "broadcast_tx_commit", params_js))
+        if code != 200 {
+            return empty_res, "remote broadcast_tx_commit HTTP " + i64_to_str(code) + ": " + body
+        }
+        if str_find(body, "\"error\":{") >= 0 || str_find(body, "\"error\": {") >= 0 {
+            return empty_res, "remote broadcast_tx_commit RPC error: " + body
+        }
+        h := parse_json_i64_field(body, "height")
+        if str_find(body, "\"Error\":{") >= 0 || str_find(body, "\"Error\": {") >= 0 {
+            var lmsg str = parse_json_str_field(body, "Log")
+            if lmsg == "" { lmsg = body }
+            return BroadcastCommitResult{
+                check_tx: ResponseCheckTx{base: abci.response_ok(make([]u8, 0)), gas_wanted: cfg.gas_wanted, gas_used: 0},
+                deliver_tx: ResponseDeliverTx{base: abci.response_err(1, lmsg), gas_wanted: cfg.gas_wanted, gas_used: 0},
+                height: h,
+                err: lmsg,
+            }, lmsg
+        }
+        var ddata []u8 = make([]u8, 0)
+        db64 := parse_json_str_field(body, "Data")
+        if len(db64) > 0 {
+            ddata = gnoland.gnoland_decode_base64(db64)
+        }
+        return BroadcastCommitResult{
+            check_tx: ResponseCheckTx{base: abci.response_ok(make([]u8, 0)), gas_wanted: cfg.gas_wanted, gas_used: 0},
+            deliver_tx: ResponseDeliverTx{base: abci.response_ok(ddata), gas_wanted: cfg.gas_wanted, gas_used: 0},
+            height: h,
+            err: "",
+        }, ""
+    }
 
     var nd Ref[GnoLandNode] = cli.node
     ts := cli.next_ts

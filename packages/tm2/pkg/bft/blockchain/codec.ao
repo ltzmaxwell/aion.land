@@ -89,6 +89,14 @@ func decode_bc_height_val(val []u8) (i64, str) {
             if e != "" { return 0, e }
             height = v
             off = off + n
+        } else if tp == amino.TYP3_VARINT {
+            _, n, e := amino.decode_uvarint_at(val, off)
+            if e != "" { return 0, e }
+            off = off + n
+        } else if tp == amino.TYP3_BYTE_LENGTH {
+            _, n, e := amino.decode_byte_slice_at(val, off)
+            if e != "" { return 0, e }
+            off = off + n
         } else {
             return 0, "unexpected field in blockchain height message"
         }

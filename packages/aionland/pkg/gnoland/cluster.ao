@@ -4,6 +4,7 @@ import "../../../tm2/pkg/bft/abci"
 import "../../../tm2/pkg/bft/blockstore"
 import "../../../tm2/pkg/bft/consensus"
 import "../../../tm2/pkg/bft/mempool"
+import "../../../tm2/pkg/bft/privval"
 import "../../../tm2/pkg/bft/rpc"
 import "../../../tm2/pkg/bft/state"
 import "../../../tm2/pkg/bft/types"
@@ -864,4 +865,124 @@ func gnoland_bft_restore_from_disk_store(mut nd Ref[GnoLandNode], dbs_bs Ref[Blo
     var env_ref Ref[Environment] = nd.rpc_env
     env_ref.state = st
     return tip_h, tx_replayed, ""
+}
+
+// =========================================================================
+// 5. Async BFT2 Polka-Unlock (ProposalPOL / prevote-nil / precommit-nil) & EvidencePool
+// =========================================================================
+
+// Records an observed vote in the node's EvidencePool and detects equivocation
+// (two conflicting BlockIDs signed by the same validator at identical Height/Round/Type).
+func gnoland_bft_record_vote_evidence(mut nd Ref[GnoLandNode], v Vote) (bool, GnoEvidenceRecord) {
+    empty := GnoEvidenceRecord{
+        height: 0, round: 0, vote_type: 0, validator_addr: "",
+        block_hash_a: "", block_hash_b: "", ts_sec: 0,
+    }
+    if is_nil(nd) { return false, empty }
+    vaddr := crypto.address_to_bech32(v.validator_address)
+    key := i64_to_str(v.height) + ":" + i64_to_str(v.round) + ":" + i64_to_str(v.vote_type) + ":" + vaddr
+    var bh str = bytes_to_hex(v.block_id.hash)
+    if bh == "" { bh = "nil" }
+    if map_has(nd.seen_votes, key) {
+        prev_bh := map_get(nd.seen_votes, key)
+        if prev_bh != bh {
+            ev := GnoEvidenceRecord{
+                height: v.height,
+                round: v.round,
+                vote_type: v.vote_type,
+                validator_addr: vaddr,
+                block_hash_a: prev_bh,
+                block_hash_b: bh,
+                ts_sec: v.timestamp_sec,
+            }
+            push(mut nd.evidence_pool, ev)
+            return true, ev
+        }
+        return false, empty
+    }
+    map_set(mut nd.seen_votes, key, bh)
+    return false, empty
+}
+
+func gnoland_bft_pending_evidence(nd Ref[GnoLandNode]) []GnoEvidenceRecord {
+    if is_nil(nd) { return make([]GnoEvidenceRecord, 0) }
+    return nd.evidence_pool
+}
+
+func gnoland_bft_drain_evidence(mut nd Ref[GnoLandNode]) []GnoEvidenceRecord {
+    if is_nil(nd) { return make([]GnoEvidenceRecord, 0) }
+    out := nd.evidence_pool
+    nd.evidence_pool = make([]GnoEvidenceRecord, 0)
+    return out
+}
+
+// Signs a prevote-nil (VOTE_TYPE_PREVOTE) or precommit-nil (VOTE_TYPE_PRECOMMIT) for `round`
+// via FilePV (enforcing monotonic anti-double-sign H/R/S state).
+func gnoland_bft_sign_nil_vote(mut nd Ref[GnoLandNode], round i64, vote_type i64, ts_sec i64) (str, str) {
+    if is_nil(nd) { return "", "nil node" }
+    var cs Ref[ConsensusState] = nd.cs
+    var v Vote = Vote{
+        vote_type: vote_type,
+        height: cs.height,
+        round: round,
+        block_id: types.zero_block_id(),
+        timestamp_sec: ts_sec,
+        validator_address: crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(nd.val_pv)),
+        validator_index: 0,
+        signature: make([]u8, 0),
+    }
+    // Locate validator index in current set
+    my_b32 := crypto.address_to_bech32(v.validator_address)
+    var vi i64 = 0
+    for vi < len(cs.state.validators.validators) {
+        if crypto.address_to_bech32(cs.state.validators.validators[vi].address) == my_b32 {
+            v.validator_index = vi
+            break
+        }
+        vi++
+    }
+    var fpv Ref[FilePV] = cs.priv_val
+    signed_v, serr := privval.privval_sign_vote(mut fpv, cs.state.chain_id, v)
+    if serr != "" {
+        return "", "sign nil vote failed: " + serr
+    }
+    _, _, _ = consensus.cs_add_vote(mut cs, signed_v)
+    _, _ = gnoland_bft_record_vote_evidence(mut nd, signed_v)
+    return encode_vote_wire(signed_v), ""
+}
+
+// Polka-unlock (ProposalPOL): if a >2/3 prevote polka exists at `pol_round > cs.locked_round`
+// (whether for a different block or nil), safely unlocks `cs.locked_round` via the formally
+// verified `bft_lock_safety_can_prevote` predicate!
+func gnoland_bft_polka_unlock(mut nd Ref[GnoLandNode], pol_round i64, prevotes_wire str) (bool, str) {
+    if is_nil(nd) { return false, "nil node" }
+    pvs, derr := decode_votes_bundle(prevotes_wire)
+    if derr != "" { return false, derr }
+    var cs Ref[ConsensusState] = nd.cs
+    var i i64 = 0
+    for i < len(pvs) {
+        _, _ = gnoland_bft_record_vote_evidence(mut nd, pvs[i])
+        _, _, _ = consensus.cs_add_vote(mut cs, pvs[i])
+        i++
+    }
+    if pol_round < 0 { return false, "" }
+    var hvs Ref[HeightVoteSet] = cs.votes
+    pvs_set := consensus.hvs_prevotes(mut hvs, pol_round)
+    _, has_maj := types.vote_set_two_thirds_majority(pvs_set)
+    if !has_maj {
+        return false, "no >2/3 polka at pol_round"
+    }
+    if !cs.has_locked_block {
+        return false, ""
+    }
+    lr := cs.locked_round
+    if lr < -1 {
+        return false, ""
+    }
+    if consensus.bft_lock_safety_can_prevote(lr, pol_round, 0) {
+        cs.locked_round = -1
+        cs.has_locked_block = false
+        return true, ""
+    }
+    return false, ""
 }

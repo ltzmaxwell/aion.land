@@ -42,6 +42,16 @@ type CommittedBlockRecord struct {
     precommits_wire str
 }
 
+type GnoEvidenceRecord struct {
+    height         i64
+    round          i64
+    vote_type      i64
+    validator_addr str
+    block_hash_a   str
+    block_hash_b   str
+    ts_sec         i64
+}
+
 type GnoLandNode struct {
     chain_id         str
     moniker          str
@@ -60,6 +70,8 @@ type GnoLandNode struct {
     tx_res_idx       Map[str, i64]
     last_prop_wire   str
     committed_blocks []CommittedBlockRecord
+    seen_votes       Map[str, str]
+    evidence_pool    []GnoEvidenceRecord
 }
 
 // Constructs and initializes a complete GnoLandNode from GenesisDoc + GnoGenesisState.
@@ -114,6 +126,8 @@ func new_gnoland_node(
         tx_res_idx: make(Map[str, i64]),
         last_prop_wire: "",
         committed_blocks: make([]CommittedBlockRecord, 0),
+        seen_votes: make(Map[str, str]),
+        evidence_pool: make([]GnoEvidenceRecord, 0),
     }), rep, ""
 }
 

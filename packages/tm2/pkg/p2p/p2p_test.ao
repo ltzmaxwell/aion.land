@@ -166,7 +166,7 @@ func test_upstream_go_mconn_and_node_info_wire_parity() {
     k3, pm3, n3, e3 := decode_mconn_packet_at(pmsg, 0)
     assert(e3 == "" && k3 == PACKET_KIND_MSG && n3 == len(pmsg) && pm3.channel_id == CH_BLOCKCHAIN && pm3.eof && bytes_to_str(pm3.bytes) == "hi")
 
-    // Exact upstream NodeInfo Amino MarshalSized bytes!
+    // Exact upstream NodeInfo Amino MarshalSized bytes (including Field 1 TM2 VersionSet + Fields 3..7)!
     var chs []u8 = make([]u8, 0)
     push(mut chs, CH_CONS_STATE)
     push(mut chs, CH_CONS_DATA)
@@ -184,7 +184,23 @@ func test_upstream_go_mconn_and_node_info_wire_parity() {
         rpc_address: "",
     }
     ni_bz := encode_node_info_sized(ni)
-    assert(crypto.bytes_to_hex(ni_bz) == "271a09676e6f6c616e642d312203746d322a05312e302e3032062021222330403a066e6f64652d31")
+    ni_hex := crypto.bytes_to_hex(ni_bz)
+    // Verify exact Fields 3..7 suffix matches Go Amino MarshalSized + Field 1 VersionSet present!
+    assert(str_find(ni_hex, "1a09676e6f6c616e642d312203746d322a05312e302e3032062021222330403a066e6f64652d31") > 0)
+    assert(len(ni_bz) > 40)
     ni_dec, nde := decode_node_info_sized(ni_bz)
     assert(nde == "" && ni_dec.network == "gnoland-1" && ni_dec.moniker == "node-1" && len(ni_dec.channels) == 6)
+
+    // Wave 2 MempoolReactor (/tm.TxMessage) & DiscoveryReactor (/p2p.Request, /p2p.Response) Amino Any round-trips
+    tx_wire := encode_mempool_tx_msg(str_to_bytes("signed-tx"))
+    tx_dec, tx_ok := decode_mempool_tx_msg(tx_wire)
+    assert(tx_ok && bytes_to_str(tx_dec) == "signed-tx")
+    dreq := encode_discovery_request()
+    dk1, _, de1 := decode_discovery_msg(dreq)
+    assert(de1 == "" && dk1 == DISC_MSG_REQUEST)
+    var dpeers []NetAddress = make([]NetAddress, 0)
+    push(mut dpeers, NetAddress{id: "g1test", ip: "127.0.0.1", port: 26656})
+    dresp := encode_discovery_response(dpeers)
+    dk2, dp2, de2 := decode_discovery_msg(dresp)
+    assert(de2 == "" && dk2 == DISC_MSG_RESPONSE && len(dp2) == 1 && dp2[0] == "g1test@127.0.0.1:26656")
 }

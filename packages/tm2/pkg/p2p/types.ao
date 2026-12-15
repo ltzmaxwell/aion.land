@@ -33,6 +33,20 @@ const CH_CONS_DATA  u8 = 33 // 0x21
 const CH_CONS_VOTE  u8 = 34 // 0x22
 const CH_CONS_VBITS u8 = 35 // 0x23
 const CH_MEMPOOL    u8 = 48 // 0x30
+const CH_DISCOVERY  u8 = 80 // 0x50
+
+const TYPE_URL_MEMPOOL_TX    str = "/tm.TxMessage"
+const TYPE_URL_DISC_REQUEST  str = "/p2p.Request"
+const TYPE_URL_DISC_RESPONSE str = "/p2p.Response"
+
+const DISC_MSG_REQUEST  i64 = 1
+const DISC_MSG_RESPONSE i64 = 2
+
+type VersionInfo struct {
+    name     str
+    version  str
+    optional bool
+}
 
 type NodeKey struct {
     priv_key PrivKeyEd25519
@@ -292,9 +306,61 @@ func node_info_compatible(a NodeInfo, b NodeInfo) str {
     return ""
 }
 
+// Exact upstream TM2 VersionSet required for NodeInfo.CompatibleWith handshake!
+func default_tm2_version_set() []VersionInfo {
+    var vs []VersionInfo = make([]VersionInfo, 0)
+    push(mut vs, VersionInfo{name: "abci", version: "v1.0.0-rc.0", optional: false})
+    push(mut vs, VersionInfo{name: "app", version: "", optional: false})
+    push(mut vs, VersionInfo{name: "bft", version: "v1.0.0-rc.0", optional: false})
+    push(mut vs, VersionInfo{name: "blockchain", version: "v1.0.0-rc.0", optional: false})
+    push(mut vs, VersionInfo{name: "p2p", version: "v1.0.0-rc.0", optional: false})
+    return vs
+}
+
+func encode_version_info(vi VersionInfo) []u8 {
+    var buf []u8 = make([]u8, 0)
+    if len(vi.name) > 0 {
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, vi.name)
+    }
+    if len(vi.version) > 0 {
+        _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut buf, vi.version)
+    }
+    if vi.optional {
+        _ = amino.encode_field_key(mut buf, 3, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut buf, u64(1))
+    }
+    return buf
+}
+
+func parse_net_address_str(raw str) NetAddress {
+    at := str_find(raw, "@")
+    if at <= 0 {
+        return NetAddress{id: raw, ip: "", port: 0}
+    }
+    id_s := str_slice(raw, 0, at)
+    rest := str_slice(raw, at + 1, len(raw))
+    col := str_find(rest, ":")
+    if col <= 0 {
+        return NetAddress{id: id_s, ip: rest, port: 0}
+    }
+    ip_s := str_slice(rest, 0, col)
+    port_s := str_slice(rest, col + 1, len(rest))
+    return NetAddress{id: id_s, ip: ip_s, port: str_to_i64(port_s)}
+}
+
 // 1:1 upstream gnolang/gno/tm2/pkg/p2p/types NodeInfo Amino Proto3 encoding (field numbers 1..8).
 func encode_node_info(ni NodeInfo) []u8 {
     var buf []u8 = make([]u8, 0)
+    vs := default_tm2_version_set()
+    var vi i64 = 0
+    for vi < len(vs) {
+        vib := encode_version_info(vs[vi])
+        _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut buf, vib)
+        vi++
+    }
     if len(ni.net_address.id) > 0 && len(ni.net_address.ip) > 0 && ni.net_address.port > 0 {
         na_str := ni.net_address.id + "@" + ni.net_address.ip + ":" + i64_to_str(ni.net_address.port)
         _ = amino.encode_field_key(mut buf, 2, amino.TYP3_BYTE_LENGTH)
@@ -320,6 +386,15 @@ func encode_node_info(ni NodeInfo) []u8 {
         _ = amino.encode_field_key(mut buf, 7, amino.TYP3_BYTE_LENGTH)
         amino.encode_string(mut buf, ni.moniker)
     }
+    var other_buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut other_buf, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_string(mut other_buf, "off")
+    if len(ni.rpc_address) > 0 {
+        _ = amino.encode_field_key(mut other_buf, 2, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut other_buf, ni.rpc_address)
+    }
+    _ = amino.encode_field_key(mut buf, 8, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, other_buf)
     return buf
 }
 
@@ -341,7 +416,12 @@ func decode_node_info_sized(buf []u8) (NodeInfo, str) {
         fn, tp, hl, err := amino.decode_field_key_at(body, off)
         if err != "" { return empty, err }
         off = off + hl
-        if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+        if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            s, n, e := amino.decode_string_at(body, off)
+            if e != "" { return empty, e }
+            ni.net_address = parse_net_address_str(s)
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
             s, n, e := amino.decode_string_at(body, off)
             if e != "" { return empty, e }
             ni.network = s
@@ -366,6 +446,28 @@ func decode_node_info_sized(buf []u8) (NodeInfo, str) {
             if e != "" { return empty, e }
             ni.moniker = s
             off = off + n
+        } else if fn == 8 && tp == amino.TYP3_BYTE_LENGTH {
+            ob, n, e := amino.decode_byte_slice_at(body, off)
+            if e != "" { return empty, e }
+            var ooff i64 = 0
+            for ooff < len(ob) {
+                ofn, otp, ohl, oerr := amino.decode_field_key_at(ob, ooff)
+                if oerr != "" { break }
+                ooff = ooff + ohl
+                if ofn == 2 && otp == amino.TYP3_BYTE_LENGTH {
+                    rs, rn, re := amino.decode_string_at(ob, ooff)
+                    if re != "" { break }
+                    ni.rpc_address = rs
+                    ooff = ooff + rn
+                } else if otp == amino.TYP3_BYTE_LENGTH {
+                    _, rn, re := amino.decode_byte_slice_at(ob, ooff)
+                    if re != "" { break }
+                    ooff = ooff + rn
+                } else {
+                    break
+                }
+            }
+            off = off + n
         } else if tp == amino.TYP3_BYTE_LENGTH {
             _, n, e := amino.decode_byte_slice_at(body, off)
             if e != "" { return empty, e }
@@ -379,4 +481,92 @@ func decode_node_info_sized(buf []u8) (NodeInfo, str) {
         }
     }
     return ni, ""
+}
+
+// =========================================================================
+// 3. Upstream TM2 MempoolReactor (/tm.TxMessage) & DiscoveryReactor (/p2p.Request, /p2p.Response)
+// =========================================================================
+
+// Encodes exact upstream Amino Any /tm.TxMessage { 1: bytes tx } for CH_MEMPOOL (0x30).
+func encode_mempool_tx_msg(tx []u8) []u8 {
+    var val []u8 = make([]u8, 0)
+    if len(tx) > 0 {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut val, tx)
+    }
+    return amino.marshal_any(TYPE_URL_MEMPOOL_TX, val)
+}
+
+// Decodes upstream /tm.TxMessage Amino Any, returning (raw_tx, is_wrapped).
+func decode_mempool_tx_msg(buf []u8) ([]u8, bool) {
+    env, err := amino.unmarshal_any(buf, 0)
+    if err != "" || env.type_url != TYPE_URL_MEMPOOL_TX {
+        return buf, false
+    }
+    if len(env.value) == 0 {
+        return make([]u8, 0), true
+    }
+    fn, tp, hl, ferr := amino.decode_field_key_at(env.value, 0)
+    if ferr != "" || fn != 1 || tp != amino.TYP3_BYTE_LENGTH {
+        return buf, false
+    }
+    tx, _, terr := amino.decode_byte_slice_at(env.value, hl)
+    if terr != "" {
+        return buf, false
+    }
+    return tx, true
+}
+
+// Encodes upstream DiscoveryReactor /p2p.Request for CH_DISCOVERY (0x50).
+func encode_discovery_request() []u8 {
+    return amino.marshal_any(TYPE_URL_DISC_REQUEST, make([]u8, 0))
+}
+
+// Encodes upstream DiscoveryReactor /p2p.Response { 1: repeated string peers } for CH_DISCOVERY (0x50).
+func encode_discovery_response(peers []NetAddress) []u8 {
+    var val []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(peers) {
+        if len(peers[i].id) > 0 && len(peers[i].ip) > 0 && peers[i].port > 0 {
+            _ = amino.encode_field_key(mut val, 1, amino.TYP3_BYTE_LENGTH)
+            amino.encode_string(mut val, net_address_string(peers[i]))
+        }
+        i++
+    }
+    return amino.marshal_any(TYPE_URL_DISC_RESPONSE, val)
+}
+
+// Decodes upstream DiscoveryReactor message on CH_DISCOVERY (0x50).
+func decode_discovery_msg(buf []u8) (i64, []str, str) {
+    empty := make([]str, 0)
+    env, err := amino.unmarshal_any(buf, 0)
+    if err != "" {
+        return 0, empty, err
+    }
+    if env.type_url == TYPE_URL_DISC_REQUEST {
+        return DISC_MSG_REQUEST, empty, ""
+    }
+    if env.type_url == TYPE_URL_DISC_RESPONSE {
+        var peers []str = make([]str, 0)
+        var off i64 = 0
+        for off < len(env.value) {
+            fn, tp, hl, ferr := amino.decode_field_key_at(env.value, off)
+            if ferr != "" { return 0, empty, ferr }
+            off = off + hl
+            if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+                s, n, se := amino.decode_string_at(env.value, off)
+                if se != "" { return 0, empty, se }
+                push(mut peers, s)
+                off = off + n
+            } else if tp == amino.TYP3_BYTE_LENGTH {
+                _, n, se := amino.decode_byte_slice_at(env.value, off)
+                if se != "" { return 0, empty, se }
+                off = off + n
+            } else {
+                return 0, empty, "unexpected wire type in discovery.Response"
+            }
+        }
+        return DISC_MSG_RESPONSE, peers, ""
+    }
+    return 0, empty, "unknown discovery type_url: " + env.type_url
 }

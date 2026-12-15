@@ -143,12 +143,13 @@ func node_has_sync_commit_channel(ni NodeInfo) bool {
 
 func daemon_local_node_info(d Ref[LiveDaemon]) NodeInfo {
     var chs []u8 = make([]u8, 0)
+    push(mut chs, p2p.CH_BLOCKCHAIN)
     push(mut chs, p2p.CH_CONS_STATE)
     push(mut chs, p2p.CH_CONS_DATA)
     push(mut chs, p2p.CH_CONS_VOTE)
     push(mut chs, p2p.CH_CONS_VBITS)
     push(mut chs, p2p.CH_MEMPOOL)
-    push(mut chs, p2p.CH_BLOCKCHAIN)
+    push(mut chs, p2p.CH_DISCOVERY)
     push(mut chs, CH_SYNC_COMMIT)
     return NodeInfo{
         net_address: NetAddress{
@@ -742,11 +743,26 @@ func daemon_handle_p2p_msg(mut d Ref[LiveDaemon], m InboundP2PMsg, now i64) i64 
     }
 
     if m.ch_id == p2p.CH_MEMPOOL {
+        raw_tx, _ := p2p.decode_mempool_tx_msg(m.payload)
         var app Ref[BaseApp] = d.app
-        cres := sdk.baseapp_check_tx(mut app, RequestCheckTx{tx: m.payload, check_typ: 0})
+        cres := sdk.baseapp_check_tx(mut app, RequestCheckTx{tx: raw_tx, check_typ: 0})
         if cres.base.code == 0 {
             var mp Ref[CListMempool] = d.mp
-            _ = mempool.mp_check_tx(mut mp, m.payload, cres.gas_wanted)
+            _ = mempool.mp_check_tx(mut mp, raw_tx, cres.gas_wanted)
+        }
+        return 0
+    }
+
+    if m.ch_id == p2p.CH_DISCOVERY {
+        dkind, _, derr := p2p.decode_discovery_msg(m.payload)
+        if derr == "" && dkind == p2p.DISC_MSG_REQUEST {
+            var nas []NetAddress = make([]NetAddress, 0)
+            push(mut nas, NetAddress{
+                id: p2p.node_key_id(d.node_key),
+                ip: "127.0.0.1",
+                port: d.cfg.p2p_port,
+            })
+            daemon_send_to_peer(d.peers, m.peer_id, p2p.CH_DISCOVERY, p2p.encode_discovery_response(nas))
         }
         return 0
     }
@@ -1056,8 +1072,8 @@ func daemon_handle_rpc_job(mut d Ref[LiveDaemon], job HTTPRPCJob, now i64) i64 {
             _ = chan_try_send(job.reply_ch, rpc.rpc_response_to_json(sresp))
             return 0
         }
-        // Gossip tx over encrypted TCP CH_MEMPOOL to all peers!
-        daemon_broadcast(d.peers, p2p.CH_MEMPOOL, job.req.tx_bytes)
+        // Gossip tx over encrypted TCP CH_MEMPOOL wrapped in upstream /tm.TxMessage!
+        daemon_broadcast(d.peers, p2p.CH_MEMPOOL, p2p.encode_mempool_tx_msg(job.req.tx_bytes))
         var ws []CommitWaiter = d.waiters
         push(mut ws, CommitWaiter{
             tx_hash: sresp.tx_hash_hex,
@@ -1071,7 +1087,7 @@ func daemon_handle_rpc_job(mut d Ref[LiveDaemon], job HTTPRPCJob, now i64) i64 {
     var env Ref[Environment] = d.rpc_env
     resp := rpc.rpc_dispatch(mut env, job.req)
     if job.req.method == "broadcast_tx_sync" && !resp.has_error && resp.code == 0 {
-        daemon_broadcast(d.peers, p2p.CH_MEMPOOL, job.req.tx_bytes)
+        daemon_broadcast(d.peers, p2p.CH_MEMPOOL, p2p.encode_mempool_tx_msg(job.req.tx_bytes))
     }
     _ = chan_try_send(job.reply_ch, rpc.rpc_response_to_json(resp))
     return 0

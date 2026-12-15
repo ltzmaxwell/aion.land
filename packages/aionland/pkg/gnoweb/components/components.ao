@@ -107,6 +107,12 @@ func base_inline_css() str {
         "details{background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:.65rem .9rem;margin-top:.7rem}" +
         "summary{cursor:pointer;font-weight:700;font-size:.88rem;color:#334155}" +
         ".muted{color:#64748b;font-size:.86rem}" +
+        ".gno-foreign{border:1px dashed #cbd5e1;background:#f8fafc;border-radius:8px;padding:.75rem 1rem;margin:.65rem 0}" +
+        ".gno-form{background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:1rem;margin:.75rem 0}" +
+        ".gno-input,.gno-select,.gno-textarea{margin:.5rem 0}" +
+        ".gno-frame{border:1px solid #e2e8f0;border-radius:10px;padding:1rem;margin:.75rem 0;background:#fff}" +
+        ".gno-nested-li{margin-left:1.25rem}" +
+        ".tok-kw{color:#93c5fd;font-weight:700}.tok-str{color:#86efac}.tok-cmt{color:#94a3b8;font-style:italic}" +
         "footer{margin-top:2rem;padding-top:1rem;border-top:1px solid #e2e8f0;font-size:.84rem;color:#64748b}"
 }
 
@@ -114,7 +120,7 @@ func render_breadcrumb(path str) str {
     return "<div class=\"breadcrumb\"><a href=\"/\">home</a> &rsaquo; <span>" + markdown.html_escape(path) + "</span></div>"
 }
 
-func render_layout(meta PageMeta, body_html str) str {
+func render_layout_with_head(meta PageMeta, extra_head str, body_html str) str {
     var static_link str = ""
     if meta.has_static {
         static_link = "<link rel=\"stylesheet\" href=\"/static/css/style.css\" />"
@@ -126,6 +132,9 @@ func render_layout(meta PageMeta, body_html str) str {
     return "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\" />" +
         "<title>" + markdown.html_escape(meta.title) + " | " + markdown.html_escape(meta.domain) + "</title>" +
         "<meta name=\"description\" content=\"" + markdown.html_escape(meta.description) + "\" />" +
+        "<meta name=\"gnoconnect:chain-id\" content=\"" + markdown.html_escape(meta.chain_id) + "\" />" +
+        "<meta name=\"adena:network\" content=\"" + markdown.html_escape(meta.chain_id) + "\" />" +
+        extra_head +
         "<style>" + base_inline_css() + "</style>" + static_link +
         "</head>\n<body>\n" +
         "<header><div><strong><a href=\"/\">" + markdown.html_escape(meta.domain) + "</a></strong> " + badge + "</div>" +
@@ -133,6 +142,10 @@ func render_layout(meta PageMeta, body_html str) str {
         render_breadcrumb(meta.path) + "\n<main>\n" + body_html + "\n</main>\n" +
         "<footer>chain=" + markdown.html_escape(meta.chain_id) + " &middot; powered by pure-Aion aion.land &middot; Built on <a href=\"https://gno.land\" rel=\"noopener noreferrer\">gno.land</a></footer>\n" +
         "</body>\n</html>\n"
+}
+
+func render_layout(meta PageMeta, body_html str) str {
+    return render_layout_with_head(meta, "", body_html)
 }
 
 // =========================================================================
@@ -196,13 +209,123 @@ func render_view_source(meta PageMeta, pkg_path str, files []SourceFileView, act
     return render_layout(meta, list_html + body_html)
 }
 
-func render_view_action(meta PageMeta, pkg_path str, funcs_json str) str {
-    cli_cmd := "gnokey maketx call -pkgpath " + pkg_path + " -func <FuncName> -gas-fee 1000000ugnot -gas-wanted 2000000 -broadcast -chainid " + meta.chain_id + " <key>"
+func comp_hex_nib(b i64) i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+func comp_url_decode(s str) str {
+    var bz []u8 = make([]u8, 0)
+    n := len(s)
+    var i i64 = 0
+    for i < n {
+        b := str_byte(s, i)
+        if b == 43 {
+            push(mut bz, u8(32))
+            i++
+        } else if b == 37 && i + 2 < n {
+            hi := comp_hex_nib(str_byte(s, i + 1))
+            lo := comp_hex_nib(str_byte(s, i + 2))
+            if hi >= 0 && lo >= 0 {
+                push(mut bz, u8(hi * 16 + lo))
+                i = i + 3
+            } else {
+                push(mut bz, u8(b))
+                i++
+            }
+        } else {
+            push(mut bz, u8(b))
+            i++
+        }
+    }
+    return bytes_to_str(bz)
+}
+
+func render_view_action_prefilled(meta PageMeta, pkg_path str, funcs_json str, raw_query str, dev_mode bool) str {
+    var fn_name str = ""
+    var arg_keys []str = make([]str, 0)
+    var arg_vals []str = make([]str, 0)
+    var send_val str = ""
+    if raw_query != "" {
+        n := len(raw_query)
+        var pos i64 = 0
+        for pos <= n {
+            var end i64 = pos
+            for end < n && str_byte(raw_query, end) != 38 { end++ }
+            pair := str_slice(raw_query, pos, end)
+            eq := str_find(pair, "=")
+            if eq > 0 {
+                k := comp_url_decode(str_slice(pair, 0, eq))
+                v := comp_url_decode(str_slice(pair, eq + 1, len(pair)))
+                if k == "func" {
+                    fn_name = v
+                } else if k == ".send" || k == "send" {
+                    send_val = v
+                } else if k != "file" && k != ".pkgpath" {
+                    push(mut arg_keys, k)
+                    push(mut arg_vals, v)
+                }
+            }
+            if end == n { break }
+            pos = end + 1
+        }
+    }
+    var disp_fn str = fn_name
+    if disp_fn == "" { disp_fn = "<FuncName>" }
+    var args_cli str = ""
+    var args_csv str = ""
+    var params_rows str = ""
+    var i i64 = 0
+    for i < len(arg_vals) {
+        args_cli = args_cli + " -args \"" + arg_vals[i] + "\""
+        if i > 0 { args_csv = args_csv + "," }
+        args_csv = args_csv + arg_vals[i]
+        params_rows = params_rows + "<li><code>" + markdown.html_escape(arg_keys[i]) + "</code> = <code>" + markdown.html_escape(arg_vals[i]) + "</code></li>"
+        i++
+    }
+    var send_cli str = ""
+    if send_val != "" {
+        send_cli = " -send \"" + send_val + "\""
+    }
+    cli_cmd := "gnokey maketx call -pkgpath \"" + pkg_path + "\" -func \"" + disp_fn + "\"" + args_cli + send_cli + " -gas-fee 1000000ugnot -gas-wanted 2000000 -broadcast -chainid " + meta.chain_id + " <key>"
+
+    extra_head := "<meta name=\"gnoconnect:pkg-path\" content=\"" + markdown.html_escape(pkg_path) + "\" />" +
+        "<meta name=\"gnoconnect:func\" content=\"" + markdown.html_escape(fn_name) + "\" />" +
+        "<meta name=\"gnoconnect:mode\" content=\"txlink\" />"
+
+    var prefilled_box str = ""
+    if fn_name != "" || len(arg_vals) > 0 {
+        prefilled_box = "<div class=\"gno-alert\"><strong>Prefilled TxLink:</strong> <code>" + markdown.html_escape(disp_fn) + "</code>"
+        if params_rows != "" {
+            prefilled_box = prefilled_box + "<ul>" + params_rows + "</ul>"
+        }
+        prefilled_box = prefilled_box + "</div>"
+    }
+
+    var dev_section str = "<div class=\"card\"><h2>Wallet-First Execution</h2><p class=\"muted\">Copy the <code>gnokey</code> command above or sign with an Adena / GnoConnect wallet. Custodial dev-key signing is disabled in production mode (start <code>gnoweb --dev-mode</code> only for local development).</p></div>"
+    if dev_mode {
+        dev_section = "<div class=\"card\"><h2>Dev-Mode Custodial Sign &amp; Broadcast</h2>" +
+            "<form method=\"POST\" action=\"/action/call\">" +
+            "<input type=\"hidden\" name=\"pkg_path\" value=\"" + markdown.html_escape(pkg_path) + "\" />" +
+            "<p><label>Signer: <select name=\"signer\"><option value=\"alice\">alice</option><option value=\"bob\">bob</option><option value=\"charlie\">charlie</option><option value=\"faucet\">faucet</option></select></label></p>" +
+            "<p><label>Function Name: <input name=\"func_name\" value=\"" + markdown.html_escape(fn_name) + "\" placeholder=\"e.g. Inc or CreateThread\" style=\"width:50%;padding:.35rem\" required /></label></p>" +
+            "<p><label>Arguments (comma-separated): <input name=\"args\" value=\"" + markdown.html_escape(args_csv) + "\" placeholder=\"e.g. 1,Hello\" style=\"width:60%;padding:.35rem\" /></label></p>" +
+            "<button type=\"submit\" class=\"btn btn-blue\">Sign &amp; Broadcast Tx (Dev Mode)</button></form></div>"
+    }
+
     body := "<div class=\"card\"><h1>Actions: " + markdown.html_escape(pkg_path) + "</h1>" +
-        "<p>Invoke exported realm functions via <code>gnokey</code> or wallet connect:</p>" +
-        "<pre class=\"cli-cmd\">" + markdown.html_escape(cli_cmd) + "</pre>" +
-        "<h2>Exported Signatures</h2><pre>" + markdown.html_escape(funcs_json) + "</pre></div>"
-    return render_layout(meta, body)
+        prefilled_box +
+        "<p>Invoke exported realm functions via <code>gnokey</code> or Adena / GnoConnect wallet:</p>" +
+        "<pre class=\"cli-cmd\" data-copy-cli=\"true\">" + markdown.html_escape(cli_cmd) + "</pre></div>" +
+        dev_section +
+        "<div class=\"card\"><h2>Exported Signatures</h2><pre>" + markdown.html_escape(funcs_json) + "</pre></div>"
+    return render_layout_with_head(meta, extra_head, body)
+}
+
+func render_view_action(meta PageMeta, pkg_path str, funcs_json str) str {
+    return render_view_action_prefilled(meta, pkg_path, funcs_json, "", false)
 }
 
 func render_view_directory(meta PageMeta, title str, paths []str) str {

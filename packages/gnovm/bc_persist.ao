@@ -784,18 +784,21 @@ func bc_exec_tx(
     m.bc_prog = nil
 
     if m.oog == 1 || m.panicking == 1 {
+        saved_oog := m.oog
+        saved_pmsg := m.panic_msg
+        saved_pstack := m.panic_stack
         _ = bc_tx_rollback(mut m, snap, mut stats)
-        if m.oog == 0 && len(m.panic_stack) > 0 {
-            var st_out str = m.panic_msg + "\npanic: " + m.panic_msg + "\n"
-            var si i64 = len(m.panic_stack) - 1
+        if saved_oog == 0 && len(saved_pstack) > 0 {
+            var st_out str = saved_pmsg + "\npanic: " + saved_pmsg + "\n"
+            var si i64 = len(saved_pstack) - 1
             for si >= 0 {
-                sf := m.panic_stack[si]
+                sf := saved_pstack[si]
                 st_out = st_out + sf.fn_name + "()\n    " + sf.pkg_path + "/" + sf.file_name + ":" + i64_to_str(sf.line) + "\n"
                 si--
             }
             return st_out, stats
         }
-        return m.panic_msg, stats
+        return saved_pmsg, stats
     }
 
     // Realm finalization non-persistability guards

@@ -110,6 +110,7 @@ verify_pkg packages/aionland/pkg/gnoland "$CERTS/al_gnoland.cert.json" yes \
     "${TM2_FULL_DEPS[@]}" \
     --dep-cert "$CERTS/al_ugnot.cert.json" \
     --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_upgrades.cert.json" \
     --dep-cert "$CERTS/al_sdk_vm.cert.json"
 
 # -------------------------------------------------------------------------
@@ -119,6 +120,7 @@ verify_pkg packages/aionland/pkg/gnoclient "$CERTS/al_gnoclient.cert.json" yes \
     "${TM2_FULL_DEPS[@]}" \
     --dep-cert "$CERTS/al_ugnot.cert.json" \
     --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_upgrades.cert.json" \
     --dep-cert "$CERTS/al_sdk_vm.cert.json" \
     --dep-cert "$CERTS/al_gnoland.cert.json"
 
@@ -126,6 +128,7 @@ verify_pkg packages/aionland/pkg/keyscli "$CERTS/al_keyscli.cert.json" yes \
     "${TM2_FULL_DEPS[@]}" \
     --dep-cert "$CERTS/al_ugnot.cert.json" \
     --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_upgrades.cert.json" \
     --dep-cert "$CERTS/al_sdk_vm.cert.json" \
     --dep-cert "$CERTS/al_gnoland.cert.json" \
     --dep-cert "$CERTS/al_gnoclient.cert.json"
@@ -142,6 +145,7 @@ verify_pkg packages/aionland/pkg/gnoweb/indexer "$CERTS/al_gnoweb_indexer.cert.j
     "${TM2_FULL_DEPS[@]}" \
     --dep-cert "$CERTS/al_ugnot.cert.json" \
     --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_upgrades.cert.json" \
     --dep-cert "$CERTS/al_sdk_vm.cert.json" \
     --dep-cert "$CERTS/al_gnoland.cert.json"
 
@@ -149,6 +153,7 @@ verify_pkg packages/aionland/pkg/gnoweb "$CERTS/al_gnoweb.cert.json" yes \
     "${TM2_FULL_DEPS[@]}" \
     --dep-cert "$CERTS/al_ugnot.cert.json" \
     --dep-cert "$CERTS/al_log.cert.json" \
+    --dep-cert "$CERTS/al_upgrades.cert.json" \
     --dep-cert "$CERTS/al_sdk_vm.cert.json" \
     --dep-cert "$CERTS/al_gnoland.cert.json" \
     --dep-cert "$CERTS/al_gnoclient.cert.json" \

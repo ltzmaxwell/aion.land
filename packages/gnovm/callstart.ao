@@ -714,6 +714,10 @@ func check_r3_copy(mut m Ref[GnoMachine], v Ref[GnoVal]) i64 {
         return 0
     }
     if v.kind == 6 && len(v.def_pkg) > 0 && str_find(v.def_pkg, "/r/") >= 0 && v.def_pkg != m.cur_pkg {
+        // A /p/ library passing an already-boxed interface value (e.g. bptree *any) within its owning realm does not copy the struct.
+        if v.iface_slot == 1 && is_p_path(m.cur_pkg) == 1 && m.frame_realm == v.def_pkg {
+            return 0
+        }
         // Anonymous struct with ALL exported fields is exempt under PR #6580 R3!
         var is_anon_st i64 = 0
         if v.type_name == "struct" || (len(v.type_name) >= 7 && str_slice(v.type_name, 0, 7) == "struct{") {

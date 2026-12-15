@@ -39,4 +39,24 @@ func test_markdown_rendering_toc_alerts_and_xss_guard() {
     assert(str_find(res2.html, "gno-alert-important") > 0)
     assert(str_find(res2.html, "gno-alert-caution") > 0)
     assert(str_find(res2.html, "<details>") > 0 && str_find(res2.html, "<summary>Click</summary>") > 0)
+
+    // Wave 4: <gno-form>, <gno-foreign> anti-phishing, <gno-frame>, <gno-button>, ordered/task lists, syntax highlighting
+    md3 := "<gno-form path=\"balances\">\n<gno-input name=\"address\" placeholder=\"g1...\" description=\"Account\" />\n<gno-textarea name=\"note\" placeholder=\"Memo\" />\n</gno-form>\n\n<gno-foreign>\n<gno-form path=\"phish\">\n<gno-input name=\"seed\" />\n</gno-form>\nHello @bob\n</gno-foreign>\n\n1. First\n2. Second\n\n- [x] Done\n- [ ] Todo\n\n<gno-frame title=\"Box\">\n<gno-button href=\"/r/demo/counter\" label=\"Open\" />\n<gno-button href=\"javascript:alert(1)\" label=\"Evil\" />\n<gno-icon name=\"check\" />\n</gno-frame>\n"
+    res3 := render_markdown(md3)
+    assert(str_find(res3.html, "<form class=\"gno-form\" method=\"POST\"") >= 0)
+    assert(str_find(res3.html, "name=\"__gno_path\" value=\"balances\"") >= 0)
+    assert(str_find(res3.html, "name=\"address\"") >= 0)
+    assert(str_find(res3.html, "<textarea class=\"field-in\" name=\"note\"") >= 0)
+    // Anti-phishing: <gno-form path="phish"> inside <gno-foreign> MUST be escaped, NEVER a <form>!
+    assert(str_find(res3.html, "data-gno-foreign=\"true\"") >= 0)
+    assert(str_find(res3.html, "data-gno-path=\"phish\"") < 0)
+    assert(str_find(res3.html, "&lt;gno-form path=&quot;phish&quot;&gt;") >= 0)
+    assert(str_find(res3.html, "<ol>\n<li>First</li>\n<li>Second</li>\n</ol>") >= 0)
+    assert(str_find(res3.html, "<input type=\"checkbox\" disabled checked /> Done") >= 0)
+    assert(str_find(res3.html, "<input type=\"checkbox\" disabled /> Todo") >= 0)
+    assert(str_find(res3.html, "<section class=\"gno-frame\">") >= 0)
+    assert(str_find(res3.html, "href=\"/r/demo/counter\"") >= 0)
+    assert(str_find(res3.html, "javascript:") < 0)
+    assert(str_find(res3.html, "data-icon=\"check\"") >= 0)
+    assert(str_find(res.html, "<span class=\"tok-kw\">func</span>") >= 0)
 }

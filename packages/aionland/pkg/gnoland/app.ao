@@ -9,6 +9,7 @@ import "../../../tm2/pkg/std"
 import "../../../tm2/pkg/store"
 import "../log"
 import "../sdk/vm"
+import "../upgrades"
 import "./ugnot"
 
 // 1:1 pure-Aion implementation of gnolang/gno/gno.land/pkg/gnoland/app.go:
@@ -26,13 +27,19 @@ type AppOptions struct {
 }
 
 type GnoLandApp struct {
-    base       Ref[BaseApp]
-    vmk        Ref[VMKeeper]
-    logger     Ref[Logger]
-    opts       AppOptions
-    genesis    GnoGenesisState
-    height     i64
-    app_hash   []u8
+    base                Ref[BaseApp]
+    vmk                 Ref[VMKeeper]
+    logger              Ref[Logger]
+    opts                AppOptions
+    genesis             GnoGenesisState
+    height              i64
+    app_hash            []u8
+    block_gas_used      i64
+    min_gas_price_amt   i64
+    min_gas_price_gas   i64
+    pending_val_updates []ValidatorUpdate
+    upgrade_halt_height i64
+    evidence_slashed    i64
 }
 
 func default_app_options(moniker str) AppOptions {
@@ -62,6 +69,12 @@ func new_gnoland_app(opts AppOptions) Ref[GnoLandApp] {
         genesis: default_genesis_state(""),
         height: 0,
         app_hash: make([]u8, 0),
+        block_gas_used: 0,
+        min_gas_price_amt: 1,
+        min_gas_price_gas: 1000,
+        pending_val_updates: make([]ValidatorUpdate, 0),
+        upgrade_halt_height: opts.halt_height,
+        evidence_slashed: 0,
     })
 }
 
@@ -173,7 +186,11 @@ func gnoland_begin_block(mut app Ref[GnoLandApp], req RequestBeginBlock) Respons
     if app.opts.halt_height > 0 && req.header.height > app.opts.halt_height {
         return ResponseBeginBlock{base: abci.response_err(99, "node reached halt_height")}
     }
+    if app.upgrade_halt_height > 0 && req.header.height >= 1 && !upgrades.upgrades_height_in_range(req.header.height, 1, app.upgrade_halt_height) {
+        return ResponseBeginBlock{base: abci.response_err(99, "upgrade halt_height reached")}
+    }
     app.height = req.header.height
+    app.block_gas_used = 0
     return sdk.baseapp_begin_block(mut app.base, req)
 }
 
@@ -1023,6 +1040,9 @@ func gnoland_check_tx(mut app Ref[GnoLandApp], req RequestCheckTx) ResponseCheck
 
 func gnoland_deliver_tx_ex(mut app Ref[GnoLandApp], tx_bytes []u8, skip_sig bool) ResponseDeliverTx {
     base, gw, gu := gnoland_run_tx(mut app, tx_bytes, false, skip_sig)
+    if !is_nil(app) && gu > 0 {
+        app.block_gas_used = app.block_gas_used + gu
+    }
     return ResponseDeliverTx{base: base, gas_wanted: gw, gas_used: gu}
 }
 
@@ -1030,8 +1050,59 @@ func gnoland_deliver_tx(mut app Ref[GnoLandApp], req RequestDeliverTx) ResponseD
     return gnoland_deliver_tx_ex(mut app, req.tx, false)
 }
 
+func gnoland_queue_validator_update(mut app Ref[GnoLandApp], vu ValidatorUpdate) {
+    if !is_nil(app) {
+        push(mut app.pending_val_updates, vu)
+    }
+}
+
+func gnoland_set_upgrade_halt_height(mut app Ref[GnoLandApp], h i64) {
+    if !is_nil(app) && h >= 0 {
+        app.upgrade_halt_height = h
+    }
+}
+
+func gnoland_record_evidence_slash(mut app Ref[GnoLandApp], count i64) {
+    if !is_nil(app) && count > 0 {
+        app.evidence_slashed = app.evidence_slashed + count
+    }
+}
+
+// EndBlocker: runs GasPriceKeeper dynamic fee floor update, governance ValidatorUpdates,
+// pkg/upgrades scheduled halt check, and structured pkg/log block summary.
 func gnoland_end_block(mut app Ref[GnoLandApp], req RequestEndBlock) ResponseEndBlock {
-    return sdk.baseapp_end_block(mut app.base, req)
+    var resp ResponseEndBlock = sdk.baseapp_end_block(mut app.base, req)
+    if is_nil(app) {
+        return resp
+    }
+    // 1. GasPriceKeeper dynamic update: nudge min_gas_price_amt bounded in [1, 1000] based on block gas usage
+    if app.block_gas_used > 5000000 && app.min_gas_price_amt < 1000 {
+        app.min_gas_price_amt = app.min_gas_price_amt + 1
+    } else if app.block_gas_used == 0 && app.min_gas_price_amt > 1 {
+        app.min_gas_price_amt = app.min_gas_price_amt - 1
+    }
+    // 2. Governance ValidatorUpdates
+    if len(app.pending_val_updates) > 0 {
+        var vi i64 = 0
+        for vi < len(app.pending_val_updates) {
+            push(mut resp.validator_updates, app.pending_val_updates[vi])
+            vi++
+        }
+        app.pending_val_updates = make([]ValidatorUpdate, 0)
+    }
+    // 3. Upgrade ledger halt check (pkg/upgrades)
+    if app.upgrade_halt_height > 0 && req.height >= app.upgrade_halt_height {
+        var attrs []EventAttribute = make([]EventAttribute, 0)
+        push(mut attrs, EventAttribute{key: "halt_height", value: i64_to_str(app.upgrade_halt_height)})
+        push(mut resp.base.events, Event{kind: "upgrade_halt", attrs: attrs})
+    }
+    // 4. Structured pkg/log EndBlock entry
+    var fields []LogField = make([]LogField, 0)
+    push(mut fields, LogField{key: "height", val: i64_to_str(req.height)})
+    push(mut fields, LogField{key: "block_gas", val: i64_to_str(app.block_gas_used)})
+    push(mut fields, LogField{key: "gas_price", val: i64_to_str(app.min_gas_price_amt) + ugnot.DENOM + "/" + i64_to_str(app.min_gas_price_gas) + "gas"})
+    _ = log.logger_info(mut app.logger, req.height, "EndBlock", fields)
+    return resp
 }
 
 func gnoland_commit(mut app Ref[GnoLandApp]) ResponseCommit {
@@ -1060,9 +1131,11 @@ func gnoland_query(mut app Ref[GnoLandApp], req RequestQuery) ResponseQuery {
         return ResponseQuery{base: abci.response_ok(pb), key: str_to_bytes(req.path), value: pb, height: app.height, proof_ok: false}
     }
     if req.path == "auth/gasprice" {
-        var gp_gas i64 = 1000
-        var gp_amt i64 = 1
+        var gp_gas i64 = app.min_gas_price_gas
+        var gp_amt i64 = app.min_gas_price_amt
         var gp_denom str = ugnot.DENOM
+        if gp_gas <= 0 { gp_gas = 1000 }
+        if gp_amt <= 0 { gp_amt = 1 }
         if app.base.has_min_gp && app.base.min_gas_price.gas > 0 {
             gp_gas = app.base.min_gas_price.gas
             gp_amt = app.base.min_gas_price.price.amount

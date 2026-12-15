@@ -71,4 +71,18 @@ func test_gnoweb_full_http_routes_cache_static_and_negotiation() {
     assert(r_bad.status == 400)
     r_post := gnoweb_handle(mut app, "POST", "/", "*/*")
     assert(r_post.status == 405)
+
+    // Wave 4: ETag + 304 Not Modified, CSP nonce, <gno-form> 303 See Other, $help prefill
+    assert(len(r1.etag) > 4 && str_find(wire, "ETag: ") > 0)
+    r304 := gnoweb_handle_ex(mut app, "GET", "/r/gnoland/home:builder", "text/html", "", r1.etag, "abc123nonce")
+    assert(r304.status == 304 && r304.body == "" && r304.etag == r1.etag)
+    assert(str_find(r304.csp, "nonce-abc123nonce") > 0)
+
+    r_form := gnoweb_handle_ex(mut app, "POST", "/r/gnoland/home", "text/html", "__gno_path=balances&address=g1test", "", "")
+    assert(r_form.status == 303 && r_form.location == "/r/gnoland/home:balances?address=g1test")
+
+    r_help_pf := gnoweb_handle(mut app, "GET", "/r/gnoland/home$help&func=CreateThread&boardID=1", "text/html")
+    assert(r_help_pf.status == 200)
+    assert(str_find(r_help_pf.body, "-func &quot;CreateThread&quot; -args &quot;1&quot;") > 0)
+    assert(str_find(r_help_pf.body, "gnoconnect:func") > 0)
 }

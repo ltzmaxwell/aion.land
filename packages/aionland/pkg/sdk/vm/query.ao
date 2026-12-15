@@ -180,6 +180,96 @@ func trim_and_unquote_arg(raw str) str {
     return s
 }
 
+func vm_state_name(st i64) str {
+    if st == PKG_STATUS_ACTIVE { return "live" }
+    if st == PKG_STATUS_INERT  { return "inert" }
+    return "absent"
+}
+
+func vm_format_gno_type(ty Ref[GnoType]) str {
+    if is_nil(ty) { return "any" }
+    if ty.kind == 1 { return "*" + vm_format_gno_type(ty.elem) }
+    if ty.kind == 2 { return "[]" + vm_format_gno_type(ty.elem) }
+    if ty.kind == 3 { return "[" + i64_to_str(ty.arr_len) + "]" + vm_format_gno_type(ty.elem) }
+    if ty.kind == 4 { return "map[" + vm_format_gno_type(ty.key_ty) + "]" + vm_format_gno_type(ty.elem) }
+    if ty.kind == 5 { return "func" }
+    if ty.kind == 6 { return "struct" }
+    if ty.kind == 7 { return "interface{}" }
+    if len(ty.pkg) > 0 { return ty.pkg + "." + ty.name }
+    if len(ty.name) > 0 { return ty.name }
+    return "any"
+}
+
+func vm_infer_amino_type(v str) str {
+    if v == "true" || v == "false" { return "bool" }
+    if len(v) > 0 {
+        var is_int bool = true
+        var i i64 = 0
+        if str_byte(v, 0) == 45 && len(v) > 1 { i = 1 }
+        for i < len(v) {
+            b := str_byte(v, i)
+            if b < 48 || b > 57 {
+                is_int = false
+                break
+            }
+            i++
+        }
+        if is_int { return "int" }
+    }
+    return "string"
+}
+
+func vm_readonly_eval_expr(mut vmk Ref[VMKeeper], pkg_path str, expr str) (str, str) {
+    if !vm_has_meta(vmk, pkg_path) {
+        return "", "package not found: " + pkg_path
+    }
+    meta := vm_get_meta(vmk, pkg_path)
+    if meta.status != PKG_STATUS_ACTIVE {
+        return "", "package is not active: " + pkg_path
+    }
+    // 1. Direct package-level variable read (e.g. "count", "totalSupply")
+    if map_has(vmk.machine.pkgs, pkg_path) {
+        gp := map_get(vmk.machine.pkgs, pkg_path)
+        if !is_nil(gp) && gp.env_id >= 0 {
+            var mm Ref[GnoMachine] = vmk.machine
+            cid := gnovm.env_lookup(mm, gp.env_id, expr)
+            if cid >= 0 && cid < len(mm.heap) {
+                hv := mm.heap[cid]
+                return gnovm.fmt_val_to_str(mut mm, hv), ""
+            }
+        }
+    }
+    // 2. Direct simple function call (fast path)
+    fn_name, args, ok_expr := parse_simple_call_expr(expr)
+    if ok_expr && str_find(expr, ").") < 0 && str_find(expr, "+") < 0 && str_find(expr, "-") < 0 {
+        return vm_readonly_call(mut vmk, pkg_path, fn_name, args)
+    }
+    // 3. General expression evaluation (chained calls, arithmetic, field access) via ephemeral rollback package
+    var m Ref[GnoMachine] = vmk.machine
+    snap_avl := gnovm.store_snapshot(m.store)
+    snap_bc := gnovm.bc_tx_begin(mut m)
+    alias := meta.pkg_name
+    var qualified str = expr
+    if !has_prefix_str(expr, alias + ".") {
+        qualified = alias + "." + expr
+    }
+    wrap_src := "package _qeval\nimport \"" + pkg_path + "\"\nfunc _Eval() any {\n\treturn " + qualified + "\n}\n"
+    var srcs []str = make([]str, 0)
+    push(mut srcs, wrap_src)
+    var out str = ""
+    var err str = ""
+    derr := gnovm.deploy_package_files(mut m, "_qeval_ephemeral", srcs)
+    if derr != "" {
+        err = derr
+    } else {
+        out, err = gnovm.call_pkg_tx(mut m, "_qeval_ephemeral", "_Eval", make([]str, 0), vmk.params.query_max_gas)
+    }
+    var rstats Ref[BcRunStats] = empty_bc_stats()
+    _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+    _ = gnovm.store_rollback(mut m.store, snap_avl)
+    return out, err
+}
+
 // Executes a read-only call inside GnoMachine with guaranteed state rollback!
 func vm_readonly_call(mut vmk Ref[VMKeeper], pkg_path str, fn_name str, args []str) (str, str) {
     if !vm_has_meta(vmk, pkg_path) {
@@ -236,7 +326,7 @@ func vm_build_funcs_json(meta PackageMeta) str {
                             if !is_nil(prm) {
                                 pname = prm.name
                                 if !is_nil(prm.ty) {
-                                    ptype = prm.ty.name
+                                    ptype = vm_format_gno_type(prm.ty)
                                     if ptype == "realm" { crossing = true }
                                 }
                             }
@@ -253,7 +343,7 @@ func vm_build_funcs_json(meta PackageMeta) str {
                             if !is_nil(ret) {
                                 rname = ret.name
                                 if !is_nil(ret.ty) {
-                                    rtype = ret.ty.name
+                                    rtype = vm_format_gno_type(ret.ty)
                                 }
                             }
                             out = out + "{\"Name\":\"" + vm_json_escape(rname) + "\",\"Type\":\"" + vm_json_escape(rtype) + "\"}"
@@ -334,7 +424,7 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(out)), key: req.data, value: str_to_bytes(out), height: req.height, proof_ok: false})
     }
 
-    // 2. qeval: "<pkgPath>.<expr>" or "<pkgPath>\n<expr>"
+    // 2. qeval / qeval_json: "<pkgPath>.<expr>" or "<pkgPath>\n<expr>" (general exprs, pkg vars, chained calls)
     if ep == QUERY_EVAL || ep == QUERY_EVAL_JSON {
         var pkg_path str = ""
         var expr str = ""
@@ -344,17 +434,17 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
             lp := str_find(data_str, "(")
             pkg_path, expr = split_last_byte_before(data_str, 46, lp)
         }
-        fn_name, args, ok_expr := parse_simple_call_expr(expr)
-        if !ok_expr {
-            return ResponseQuery{base: abci.response_err(4, "invalid qeval expression: " + expr), key: req.data, value: make([]u8, 0), height: req.height, proof_ok: false}
+        if expr == "" {
+            return ResponseQuery{base: abci.response_err(4, "empty qeval expression"), key: req.data, value: make([]u8, 0), height: req.height, proof_ok: false}
         }
-        out, err := vm_readonly_call(mut vmk, pkg_path, fn_name, args)
+        out, err := vm_readonly_eval_expr(mut vmk, pkg_path, expr)
         if err != "" {
             return ResponseQuery{base: abci.response_err(5, err), key: req.data, value: make([]u8, 0), height: req.height, proof_ok: false}
         }
         var payload str = out
         if ep == QUERY_EVAL_JSON {
-            payload = "{\"results\":[\"" + vm_json_escape(out) + "\"]}"
+            atyp := vm_infer_amino_type(out)
+            payload = "{\"results\":[{\"T\":{\"@type\":\"/gno.PrimitiveType\",\"value\":\"" + atyp + "\"},\"V\":\"" + vm_json_escape(out) + "\"}]}"
         }
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(payload)), key: req.data, value: str_to_bytes(payload), height: req.height, proof_ok: false})
     }
@@ -445,18 +535,22 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(out)), key: req.data, value: str_to_bytes(out), height: req.height, proof_ok: false})
     }
 
-    // 7. qinertpaths: optional prefix filter (inert packages awaiting approval)
+    // 7. qinertpaths: optional prefix filter + ?limit=N pagination (inert packages awaiting approval)
     if ep == QUERY_INERT_PATHS {
+        lim := vm_parse_query_limit(req.path)
         var out str = ""
         var first bool = true
+        var cnt i64 = 0
         var i i64 = 0
         for i < len(vmk.pkg_metas) {
             meta := vmk.pkg_metas[i]
             pp := meta.pkg_path
             if meta.status == PKG_STATUS_INERT && (data_str == "" || has_prefix_str(pp, data_str)) {
+                if lim > 0 && cnt >= lim { break }
                 if !first { out = out + "\n" }
                 first = false
                 out = out + pp
+                cnt++
             }
             i++
         }
@@ -473,37 +567,54 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(js)), key: req.data, value: str_to_bytes(js), height: req.height, proof_ok: false})
     }
 
-    // 9. qpkgmeta_json: "<pkgPath>"
+    // 9. qpkgmeta_json: "<pkgPath>" (includes upstream state="live"|"inert"|"absent" + status)
     if ep == QUERY_PKGMETA_JSON {
         if !vm_has_meta(vmk, data_str) {
             return ResponseQuery{base: abci.response_err(6, "package not found: " + data_str), key: req.data, value: make([]u8, 0), height: req.height, proof_ok: false}
         }
         meta := vm_get_meta(vmk, data_str)
-        js := "{\"pkg_path\":\"" + vm_json_escape(meta.pkg_path) + "\",\"pkg_name\":\"" + vm_json_escape(meta.pkg_name) + "\",\"status\":\"" + vm_status_name(meta.status) + "\",\"creator\":\"" + crypto.address_to_bech32(meta.creator) + "\",\"submit_height\":" + i64_to_str(meta.submit_height) + ",\"enable_height\":" + i64_to_str(meta.enable_height) + ",\"pkg_hash\":\"" + meta.pkg_hash + "\",\"cert_hash\":\"" + meta.cert_hash + "\",\"cert_proven_count\":" + i64_to_str(meta.cert_proven_count) + "}"
+        js := "{\"pkg_path\":\"" + vm_json_escape(meta.pkg_path) + "\",\"pkg_name\":\"" + vm_json_escape(meta.pkg_name) + "\",\"state\":\"" + vm_state_name(meta.status) + "\",\"status\":\"" + vm_status_name(meta.status) + "\",\"creator\":\"" + crypto.address_to_bech32(meta.creator) + "\",\"submit_height\":" + i64_to_str(meta.submit_height) + ",\"enable_height\":" + i64_to_str(meta.enable_height) + ",\"pkg_hash\":\"" + meta.pkg_hash + "\",\"cert_hash\":\"" + meta.cert_hash + "\",\"cert_proven_count\":" + i64_to_str(meta.cert_proven_count) + "}"
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(js)), key: req.data, value: str_to_bytes(js), height: req.height, proof_ok: false})
     }
 
-    // 10. qpkg_json: "<pkgPath>" (live package variables/imports snapshot)
+    // 10. qpkg_json: "<pkgPath>" (Amino-typed live package variables/values snapshot)
     if ep == QUERY_PKG_JSON {
         if !vm_has_meta(vmk, data_str) {
             return ResponseQuery{base: abci.response_err(6, "package not found: " + data_str), key: req.data, value: make([]u8, 0), height: req.height, proof_ok: false}
         }
         meta := vm_get_meta(vmk, data_str)
         var vars_js str = "[]"
+        var values_js str = "{}"
         if map_has(vmk.machine.pkgs, data_str) {
             gp := map_get(vmk.machine.pkgs, data_str)
             if !is_nil(gp) {
+                var mm Ref[GnoMachine] = vmk.machine
                 vars_js = "["
+                values_js = "{"
                 var vi i64 = 0
                 for vi < len(gp.var_names) {
-                    if vi > 0 { vars_js = vars_js + "," }
-                    vars_js = vars_js + "\"" + vm_json_escape(gp.var_names[vi]) + "\""
+                    if vi > 0 {
+                        vars_js = vars_js + ","
+                        values_js = values_js + ","
+                    }
+                    vn := gp.var_names[vi]
+                    vars_js = vars_js + "\"" + vm_json_escape(vn) + "\""
+                    var vstr str = ""
+                    if gp.env_id >= 0 {
+                        cid := gnovm.env_lookup(mm, gp.env_id, vn)
+                        if cid >= 0 && cid < len(mm.heap) {
+                            hv := mm.heap[cid]
+                            vstr = gnovm.fmt_val_to_str(mut mm, hv)
+                        }
+                    }
+                    values_js = values_js + "\"" + vm_json_escape(vn) + "\":{\"T\":{\"@type\":\"/gno.PrimitiveType\",\"value\":\"" + vm_infer_amino_type(vstr) + "\"},\"V\":\"" + vm_json_escape(vstr) + "\"}"
                     vi++
                 }
                 vars_js = vars_js + "]"
+                values_js = values_js + "}"
             }
         }
-        js := "{\"pkg_path\":\"" + vm_json_escape(meta.pkg_path) + "\",\"pkg_name\":\"" + vm_json_escape(meta.pkg_name) + "\",\"store_root\":\"" + gnovm.store_root_hash(vmk.machine.store) + "\",\"vars\":" + vars_js + "}"
+        js := "{\"@type\":\"/gno.PackageValue\",\"pkg_path\":\"" + vm_json_escape(meta.pkg_path) + "\",\"pkg_name\":\"" + vm_json_escape(meta.pkg_name) + "\",\"store_root\":\"" + gnovm.store_root_hash(vmk.machine.store) + "\",\"vars\":" + vars_js + ",\"values\":" + values_js + "}"
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(js)), key: req.data, value: str_to_bytes(js), height: req.height, proof_ok: false})
     }
 
@@ -515,7 +626,7 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
         }
         var payload str = v
         if ep == QUERY_OBJECT_JSON {
-            payload = "{\"key\":\"" + vm_json_escape(data_str) + "\",\"value\":\"" + vm_json_escape(v) + "\"}"
+            payload = "{\"@type\":\"/gno.Object\",\"key\":\"" + vm_json_escape(data_str) + "\",\"value\":\"" + vm_json_escape(v) + "\"}"
         }
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(payload)), key: req.data, value: str_to_bytes(payload), height: req.height, proof_ok: false})
     }
@@ -530,7 +641,22 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
         if is_nil(gp) || (!map_has(gp.structs, tname) && !map_has(gp.types, tname)) {
             return ResponseQuery{base: abci.response_err(7, "type not found: " + data_str), key: req.data, value: make([]u8, 0), height: req.height, proof_ok: false}
         }
-        js := "{\"type_id\":\"" + vm_json_escape(data_str) + "\",\"pkg_path\":\"" + vm_json_escape(pp) + "\",\"name\":\"" + vm_json_escape(tname) + "\"}"
+        var fields_js str = "[]"
+        if map_has(gp.structs, tname) {
+            sd := map_get(gp.structs, tname)
+            if !is_nil(sd) {
+                fields_js = "["
+                var fi i64 = 0
+                for fi < len(sd.fields) {
+                    if fi > 0 { fields_js = fields_js + "," }
+                    fld := sd.fields[fi]
+                    fields_js = fields_js + "{\"Name\":\"" + vm_json_escape(fld.name) + "\",\"Type\":\"" + vm_json_escape(vm_format_gno_type(fld.ty)) + "\"}"
+                    fi++
+                }
+                fields_js = fields_js + "]"
+            }
+        }
+        js := "{\"@type\":\"/gno.DeclaredType\",\"type_id\":\"" + vm_json_escape(data_str) + "\",\"pkg_path\":\"" + vm_json_escape(pp) + "\",\"name\":\"" + vm_json_escape(tname) + "\",\"fields\":" + fields_js + "}"
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(js)), key: req.data, value: str_to_bytes(js), height: req.height, proof_ok: false})
     }
 

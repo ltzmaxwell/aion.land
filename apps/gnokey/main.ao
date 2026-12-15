@@ -351,6 +351,85 @@ func broadcast_exit_code(http_code i64, resp str) i64 {
     return 0
 }
 
+func load_pkgdir_mem_files(dir_path str, pkg_path str) ([]MemFile, str, str) {
+    empty := make([]MemFile, 0)
+    entries := dir_list(dir_path)
+    if len(entries) == 0 {
+        return empty, "", "empty or unreadable directory: " + dir_path
+    }
+    var files []MemFile = make([]MemFile, 0)
+    var pkg_name str = ""
+    var has_mod bool = false
+    var i i64 = 0
+    for i < len(entries) {
+        nm := entries[i]
+        if nm == "gnomod.toml" {
+            body := file_read_text(dir_path + "/" + nm)
+            if len(body) > 0 {
+                push(mut files, MemFile{name: nm, body: body})
+                has_mod = true
+            }
+        } else if vm.has_suffix_str(nm, ".gno") && !vm.has_suffix_str(nm, "_test.gno") && !vm.has_suffix_str(nm, "_filetest.gno") {
+            body := file_read_text(dir_path + "/" + nm)
+            if len(body) > 0 {
+                if pkg_name == "" {
+                    pkg_name = extract_pkg_name_from_gno(body)
+                }
+                push(mut files, MemFile{name: nm, body: body})
+            }
+        }
+        i++
+    }
+    if len(files) == 0 {
+        return empty, "", "no .gno files found in directory: " + dir_path
+    }
+    if !has_mod {
+        push(mut files, MemFile{name: "gnomod.toml", body: "module = \"" + pkg_path + "\"\ngno = \"0.9\"\n"})
+    }
+    if pkg_name == "" { pkg_name = "main" }
+    return sort_mem_files(files), pkg_name, ""
+}
+
+func load_tx_bytes_arg(arg str) []u8 {
+    var raw_s str = arg
+    if file_exists(arg) {
+        raw_s = file_read_text(arg)
+    }
+    // Trim whitespace/newlines
+    var s str = ""
+    var i i64 = 0
+    for i < len(raw_s) {
+        b := str_byte(raw_s, i)
+        if b != 10 && b != 13 && b != 32 && b != 9 {
+            s = s + str_slice(raw_s, i, i + 1)
+        }
+        i++
+    }
+    // If key=val output from maketx, extract tx_b64=
+    tb := str_find(raw_s, "tx_b64=")
+    if tb >= 0 {
+        var e i64 = tb + 7
+        for e < len(raw_s) && str_byte(raw_s, e) != 32 && str_byte(raw_s, e) != 10 && str_byte(raw_s, e) != 13 {
+            e++
+        }
+        s = str_slice(raw_s, tb + 7, e)
+    }
+    // Detect pure hex vs base64
+    var is_hex bool = len(s) > 0 && (len(s) % 2) == 0
+    var j i64 = 0
+    for j < len(s) && is_hex {
+        c := str_byte(s, j)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) {
+            is_hex = false
+        }
+        j++
+    }
+    if is_hex {
+        return gnoland.hex_to_bytes(s)
+    }
+    return gnoland.gnoland_decode_base64(s)
+}
+
 func parse_fee_coin(fee_s str) (Coin, str) {
     if fee_s == "" {
         return Coin{denom: "ugnot", amount: 1000000}, ""
@@ -392,6 +471,12 @@ func main() i64 {
     var send_flag str = ""
     var max_deposit_flag str = ""
     var memo_flag str = ""
+    var pkgdir_flag str = ""
+    var out_file_flag str = ""
+    var chain_id_flag str = ""
+    var acc_num_flag i64 = 0
+    var seq_flag i64 = 0
+    var arg_flags []str = make([]str, 0)
     var pos_args []str = make([]str, 0)
     var ai i64 = 2
     for ai < args_len() {
@@ -425,6 +510,24 @@ func main() i64 {
             ai = ai + 2
         } else if a == "--memo" && ai + 1 < args_len() {
             memo_flag = args_get(ai + 1)
+            ai = ai + 2
+        } else if (a == "--pkgdir" || a == "-pkgdir") && ai + 1 < args_len() {
+            pkgdir_flag = args_get(ai + 1)
+            ai = ai + 2
+        } else if (a == "--arg" || a == "--args" || a == "-args") && ai + 1 < args_len() {
+            push(mut arg_flags, args_get(ai + 1))
+            ai = ai + 2
+        } else if (a == "--out" || a == "-o") && ai + 1 < args_len() {
+            out_file_flag = args_get(ai + 1)
+            ai = ai + 2
+        } else if (a == "--chain-id" || a == "--chainid" || a == "-chainid") && ai + 1 < args_len() {
+            chain_id_flag = args_get(ai + 1)
+            ai = ai + 2
+        } else if (a == "--account-number" || a == "-account-number") && ai + 1 < args_len() {
+            acc_num_flag = str_to_i64(args_get(ai + 1))
+            ai = ai + 2
+        } else if (a == "--sequence" || a == "-sequence") && ai + 1 < args_len() {
+            seq_flag = str_to_i64(args_get(ai + 1))
             ai = ai + 2
         } else if a == "--broadcast" {
             broadcast = true
@@ -478,6 +581,139 @@ func main() i64 {
         }
         print_str("name=" + ki.name + " algo=" + ki.algo + " hd_path=" + ki.hd_path + " address=" + ki.address + " pubkey=" + ki.pubkey + "\n")
         return 0
+    }
+    if cmd == "delete" && len(pos_args) >= 1 {
+        derr := storage.keystore_delete_key(home_dir, pos_args[0])
+        if derr != "" {
+            print_str("error: " + derr + "\n")
+            return 1
+        }
+        print_str("deleted=" + pos_args[0] + "\n")
+        return 0
+    }
+    if cmd == "export" && len(pos_args) >= 1 {
+        armor, eerr := storage.keystore_export_armor(home_dir, pos_args[0], password)
+        if eerr != "" {
+            print_str("error: " + eerr + "\n")
+            return 1
+        }
+        if out_file_flag != "" {
+            werr := storage.write_file_atomic(out_file_flag, str_to_bytes(armor))
+            if werr != "" {
+                print_str("error: " + werr + "\n")
+                return 1
+            }
+            print_str("exported=" + out_file_flag + "\n")
+        } else {
+            print_str(armor)
+        }
+        return 0
+    }
+    if cmd == "import" && len(pos_args) >= 2 {
+        armor := file_read_text(pos_args[1])
+        if len(armor) == 0 {
+            print_str("error: cannot read armor file: " + pos_args[1] + "\n")
+            return 1
+        }
+        ki, ierr := storage.keystore_import_armor(home_dir, pos_args[0], armor, password)
+        if ierr != "" {
+            print_str("error: " + ierr + "\n")
+            return 1
+        }
+        print_str("imported name=" + ki.name + " address=" + ki.address + " pubkey=" + ki.pubkey + "\n")
+        return 0
+    }
+    if cmd == "generate" {
+        print_str(storage.keystore_generate_mnemonic() + "\n")
+        return 0
+    }
+    if cmd == "sign" && len(pos_args) >= 1 {
+        if key_name == "" {
+            print_str("error: --key <name> is required for gnokey sign\n")
+            return 1
+        }
+        priv32, _, kerr := storage.keystore_load_privkey(home_dir, key_name, password)
+        if kerr != "" {
+            print_str("error: " + kerr + "\n")
+            return 1
+        }
+        raw_in := load_tx_bytes_arg(pos_args[0])
+        if len(raw_in) == 0 {
+            print_str("error: empty or unreadable tx input\n")
+            return 1
+        }
+        tx0, derr := gnoland.gnoland_decode_tx(raw_in)
+        if derr != "" {
+            print_str("error: decode tx failed: " + derr + "\n")
+            return 1
+        }
+        tx, herr := gnoland.gnoland_hydrate_tx_signers(tx0)
+        if herr != "" {
+            print_str("error: hydrate tx signers failed: " + herr + "\n")
+            return 1
+        }
+        var cid str = chain_id_flag
+        if cid == "" { cid = "dev" }
+        signed_raw, serr := gnoland.build_upstream_secp256k1_tx(priv32, cid, acc_num_flag, seq_flag, tx.msgs, tx.fee, tx.memo)
+        if serr != "" {
+            print_str("error: sign failed: " + serr + "\n")
+            return 1
+        }
+        b64 := gnoland.gnoland_encode_base64(signed_raw)
+        if out_file_flag != "" {
+            _ = storage.write_file_atomic(out_file_flag, str_to_bytes(b64 + "\n"))
+        }
+        print_str("signed tx_hash=" + tmhash.sum_hex(signed_raw) + " wire_bytes=" + i64_to_str(len(signed_raw)) + " tx_b64=" + b64 + "\n")
+        return 0
+    }
+    if cmd == "verify" && len(pos_args) >= 1 {
+        raw_in := load_tx_bytes_arg(pos_args[0])
+        if len(raw_in) == 0 {
+            print_str("error: empty or unreadable tx input\n")
+            return 1
+        }
+        tx0, derr := gnoland.gnoland_decode_tx(raw_in)
+        if derr != "" {
+            print_str("error: decode tx failed: " + derr + "\n")
+            return 1
+        }
+        tx, herr := gnoland.gnoland_hydrate_tx_signers(tx0)
+        if herr != "" {
+            print_str("error: hydrate tx signers failed: " + herr + "\n")
+            return 1
+        }
+        if len(tx.signatures) == 0 {
+            print_str("verified=0 error=unsigned_tx\n")
+            return 1
+        }
+        var cid str = chain_id_flag
+        if cid == "" { cid = "dev" }
+        sd1, sd2 := gnoland.gnoland_build_amino_sign_docs(cid, acc_num_flag, seq_flag, tx)
+        sg := tx.signatures[0]
+        var ok_v bool = false
+        if len(sg.pub_key.data) == 33 {
+            pk_s := PubKeySecp256k1{data: sg.pub_key.data}
+            ok_v = crypto.secp256k1_pubkey_verify(pk_s, sd1, sg.signature) || crypto.secp256k1_pubkey_verify(pk_s, sd2, sg.signature)
+        } else if len(sg.pub_key.data) == 32 {
+            sb := sdk.tx_sign_doc_bytes(cid, acc_num_flag, seq_flag, tx.fee, tx.msgs, tx.memo)
+            ok_v = crypto.ed25519_pubkey_verify(sg.pub_key, sb, sg.signature) || crypto.ed25519_pubkey_verify(sg.pub_key, sd1, sg.signature)
+        }
+        if ok_v {
+            print_str("verified=1 tx_hash=" + tmhash.sum_hex(raw_in) + " sigs=" + i64_to_str(len(tx.signatures)) + "\n")
+            return 0
+        }
+        print_str("verified=0 error=invalid_signature\n")
+        return 1
+    }
+    if cmd == "broadcast" && len(pos_args) >= 1 {
+        raw_in := load_tx_bytes_arg(pos_args[0])
+        if len(raw_in) == 0 {
+            print_str("error: empty or unreadable tx input\n")
+            return 1
+        }
+        hcode, bresp := rpc_jsonrpc_broadcast_tx_commit(rhost, rport, raw_in)
+        print_str(bresp + "\n")
+        return jsonrpc_broadcast_exit_code(hcode, bresp)
     }
 
     // Live RPC queries (supports BOTH aion.land REST & upstream Go Tendermint2 JSON-RPC 2.0!)
@@ -671,6 +907,9 @@ func main() i64 {
                     print_str("usage: gnokey maketx call --key <name> --broadcast <chain_id> <pkg_path> <func> [args_csv|-]\n")
                     return 1
                 }
+                if len(arg_flags) > 0 {
+                    cargs = arg_flags
+                }
                 var send_cs []Coin = make([]Coin, 0)
                 if send_flag != "" {
                     sc, sce := std.parse_coins(send_flag)
@@ -715,7 +954,7 @@ func main() i64 {
                 return 0
             }
 
-            if sub == "addpkg" && len(pos_args) >= 4 {
+            if sub == "addpkg" && len(pos_args) >= 3 {
                 chain_id := pos_args[1]
                 var acc_num i64 = 0
                 var seq i64 = 0
@@ -730,31 +969,48 @@ func main() i64 {
                     acc_num = an
                     seq = sq
                     pkg_path = pos_args[2]
-                    file_path = pos_args[3]
-                } else if len(pos_args) >= 6 {
+                    if len(pos_args) >= 4 { file_path = pos_args[3] }
+                } else if len(pos_args) >= 5 {
                     acc_num = str_to_i64(pos_args[2])
                     seq = str_to_i64(pos_args[3])
                     pkg_path = pos_args[4]
-                    file_path = pos_args[5]
+                    if len(pos_args) >= 6 { file_path = pos_args[5] }
                 } else {
-                    print_str("usage: gnokey maketx addpkg --key <name> --broadcast <chain_id> <pkg_path> <file.gno>\n")
+                    print_str("usage: gnokey maketx addpkg --key <name> [--pkgdir <dir>] [--broadcast] <chain_id> [<acc> <seq>] <pkg_path> [file.gno]\n")
                     return 1
                 }
-                src := file_read_text(file_path)
-                if len(src) == 0 {
-                    print_str("error: cannot read .gno file: " + file_path + "\n")
-                    return 1
-                }
-                var files []MemFile = make([]MemFile, 0)
-                push(mut files, MemFile{name: basename_of(file_path), body: src})
-                mod_path := dirname_of(file_path) + "/gnomod.toml"
-                if file_exists(mod_path) {
-                    push(mut files, MemFile{name: "gnomod.toml", body: file_read_text(mod_path)})
+                var sorted_files []MemFile = make([]MemFile, 0)
+                var pkg_name str = "main"
+                if pkgdir_flag != "" {
+                    sf, pn, derr := load_pkgdir_mem_files(pkgdir_flag, pkg_path)
+                    if derr != "" {
+                        print_str("error: " + derr + "\n")
+                        return 1
+                    }
+                    sorted_files = sf
+                    pkg_name = pn
                 } else {
-                    push(mut files, MemFile{name: "gnomod.toml", body: "module = \"" + pkg_path + "\"\ngno = \"0.9\"\n"})
+                    if file_path == "" {
+                        print_str("error: file.gno or --pkgdir <dir> is required\n")
+                        return 1
+                    }
+                    src := file_read_text(file_path)
+                    if len(src) == 0 {
+                        print_str("error: cannot read .gno file: " + file_path + "\n")
+                        return 1
+                    }
+                    var files []MemFile = make([]MemFile, 0)
+                    push(mut files, MemFile{name: basename_of(file_path), body: src})
+                    mod_path := dirname_of(file_path) + "/gnomod.toml"
+                    if file_exists(mod_path) {
+                        push(mut files, MemFile{name: "gnomod.toml", body: file_read_text(mod_path)})
+                    } else {
+                        push(mut files, MemFile{name: "gnomod.toml", body: "module = \"" + pkg_path + "\"\ngno = \"0.9\"\n"})
+                    }
+                    sorted_files = sort_mem_files(files)
+                    pkg_name = extract_pkg_name_from_gno(src)
                 }
-                sorted_files := sort_mem_files(files)
-                mp := MemPackage{name: extract_pkg_name_from_gno(src), path: pkg_path, files: sorted_files}
+                mp := MemPackage{name: pkg_name, path: pkg_path, files: sorted_files}
                 var send_cs []Coin = make([]Coin, 0)
                 if send_flag != "" {
                     sc, sce := std.parse_coins(send_flag)
@@ -797,7 +1053,119 @@ func main() i64 {
                 return 0
             }
 
-            print_str("usage: gnokey maketx <send|addpkg|call> --key <name> [--broadcast] ...\n")
+            if sub == "run" && len(pos_args) >= 3 {
+                chain_id := pos_args[1]
+                var acc_num i64 = 0
+                var seq i64 = 0
+                var file_path str = ""
+                if broadcast {
+                    an, sq, aerr := fetch_account_num_seq(rhost, rport, ki.address, true)
+                    if aerr != "" {
+                        print_str("error: " + aerr + "\n")
+                        return 1
+                    }
+                    acc_num = an
+                    seq = sq
+                    file_path = pos_args[2]
+                } else if len(pos_args) >= 5 {
+                    acc_num = str_to_i64(pos_args[2])
+                    seq = str_to_i64(pos_args[3])
+                    file_path = pos_args[4]
+                } else {
+                    print_str("usage: gnokey maketx run --key <name> [--broadcast] <chain_id> [<acc> <seq>] <file.gno>\n")
+                    return 1
+                }
+                src := file_read_text(file_path)
+                if len(src) == 0 {
+                    print_str("error: cannot read .gno file: " + file_path + "\n")
+                    return 1
+                }
+                var rfiles []MemFile = make([]MemFile, 0)
+                push(mut rfiles, MemFile{name: "main.gno", body: src})
+                mp := MemPackage{name: "main", path: "", files: rfiles}
+                var gw i64 = 3000000
+                if gas_wanted_flag > 0 { gw = gas_wanted_flag }
+                fc, fcerr := parse_fee_coin(gas_fee_flag)
+                if fcerr != "" {
+                    print_str("error: " + fcerr + "\n")
+                    return 1
+                }
+                mr := VMMsgRun{caller: from_addr, send: make([]Coin, 0), max_deposit: make([]Coin, 0), pkg: mp}
+                var signers []Address = make([]Address, 0)
+                push(mut signers, from_addr)
+                var msgs []MsgData = make([]MsgData, 0)
+                push(mut msgs, MsgData{type_url: vm.TYPE_URL_MSG_RUN, signers: signers, payload: vm.encode_msg_run(mr)})
+                raw, terr := gnoland.build_upstream_secp256k1_tx(priv32, chain_id, acc_num, seq, msgs, Fee{gas_wanted: gw, gas_fee: fc}, memo_flag)
+                if terr != "" {
+                    print_str("error: " + terr + "\n")
+                    return 1
+                }
+                if broadcast {
+                    hcode, bresp := rpc_jsonrpc_broadcast_tx_commit(rhost, rport, raw)
+                    print_str(bresp + "\n")
+                    return jsonrpc_broadcast_exit_code(hcode, bresp)
+                }
+                print_str("tx_hash=" + tmhash.sum_hex(raw) + " wire_bytes=" + i64_to_str(len(raw)) + " tx_b64=" + gnoland.gnoland_encode_base64(raw) + " tx_hex=" + gnoland.bytes_to_hex(raw) + "\n")
+                return 0
+            }
+
+            if (sub == "enablepkg" || sub == "rejectpkg") && len(pos_args) >= 4 {
+                chain_id := pos_args[1]
+                var acc_num i64 = 0
+                var seq i64 = 0
+                var pkg_path str = ""
+                var extra_arg str = ""
+                if broadcast {
+                    an, sq, aerr := fetch_account_num_seq(rhost, rport, ki.address, true)
+                    if aerr != "" {
+                        print_str("error: " + aerr + "\n")
+                        return 1
+                    }
+                    acc_num = an
+                    seq = sq
+                    pkg_path = pos_args[2]
+                    extra_arg = pos_args[3]
+                } else if len(pos_args) >= 6 {
+                    acc_num = str_to_i64(pos_args[2])
+                    seq = str_to_i64(pos_args[3])
+                    pkg_path = pos_args[4]
+                    extra_arg = pos_args[5]
+                } else {
+                    print_str("usage: gnokey maketx <enablepkg|rejectpkg> --key <name> [--broadcast] <chain_id> [<acc> <seq>] <pkg_path> <hash|reason>\n")
+                    return 1
+                }
+                var gw i64 = 2000000
+                if gas_wanted_flag > 0 { gw = gas_wanted_flag }
+                fc, fcerr := parse_fee_coin(gas_fee_flag)
+                if fcerr != "" {
+                    print_str("error: " + fcerr + "\n")
+                    return 1
+                }
+                var signers []Address = make([]Address, 0)
+                push(mut signers, from_addr)
+                var msgs []MsgData = make([]MsgData, 0)
+                if sub == "enablepkg" {
+                    me := MsgEnablePackage{caller: from_addr, pkg_path: pkg_path, pkg_hash: extra_arg}
+                    push(mut msgs, MsgData{type_url: vm.TYPE_URL_MSG_ENABLEPKG, signers: signers, payload: vm.encode_msg_enable_package(me)})
+                } else {
+                    mrj := MsgRejectPackage{caller: from_addr, pkg_path: pkg_path, reason: extra_arg}
+                    push(mut msgs, MsgData{type_url: vm.TYPE_URL_MSG_REJECTPKG, signers: signers, payload: vm.encode_msg_reject_package(mrj)})
+                }
+                raw, terr := gnoland.build_upstream_secp256k1_tx(priv32, chain_id, acc_num, seq, msgs, Fee{gas_wanted: gw, gas_fee: fc}, memo_flag)
+                if terr != "" {
+                    print_str("error: " + terr + "\n")
+                    return 1
+                }
+                if broadcast {
+                    hcode, bresp := rpc_jsonrpc_broadcast_tx_commit(rhost, rport, raw)
+                    print_str(bresp + "\n")
+                    return jsonrpc_broadcast_exit_code(hcode, bresp)
+                }
+                print_str("tx_hash=" + tmhash.sum_hex(raw) + " wire_bytes=" + i64_to_str(len(raw)) + " tx_b64=" + gnoland.gnoland_encode_base64(raw) + " tx_hex=" + gnoland.bytes_to_hex(raw) + "\n")
+                return 0
+            }
+
+            print_str("usage: gnokey maketx <send|addpkg|call|run|enablepkg|rejectpkg> --key <name> [--broadcast] ...\n")
             return 1
         }
 

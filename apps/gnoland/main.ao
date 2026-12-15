@@ -3,10 +3,12 @@ package main
 import "../../packages/aionland/pkg/gnoland"
 import "../../packages/aionland/pkg/gnoland/ugnot"
 import "../../packages/aionland/pkg/gnoweb/weburl"
+import "../../packages/aionland/pkg/log"
 import "../../packages/aionland/pkg/sdk/vm"
 import "../../packages/gnovm"
 import "aion/llm"
 import "../../packages/tm2/pkg/bft/abci"
+import "../../packages/tm2/pkg/bft/blockchain"
 import "../../packages/tm2/pkg/bft/blockstore"
 import "../../packages/tm2/pkg/bft/mempool"
 import "../../packages/tm2/pkg/bft/rpc"
@@ -14,6 +16,7 @@ import "../../packages/tm2/pkg/bft/types"
 import "../../packages/tm2/pkg/crypto"
 import "../../packages/tm2/pkg/crypto/tmhash"
 import "../../packages/tm2/pkg/netnode"
+import "../../packages/tm2/pkg/p2p"
 import "../../packages/tm2/pkg/storage"
 
 // 1:1 pure-Aion gno.land/cmd/gnoland — Full Multi-Validator BFT2 Daemon:
@@ -630,6 +633,40 @@ func handle_rpc_http(
         return http_resp(200, "OK", "application/json", "{\"n_txs\":" + i64_to_str(mempool.mp_size(nd.mempool)) + "}"), false
     }
 
+    // Prometheus /metrics exposition endpoint (text/plain; version=0.0.4)
+    if path == "/metrics" {
+        h_m := gnoland.gnoland_node_height(nd)
+        mp_m := mempool.mp_size(nd.mempool)
+        tx_m := len(nd.tx_res_list)
+        ev_m := len(nd.evidence_pool)
+        pkg_m := len(nd.app.vmk.pkg_metas)
+        var prom str = "# HELP tendermint_consensus_height Latest committed block height\n"
+        prom = prom + "# TYPE tendermint_consensus_height gauge\n"
+        prom = prom + "tendermint_consensus_height " + i64_to_str(h_m) + "\n"
+        prom = prom + "# HELP tendermint_consensus_validators Number of validators in active set\n"
+        prom = prom + "# TYPE tendermint_consensus_validators gauge\n"
+        prom = prom + "tendermint_consensus_validators " + i64_to_str(val_count) + "\n"
+        prom = prom + "# HELP tendermint_mempool_size Current transactions in mempool\n"
+        prom = prom + "# TYPE tendermint_mempool_size gauge\n"
+        prom = prom + "tendermint_mempool_size " + i64_to_str(mp_m) + "\n"
+        prom = prom + "# HELP tendermint_p2p_peers Configured P2P peers\n"
+        prom = prom + "# TYPE tendermint_p2p_peers gauge\n"
+        prom = prom + "tendermint_p2p_peers " + i64_to_str(len(peers)) + "\n"
+        prom = prom + "# HELP aionland_blocks_committed_total Total committed blocks\n"
+        prom = prom + "# TYPE aionland_blocks_committed_total counter\n"
+        prom = prom + "aionland_blocks_committed_total " + i64_to_str(len(nd.committed_blocks)) + "\n"
+        prom = prom + "# HELP aionland_txs_delivered_total Total delivered transactions\n"
+        prom = prom + "# TYPE aionland_txs_delivered_total counter\n"
+        prom = prom + "aionland_txs_delivered_total " + i64_to_str(tx_m) + "\n"
+        prom = prom + "# HELP aionland_evidence_detected_total Pending BFT2 double-sign evidence count\n"
+        prom = prom + "# TYPE aionland_evidence_detected_total counter\n"
+        prom = prom + "aionland_evidence_detected_total " + i64_to_str(ev_m) + "\n"
+        prom = prom + "# HELP aionland_vm_packages_active Total registered GnoVM packages\n"
+        prom = prom + "# TYPE aionland_vm_packages_active gauge\n"
+        prom = prom + "aionland_vm_packages_active " + i64_to_str(pkg_m) + "\n"
+        return http_resp(200, "OK", "text/plain; version=0.0.4; charset=utf-8", prom), false
+    }
+
     // Live gnoprove contract verifier endpoint: POST /vm/verify (body = raw .gno source)
     if path == "/vm/verify" {
         if len(body) == 0 {
@@ -1083,6 +1120,185 @@ func main() i64 {
         print_str(GNOLAND_VERSION + "\n")
         return 0
     }
+    if cmd == "p2p-bridge" {
+        var peer_addr str = "127.0.0.1:26656"
+        var chain_id str = "tendermint_test"
+        var fetch_h i64 = 1
+        var tx_b64 str = ""
+        var hold_ms i64 = 4000
+        var seed_s str = "aion-p2p-bridge-seed-v1"
+        var bi i64 = 2
+        for bi < args_len() {
+            ba := args_get(bi)
+            if ba == "--peer" && bi + 1 < args_len() {
+                peer_addr = args_get(bi + 1)
+                bi = bi + 2
+            } else if ba == "--chain-id" && bi + 1 < args_len() {
+                chain_id = args_get(bi + 1)
+                bi = bi + 2
+            } else if ba == "--fetch-height" && bi + 1 < args_len() {
+                fetch_h = str_to_i64(args_get(bi + 1))
+                bi = bi + 2
+            } else if ba == "--tx-b64" && bi + 1 < args_len() {
+                tx_b64 = args_get(bi + 1)
+                bi = bi + 2
+            } else if ba == "--hold-ms" && bi + 1 < args_len() {
+                hold_ms = str_to_i64(args_get(bi + 1))
+                bi = bi + 2
+            } else if ba == "--seed" && bi + 1 < args_len() {
+                seed_s = args_get(bi + 1)
+                bi = bi + 2
+            } else {
+                bi++
+            }
+        }
+        col := str_find(peer_addr, ":")
+        if col <= 0 {
+            print_str("p2p-bridge error: invalid --peer host:port\n")
+            return 1
+        }
+        phost := str_slice(peer_addr, 0, col)
+        pport := str_to_i64(str_slice(peer_addr, col + 1, len(peer_addr)))
+        fd := tcp_connect(phost, pport)
+        if fd < 0 {
+            print_str("p2p-bridge error: tcp_connect failed to " + peer_addr + "\n")
+            return 1
+        }
+        _ = tcp_set_timeout(fd, 5000)
+        nk := p2p.node_key_from_seed(str_to_bytes(seed_s))
+        sc0, serr := netnode.tcp_make_secret_connection(fd, nk)
+        if serr != "" {
+            _ = tcp_close(fd)
+            print_str("p2p-bridge error: SecretConnection failed: " + serr + "\n")
+            return 1
+        }
+        var sc Ref[SecretConnection] = sc0
+        var chs []u8 = make([]u8, 0)
+        push(mut chs, p2p.CH_BLOCKCHAIN)
+        push(mut chs, p2p.CH_CONS_STATE)
+        push(mut chs, p2p.CH_CONS_DATA)
+        push(mut chs, p2p.CH_CONS_VOTE)
+        push(mut chs, p2p.CH_CONS_VBITS)
+        push(mut chs, p2p.CH_MEMPOOL)
+        push(mut chs, p2p.CH_DISCOVERY)
+        local_ni := NodeInfo{
+            net_address: NetAddress{
+                id: p2p.node_key_id(nk),
+                ip: "127.0.0.1",
+                port: 36656,
+            },
+            network: chain_id,
+            software: "aion.land",
+            version: "v1.0.0-rc.0",
+            channels: chs,
+            moniker: "aion-p2p-bridge",
+            rpc_address: "tcp://127.0.0.1:36657",
+        }
+        var rx_buf []u8 = make([]u8, 0)
+        rem_ni, nerr := netnode.tcp_exchange_node_info_stream(fd, mut sc, local_ni, mut rx_buf)
+        if nerr != "" {
+            _ = tcp_close(fd)
+            print_str("p2p-bridge error: NodeInfo handshake failed: " + nerr + "\n")
+            return 1
+        }
+        print_str("HANDSHAKE_OK local_id=" + p2p.node_key_id(nk) + " remote_moniker=" + rem_ni.moniker + " remote_network=" + rem_ni.network + " remote_id=" + rem_ni.net_address.id + "\n")
+        _ = flush_stdout()
+
+        // Send MConnection Ping + Blockchain StatusRequest + BlockRequest + Discovery Request
+        _ = netnode.tcp_mconn_send_ping(fd, mut sc)
+        sreq := blockchain.encode_bc_msg(BlockchainWireMsg{
+            kind: blockchain.BC_MSG_STATUS_REQUEST, height: 0, block: blockchain.empty_block(),
+        })
+        _ = netnode.tcp_mconn_send_msg(fd, mut sc, p2p.CH_BLOCKCHAIN, sreq)
+        if fetch_h > 0 {
+            breq := blockchain.encode_bc_msg(BlockchainWireMsg{
+                kind: blockchain.BC_MSG_BLOCK_REQUEST, height: fetch_h, block: blockchain.empty_block(),
+            })
+            _ = netnode.tcp_mconn_send_msg(fd, mut sc, p2p.CH_BLOCKCHAIN, breq)
+        }
+        _ = netnode.tcp_mconn_send_msg(fd, mut sc, p2p.CH_DISCOVERY, p2p.encode_discovery_request())
+
+        // Inject signed Amino std.Tx directly over encrypted MempoolReactor (0x30 /tm.TxMessage)!
+        var tx_sent i64 = 0
+        if len(tx_b64) > 0 {
+            tx_bz := decode_tx_wire_auto(tx_b64)
+            if len(tx_bz) > 0 {
+                tx_msg := p2p.encode_mempool_tx_msg(tx_bz)
+                merr := netnode.tcp_mconn_send_msg(fd, mut sc, p2p.CH_MEMPOOL, tx_msg)
+                if merr == "" {
+                    tx_sent = len(tx_bz)
+                    print_str("TX_GOSSIP_SENT channel=0x30 bytes=" + i64_to_str(len(tx_bz)) + " hash=" + tmhash.sum_hex(tx_bz) + "\n")
+                    _ = flush_stdout()
+                }
+            }
+        }
+
+        var got_pong bool = false
+        var remote_h i64 = 0
+        var block_ok bool = false
+        var block_hash_hex str = ""
+        var cons_msgs i64 = 0
+        var disc_msgs i64 = 0
+        deadline := time_ms() + hold_ms
+        _ = tcp_set_timeout(fd, 500)
+        for time_ms() < deadline {
+            kind, ch, pay, rerr := netnode.tcp_mconn_recv_packet_stream(fd, mut sc, mut rx_buf)
+            if rerr != "" {
+                if str_find(rerr, "eof") >= 0 || str_find(rerr, "timeout") >= 0 {
+                    _ = netnode.tcp_mconn_send_ping(fd, mut sc)
+                    continue
+                }
+                break
+            }
+            if kind == p2p.PACKET_KIND_PING {
+                _ = netnode.tcp_mconn_send_pong(fd, mut sc)
+            } else if kind == p2p.PACKET_KIND_PONG {
+                got_pong = true
+            } else if ch == p2p.CH_BLOCKCHAIN {
+                wm, derr := blockchain.decode_bc_msg(pay)
+                if derr == "" {
+                    if wm.kind == blockchain.BC_MSG_STATUS_REQUEST {
+                        sresp := blockchain.encode_bc_msg(BlockchainWireMsg{
+                            kind: blockchain.BC_MSG_STATUS_RESPONSE, height: 0, block: blockchain.empty_block(),
+                        })
+                        _ = netnode.tcp_mconn_send_msg(fd, mut sc, p2p.CH_BLOCKCHAIN, sresp)
+                    } else if wm.kind == blockchain.BC_MSG_STATUS_RESPONSE {
+                        if wm.height > remote_h { remote_h = wm.height }
+                        print_str("STATUS_RESPONSE height=" + i64_to_str(wm.height) + "\n")
+                        _ = flush_stdout()
+                    } else if wm.kind == blockchain.BC_MSG_BLOCK_RESPONSE {
+                        block_ok = true
+                        block_hash_hex = gnoland.bytes_to_hex(types.block_hash(wm.block))
+                        print_str("BLOCK_RESPONSE height=" + i64_to_str(wm.block.header.height) + " chain_id=" + wm.block.header.chain_id + " txs=" + i64_to_str(len(wm.block.txs)) + " hash=" + block_hash_hex + "\n")
+                        _ = flush_stdout()
+                    }
+                }
+            } else if ch == p2p.CH_DISCOVERY {
+                dkind, dpeers, derr := p2p.decode_discovery_msg(pay)
+                if derr == "" {
+                    disc_msgs++
+                    if dkind == p2p.DISC_MSG_REQUEST {
+                        var nas []NetAddress = make([]NetAddress, 0)
+                        push(mut nas, local_ni.net_address)
+                        _ = netnode.tcp_mconn_send_msg(fd, mut sc, p2p.CH_DISCOVERY, p2p.encode_discovery_response(nas))
+                    } else if dkind == p2p.DISC_MSG_RESPONSE {
+                        print_str("DISCOVERY_RESPONSE peers=" + i64_to_str(len(dpeers)) + "\n")
+                        _ = flush_stdout()
+                    }
+                }
+            } else if ch == p2p.CH_CONS_STATE || ch == p2p.CH_CONS_DATA || ch == p2p.CH_CONS_VOTE || ch == p2p.CH_CONS_VBITS {
+                cons_msgs++
+            }
+        }
+        _ = tcp_close(fd)
+        var pong_s str = "0"
+        if got_pong { pong_s = "1" }
+        var bok_s str = "0"
+        if block_ok { bok_s = "1" }
+        print_str("P2P_BRIDGE_SUMMARY pong=" + pong_s + " remote_height=" + i64_to_str(remote_h) + " block_ok=" + bok_s + " block_hash=" + block_hash_hex + " tx_sent=" + i64_to_str(tx_sent) + " cons_msgs=" + i64_to_str(cons_msgs) + " disc_msgs=" + i64_to_str(disc_msgs) + "\n")
+        _ = flush_stdout()
+        return 0
+    }
     if cmd == "config" {
         var sub str = ""
         if args_len() >= 3 { sub = args_get(2) }
@@ -1174,36 +1390,78 @@ func main() i64 {
         return 1
     }
     if cmd == "secrets" {
-        if args_len() < 4 {
-            print_str("usage: gnoland secrets <init|verify> <seed> [--data-dir <dir>]\n")
+        if args_len() < 3 {
+            print_str("usage: gnoland secrets <init|get|verify> [seed] [--data-dir <dir>]\n")
             return 1
         }
         sub := args_get(2)
-        seed := args_get(3)
+        var seed str = "aion-validator-default-seed"
         var sec_dir str = ""
-        if args_len() >= 6 && args_get(4) == "--data-dir" {
-            sec_dir = args_get(5)
+        var si i64 = 3
+        for si < args_len() {
+            sa := args_get(si)
+            if sa == "--data-dir" && si + 1 < args_len() {
+                sec_dir = args_get(si + 1)
+                si = si + 2
+            } else {
+                seed = sa
+                si++
+            }
+        }
+        if sub == "get" {
+            if sec_dir == "" {
+                print_str("error: --data-dir <dir> is required for secrets get\n")
+                return 1
+            }
+            pvk, ok1 := storage.read_file_all(sec_dir + "/priv_validator_key.json")
+            nk_b, ok2 := storage.read_file_all(sec_dir + "/node_key.json")
+            pvs, ok3 := storage.read_file_all(sec_dir + "/priv_validator_state.json")
+            if ok1 != "" {
+                print_str("error: missing priv_validator_key.json in " + sec_dir + "\n")
+                return 1
+            }
+            val_addr := json_extract_str(bytes_to_str(pvk), "address")
+            var node_id str = ""
+            if ok2 == "" { node_id = json_extract_str(bytes_to_str(nk_b), "node_id") }
+            var st_h str = "0"
+            if ok3 == "" { st_h = json_extract_str(bytes_to_str(pvs), "height") }
+            print_str("validator_address=" + val_addr + " node_id=" + node_id + " height=" + st_h + "\n")
+            return 0
         }
         pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes(seed))
         pk := crypto.ed25519_privkey_pubkey(pv)
         addr := crypto.ed25519_pubkey_address(pk)
         b32 := crypto.address_to_bech32(addr)
+        nk := p2p.node_key_from_seed(str_to_bytes("node-key:" + seed))
+        nid := p2p.node_key_id(nk)
         if sub == "init" {
             if sec_dir != "" {
                 _ = dir_mkdir_all(sec_dir)
-                pvk_js := "{\"address\":\"" + b32 + "\",\"pub_key\":{\"@type\":\"/tm.PubKeyEd25519\",\"value\":\"" + gnoland.gnoland_encode_base64(pk.data) + "\"}}\n"
+                pvk_js := "{\"address\":\"" + b32 + "\",\"pub_key\":{\"@type\":\"/tm.PubKeyEd25519\",\"value\":\"" + gnoland.gnoland_encode_base64(pk.data) + "\"},\"priv_key\":{\"@type\":\"/tm.PrivKeyEd25519\",\"value\":\"" + gnoland.gnoland_encode_base64(pv.seed) + "\"}}\n"
                 _ = storage.write_file_atomic(sec_dir + "/priv_validator_key.json", str_to_bytes(pvk_js))
+                nk_js := "{\"node_id\":\"" + nid + "\",\"priv_key\":{\"@type\":\"/tm.PrivKeyEd25519\",\"value\":\"" + gnoland.gnoland_encode_base64(nk.priv_key.seed) + "\"}}\n"
+                _ = storage.write_file_atomic(sec_dir + "/node_key.json", str_to_bytes(nk_js))
                 pvs_js := "{\"height\":\"0\",\"round\":\"0\",\"step\":0}\n"
                 _ = storage.write_file_atomic(sec_dir + "/priv_validator_state.json", str_to_bytes(pvs_js))
             }
-            print_str("validator_address=" + b32 + " pubkey_bech32=" + crypto.ed25519_pubkey_to_bech32(pk) + "\n")
+            print_str("validator_address=" + b32 + " node_id=" + nid + " pubkey_bech32=" + crypto.ed25519_pubkey_to_bech32(pk) + "\n")
             return 0
         }
         if sub == "verify" {
+            if sec_dir != "" && file_exists(sec_dir + "/priv_validator_key.json") && file_exists(sec_dir + "/node_key.json") && file_exists(sec_dir + "/priv_validator_state.json") {
+                pvk_raw, re := storage.read_file_all(sec_dir + "/priv_validator_key.json")
+                if re == "" {
+                    disk_addr := json_extract_str(bytes_to_str(pvk_raw), "address")
+                    if disk_addr != "" {
+                        print_str("secrets_ok address=" + disk_addr + " files=3\n")
+                        return 0
+                    }
+                }
+            }
             sig, serr := crypto.ed25519_privkey_sign(pv, str_to_bytes("gnoland-secrets-verify"))
             ok := serr == "" && crypto.ed25519_pubkey_verify(pk, str_to_bytes("gnoland-secrets-verify"), sig)
             if ok {
-                print_str("secrets_ok address=" + b32 + "\n")
+                print_str("secrets_ok address=" + b32 + " node_id=" + nid + "\n")
                 return 0
             }
             print_str("secrets_invalid\n")
@@ -1223,6 +1481,8 @@ func main() i64 {
         var peers_csv str = ""
         var data_dir str = ""
         var genesis_dir str = ""
+        var genesis_json_file str = ""
+        var genesis_txs_file str = ""
         var genesis_bals_file str = ""
         var genesis_params_file str = ""
         var block_ms i64 = 2000
@@ -1258,6 +1518,12 @@ func main() i64 {
             } else if a == "--genesis-dir" && ai + 1 < args_len() {
                 genesis_dir = args_get(ai + 1)
                 ai = ai + 2
+            } else if (a == "--genesis" || a == "-genesis") && ai + 1 < args_len() {
+                genesis_json_file = args_get(ai + 1)
+                ai = ai + 2
+            } else if (a == "--genesis-txs" || a == "-genesis-txs-file") && ai + 1 < args_len() {
+                genesis_txs_file = args_get(ai + 1)
+                ai = ai + 2
             } else if a == "--genesis-balances" && ai + 1 < args_len() {
                 genesis_bals_file = args_get(ai + 1)
                 ai = ai + 2
@@ -1278,11 +1544,26 @@ func main() i64 {
             }
         }
         if genesis_dir != "" {
+            if genesis_json_file == "" && file_exists(genesis_dir + "/genesis.json") {
+                genesis_json_file = genesis_dir + "/genesis.json"
+            }
             if genesis_bals_file == "" && file_exists(genesis_dir + "/genesis_balances.txt") {
                 genesis_bals_file = genesis_dir + "/genesis_balances.txt"
             }
             if genesis_params_file == "" && file_exists(genesis_dir + "/genesis_params.toml") {
                 genesis_params_file = genesis_dir + "/genesis_params.toml"
+            }
+            if genesis_txs_file == "" && file_exists(genesis_dir + "/genesis_txs.jsonl") {
+                genesis_txs_file = genesis_dir + "/genesis_txs.jsonl"
+            }
+        }
+        // If --genesis <genesis.json> specifies chain_id, honor it when default chain_id wasn't overridden
+        var genesis_json_raw str = ""
+        if genesis_json_file != "" && file_exists(genesis_json_file) {
+            genesis_json_raw = file_read_text(genesis_json_file)
+            gj_cid := json_extract_str(genesis_json_raw, "chain_id")
+            if gj_cid != "" && chain_id == "aion-testchain-1" {
+                chain_id = gj_cid
             }
         }
 
@@ -1306,6 +1587,42 @@ func main() i64 {
         }
 
         var genesis_updated bool = false
+        if len(genesis_json_raw) > 0 {
+            // Extract `"balances":[...]` strings (`"g1...=1000ugnot"`) from upstream genesis.json
+            bidx := str_find(genesis_json_raw, "\"balances\"")
+            if bidx >= 0 {
+                lb := str_find(str_slice(genesis_json_raw, bidx, len(genesis_json_raw)), "[")
+                rb := str_find(str_slice(genesis_json_raw, bidx, len(genesis_json_raw)), "]")
+                if lb >= 0 && rb > lb {
+                    arr_s := str_slice(genesis_json_raw, bidx + lb + 1, bidx + rb)
+                    var sheet_gen str = ""
+                    var gp i64 = 0
+                    for gp < len(arr_s) {
+                        if str_byte(arr_s, gp) == 34 {
+                            var ge i64 = gp + 1
+                            for ge < len(arr_s) && str_byte(arr_s, ge) != 34 { ge++ }
+                            item := str_slice(arr_s, gp + 1, ge)
+                            if str_find(item, "=") > 0 {
+                                sheet_gen = sheet_gen + item + "\n"
+                            }
+                            gp = ge + 1
+                        } else {
+                            gp++
+                        }
+                    }
+                    if len(sheet_gen) > 0 {
+                        var app_gj Ref[GnoLandApp] = nd.app
+                        n_gj, gjerr := gnoland.gnoland_credit_genesis_balances(mut app_gj, sheet_gen)
+                        if gjerr != "" {
+                            print_str("genesis.json balances error: " + gjerr + "\n")
+                            return 1
+                        }
+                        genesis_updated = true
+                        print_str("[genesis] loaded " + i64_to_str(n_gj) + " accounts from " + genesis_json_file + "\n")
+                    }
+                }
+            }
+        }
         if genesis_bals_file != "" {
             sheet := file_read_text(genesis_bals_file)
             if len(sheet) > 0 {
@@ -1330,6 +1647,34 @@ func main() i64 {
                 }
                 genesis_updated = true
                 print_str("[genesis] loaded " + i64_to_str(n_par) + " params from " + genesis_params_file + "\n")
+            }
+        }
+        if genesis_txs_file != "" && file_exists(genesis_txs_file) {
+            traw := file_read_text(genesis_txs_file)
+            if len(traw) > 0 {
+                tlines := gnoland.split_char(traw, 10)
+                var app_t Ref[GnoLandApp] = nd.app
+                var t_ok i64 = 0
+                var ti i64 = 0
+                for ti < len(tlines) {
+                    tln := tlines[ti]
+                    if len(tln) > 0 {
+                        var raw_tx_s str = tln
+                        if str_byte(tln, 0) == 123 {
+                            ex := json_extract_str(tln, "tx")
+                            if ex != "" { raw_tx_s = ex }
+                        }
+                        tbz := decode_tx_wire_auto(raw_tx_s)
+                        if len(tbz) > 0 {
+                            dresp := gnoland.gnoland_deliver_tx_ex(mut app_t, tbz, true)
+                            if dresp.base.code == 0 { t_ok++ }
+                        }
+                    }
+                    ti++
+                }
+                _ = gnoland.gnoland_commit(mut app_t)
+                genesis_updated = true
+                print_str("[genesis] replayed " + i64_to_str(t_ok) + " genesis txs from " + genesis_txs_file + "\n")
             }
         }
         if genesis_updated {
@@ -1426,6 +1771,12 @@ func main() i64 {
             return 1
         }
 
+        var boot_fields []LogField = make([]LogField, 0)
+        push(mut boot_fields, LogField{key: "chain_id", val: chain_id})
+        push(mut boot_fields, LogField{key: "height", val: i64_to_str(gnoland.gnoland_node_height(nd))})
+        push(mut boot_fields, LogField{key: "rpc", val: "127.0.0.1:" + i64_to_str(rpc_port)})
+        push(mut boot_fields, LogField{key: "p2p", val: "127.0.0.1:" + i64_to_str(p2p_port)})
+        print_str(log.format_console(LogRecord{level: log.LEVEL_INFO, ts_sec: time_ms() / 1000, module: "gnoland", msg: "node started", fields: boot_fields}) + "\n")
         print_str("[val-" + i64_to_str(val_idx) + "] READY chain_id=" + chain_id + " vals=" + i64_to_str(val_cnt) + " height=" + i64_to_str(gnoland.gnoland_node_height(nd)) + " pv_hrs=" + i64_to_str(nd.cs.priv_val.state.height) + "/" + i64_to_str(nd.cs.priv_val.state.round) + "/" + i64_to_str(nd.cs.priv_val.state.step) + " disk_bs_restored=" + i64_to_str(disk_bs_restored) + " tx_blocks_replayed=" + i64_to_str(tx_blocks_replayed) + " wal_replayed=" + i64_to_str(replayed) + " fast_synced=" + i64_to_str(synced) + " p2p_transport=" + p2p_transport + " rpc=127.0.0.1:" + i64_to_str(rpc_port) + " p2p=127.0.0.1:" + i64_to_str(p2p_port) + " genesis_pkgs=" + i64_to_str(rep.txs_ok) + "\n")
         _ = flush_stdout()
 

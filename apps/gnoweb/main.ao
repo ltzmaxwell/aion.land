@@ -159,6 +159,24 @@ func parse_accept_header(raw str) str {
     return "text/html"
 }
 
+func parse_if_none_match_header(raw str) str {
+    var hdr str = raw
+    sep := str_find(raw, "\r\n\r\n")
+    if sep >= 0 { hdr = str_slice(raw, 0, sep) }
+    var pos i64 = str_find(hdr, "\r\nIf-None-Match:")
+    if pos < 0 { pos = str_find(hdr, "\r\nif-none-match:") }
+    if pos < 0 { return "" }
+    var p i64 = pos + 16
+    for p < len(hdr) && (str_byte(hdr, p) == 32 || str_byte(hdr, p) == 9) { p++ }
+    var end i64 = p
+    for end < len(hdr) && str_byte(hdr, end) != 13 && str_byte(hdr, end) != 10 { end++ }
+    return str_slice(hdr, p, end)
+}
+
+func gen_csp_nonce() str {
+    return gnoland.bytes_to_hex(csprng_bytes(12))
+}
+
 // CSRF guard for local dev-mode custodial POSTs: if a browser sends an Origin header,
 // require it to be strictly localhost / 127.0.0.1!
 func is_safe_local_origin(raw str) bool {
@@ -330,8 +348,8 @@ func fetch_remote_acc(rhost str, rport i64, b32 str) (i64, i64, str) {
     return gnoclient.parse_json_i64_field(js, "account_number"), gnoclient.parse_json_i64_field(js, "sequence"), ""
 }
 
-// Renders live /explorer dashboard (4-Validator Quorum Matrix + Recent Blocks + Recent Txs + Faucet!)
-func render_explorer_page(rhost str, rport i64, chain_id str, domain str) str {
+// Renders live /explorer dashboard (4-Validator Quorum Matrix + Recent Blocks + Recent Txs + dev-mode Faucet)
+func render_explorer_page(rhost str, rport i64, chain_id str, domain str, dev_mode bool) str {
     var val_rows str = ""
     var online_cnt i64 = 0
     var ports []i64 = make([]i64, 0)
@@ -364,10 +382,13 @@ func render_explorer_page(rhost str, rport i64, chain_id str, domain str) str {
     _, txs_js := rpc_get(rhost, rport, "/txs?limit=15")
     _, mp_js := rpc_get(rhost, rport, "/mempool")
 
-    faucet_form := "<div class=\"card\"><h2>Dev Faucet (1,000,000 ugnot)</h2>" +
-        "<form method=\"POST\" action=\"/action/faucet\">" +
-        "<input name=\"to\" placeholder=\"g1... recipient address\" style=\"width:60%;padding:.4rem\" required /> " +
-        "<button type=\"submit\" style=\"padding:.4rem 1rem\">Send 1M ugnot</button></form></div>"
+    var faucet_form str = ""
+    if dev_mode {
+        faucet_form = "<div class=\"card\"><h2>Dev Faucet (1,000,000 ugnot)</h2>" +
+            "<form method=\"POST\" action=\"/action/faucet\">" +
+            "<input name=\"to\" placeholder=\"g1... recipient address\" style=\"width:60%;padding:.4rem\" required /> " +
+            "<button type=\"submit\" style=\"padding:.4rem 1rem\">Send 1M ugnot</button></form></div>"
+    }
 
     body := "<div class=\"card\"><h1>Live 4-Node BFT2 Explorer</h1>" +
         "<p><strong>Consensus Quorum:</strong> <span class=\"badge-proven\">" + quorum_badge + "</span> &middot; <strong>Mempool:</strong> <code>" + markdown.html_escape(mp_js) + "</code></p>" +
@@ -380,17 +401,9 @@ func render_explorer_page(rhost str, rport i64, chain_id str, domain str) str {
     return components.render_layout(pm, body)
 }
 
-// Renders interactive $help Actions page with live Sign & Broadcast HTML forms!
-func render_interactive_help_page(pm PageMeta, pkg_path str, funcs_json str) str {
-    form := "<div class=\"card\"><h2>Invoke Realm Function (Sign &amp; Broadcast Live)</h2>" +
-        "<form method=\"POST\" action=\"/action/call\">" +
-        "<input type=\"hidden\" name=\"pkg_path\" value=\"" + markdown.html_escape(pkg_path) + "\" />" +
-        "<p><label>Signer: <select name=\"signer\"><option value=\"alice\">alice</option><option value=\"bob\">bob</option><option value=\"charlie\">charlie</option><option value=\"faucet\">faucet</option></select></label></p>" +
-        "<p><label>Function Name: <input name=\"func_name\" placeholder=\"e.g. Inc or Post or Deposit\" style=\"width:50%;padding:.35rem\" required /></label></p>" +
-        "<p><label>Arguments (comma-separated): <input name=\"args\" placeholder=\"e.g. 5 or bob,Hello!\" style=\"width:60%;padding:.35rem\" /></label></p>" +
-        "<button type=\"submit\" style=\"padding:.5rem 1.2rem;background:#2563eb;color:#fff;border:none;border-radius:6px\">Sign Ed25519 &amp; Broadcast Tx</button></form></div>" +
-        "<div class=\"card\"><h2>Exported Functions (vm/qfuncs)</h2><pre>" + markdown.html_escape(funcs_json) + "</pre></div>"
-    return components.render_layout(pm, "<h1>Actions: " + markdown.html_escape(pkg_path) + "</h1>" + form)
+// Renders wallet-first $help Actions page (with prefilled txlink params + optional --dev-mode signer form).
+func render_interactive_help_page(pm PageMeta, pkg_path str, funcs_json str, raw_query str, dev_mode bool) str {
+    return components.render_view_action_prefilled(pm, pkg_path, funcs_json, raw_query, dev_mode)
 }
 
 // Renders interactive /playground with gnoprove static verifier & live deploy!
@@ -806,26 +819,30 @@ func render_predict_page(rhost str, rport i64, chain_id str, domain str, banner 
     return components.render_layout(pm, busy_bar + banner + stepper + hero + row12 + step3 + drawers + script_tag)
 }
 
-// Remote-backed HTTP request handler (GET + Interactive POST actions & playground!).
-func handle_remote_request(
+// Remote-backed HTTP request handler (GET + <gno-form> 303 POST + Interactive POST actions & playground!).
+func handle_remote_request_inner(
     static_app Ref[GnoWebApp],
     rhost str, rport i64,
     chain_id str, domain str,
     dev_mode bool,
+    csp str,
     raw_req str,
     method str, raw_target str, accept str, req_body str
 ) GnoWebResponse {
-    csp := gnoweb.default_csp_header()
-
     // --- Interactive POST Actions ---
     if method == "POST" {
+        // Read-only <gno-form> POST-to-GET redirect (303 See Other) on any /r/<realm> works in production mode!
+        u_post := weburl.parse_url(raw_target, domain)
+        if u_post.is_valid && u_post.kind == weburl.KIND_REALM {
+            return gnoweb.gnoweb_handle_post_form(u_post.path, req_body, csp)
+        }
         // Read-only Playground verification is always allowed; custodial dev-key signing requires --dev-mode + localhost Origin!
         if raw_target != "/playground/verify" {
             if !dev_mode {
-                return GnoWebResponse{status: 403, content_type: "text/plain; charset=utf-8", csp: csp, location: "", body: "Forbidden: custodial dev-key POST signing is disabled (restart gnoweb with --dev-mode for local dev or sign with gnokey)", cache_hit: false}
+                return gnoweb.make_web_response(403, "text/plain; charset=utf-8", csp, "", "Forbidden: custodial dev-key POST signing is disabled (restart gnoweb with --dev-mode for local dev or sign with gnokey)", false)
             }
             if !is_safe_local_origin(raw_req) {
-                return GnoWebResponse{status: 403, content_type: "text/plain; charset=utf-8", csp: csp, location: "", body: "Forbidden: cross-origin POST blocked by CSRF guard", cache_hit: false}
+                return gnoweb.make_web_response(403, "text/plain; charset=utf-8", csp, "", "Forbidden: cross-origin POST blocked by CSRF guard", false)
             }
         }
         if raw_target == "/action/faucet" {
@@ -847,7 +864,7 @@ func handle_remote_request(
             }
             pm := PageMeta{title: "Faucet", description: "", chain_id: chain_id, domain: domain, path: "/explorer", cert_hash: "", has_static: false}
             html := components.render_layout(pm, "<div class=\"card\"><h1>Faucet Result</h1><pre>" + markdown.html_escape(msg) + "</pre><p><a href=\"/explorer\">Back to Explorer</a> &middot; <a href=\"/u/" + markdown.html_escape(to_addr) + "\">View Recipient Account</a></p></div>")
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: html, cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", html, false)
         }
 
         if raw_target == "/action/call" {
@@ -878,7 +895,7 @@ func handle_remote_request(
             }
             pm := PageMeta{title: "Action Result", description: "", chain_id: chain_id, domain: domain, path: rel_link, cert_hash: "", has_static: false}
             html := components.render_layout(pm, "<div class=\"card\"><h1>Tx Broadcasted: " + markdown.html_escape(fn_name) + "</h1><pre>" + markdown.html_escape(msg) + "</pre><p><a href=\"" + markdown.html_escape(rel_link) + "\">View Realm</a> &middot; <a href=\"/explorer\">Explorer</a></p></div>")
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: html, cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", html, false)
         }
 
         if raw_target == "/playground/verify" {
@@ -890,7 +907,7 @@ func handle_remote_request(
             if st == "failed" {
                 banner = "<div class=\"gno-alert gno-alert-warning\"><strong>gnoprove REJECTED contract:</strong> <code>" + markdown.html_escape(vjs) + "</code></div>"
             }
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_playground_page(chain_id, domain, code, pkg_path, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_playground_page(chain_id, domain, code, pkg_path, banner), false)
         }
 
         if raw_target == "/playground/deploy" {
@@ -919,7 +936,7 @@ func handle_remote_request(
                     banner = "<div class=\"gno-alert\"><strong>Deploy Broadcasted:</strong> <code>" + markdown.html_escape(bresp) + "</code> &middot; <a href=\"" + markdown.html_escape(rel) + "\">Open Deployed Realm</a></div>"
                 }
             }
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_playground_page(chain_id, domain, code, pkg_path, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_playground_page(chain_id, domain, code, pkg_path, banner), false)
         }
 
         if raw_target == "/predict/create" {
@@ -941,7 +958,7 @@ func handle_remote_request(
             _, _ = broadcast_call_and_wait(rhost, rport, chain_id, "bob", domain + "/r/aion/ai_judge", "OpenCase", a2)
             var banner str = "<div class=\"gno-alert\"><strong>New Market Created On-Chain!</strong> Ready for bets.</div>"
             if !ok1 { banner = "<div class=\"gno-alert gno-alert-warning\"><strong>CreateMarket error:</strong> " + markdown.html_escape(res1) + "</div>" }
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, banner), false)
         }
 
         if raw_target == "/predict/bet" {
@@ -955,7 +972,7 @@ func handle_remote_request(
             ok1, res1 := broadcast_call_and_wait(rhost, rport, chain_id, usr, domain + "/r/aion/predict", "PlaceBet", a1)
             var banner str = "<div class=\"gno-alert\"><strong>Bet Committed on 4-Node BFT2 Cluster:</strong> <code>" + markdown.html_escape(usr) + "</code> staked <strong>" + markdown.html_escape(amt) + " AION</strong> on <strong>" + markdown.html_escape(side) + "</strong>!</div>"
             if !ok1 { banner = "<div class=\"gno-alert gno-alert-warning\"><strong>Bet Rejected:</strong> " + markdown.html_escape(res1) + "</div>" }
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, banner), false)
         }
 
         if raw_target == "/predict/evidence" {
@@ -967,7 +984,7 @@ func handle_remote_request(
             ok1, res1 := broadcast_call_and_wait(rhost, rport, chain_id, "alice", domain + "/r/aion/predict", "SubmitEvidence", a1)
             var banner str = "<div class=\"gno-alert\"><strong>Evidence Locked On-Chain (<code>" + markdown.html_escape(pref) + "</code>):</strong> Market moved to <code>JUDGING</code>. Now run the Verifiable AI Judge below!</div>"
             if !ok1 { banner = "<div class=\"gno-alert gno-alert-warning\"><strong>SubmitEvidence Error:</strong> " + markdown.html_escape(res1) + "</div>" }
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, banner), false)
         }
 
         if raw_target == "/predict/judge" {
@@ -1005,7 +1022,7 @@ func handle_remote_request(
             verdict := gnoclient.parse_json_str_field(jjs, "verdict")
             if verdict == "" {
                 err_banner := "<div class=\"gno-alert gno-alert-danger\"><strong>AI Judge Worker Error:</strong> Could not get a valid verdict from the AI Judge engine (response: <code>" + markdown.html_escape(short_hash_web(jjs)) + "</code>). Please retry.</div>"
-                return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, err_banner), cache_hit: false}
+                return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, err_banner), false)
             }
             mhash := gnoclient.parse_json_str_field(jjs, "model_hash")
             phash := gnoclient.parse_json_str_field(jjs, "prompt_hash")
@@ -1029,7 +1046,7 @@ func handle_remote_request(
             ok_p, res_p := broadcast_call_and_wait(rhost, rport, chain_id, "bob", domain + "/r/aion/ai_judge", "ProposeVerdict", pa)
             if !ok_p {
                 err_banner := "<div class=\"gno-alert gno-alert-danger\"><strong>On-Chain ProposeVerdict Failed:</strong> <code>" + markdown.html_escape(res_p) + "</code></div>"
-                return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, err_banner), cache_hit: false}
+                return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, err_banner), false)
             }
 
             var mode str = "AI_FAST_PATH"
@@ -1084,7 +1101,7 @@ func handle_remote_request(
             push(mut sa, mhash)
             _, _ = broadcast_call_and_wait(rhost, rport, chain_id, "alice", domain + "/r/aion/predict", "SettleMarket", sa)
 
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, banner), false)
         }
 
         if raw_target == "/predict/claim" {
@@ -1094,7 +1111,7 @@ func handle_remote_request(
             ok1, res1 := broadcast_call_and_wait(rhost, rport, chain_id, usr, domain + "/r/aion/predict", "ClaimPayout", a1)
             var banner str = "<div class=\"gno-alert\"><strong>Payout Claimed On-Chain (gnoprove solvent escrow):</strong> <code>" + markdown.html_escape(usr) + "</code> &rarr; <code>" + markdown.html_escape(short_hash_web(res1)) + "</code></div>"
             if !ok1 { banner = "<div class=\"gno-alert gno-alert-warning\"><strong>Claim Rejected:</strong> " + markdown.html_escape(res1) + "</div>" }
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, banner), false)
         }
 
         if raw_target == "/predict/appeal" {
@@ -1106,7 +1123,7 @@ func handle_remote_request(
             ok1, res1 := broadcast_call_and_wait(rhost, rport, chain_id, "charlie", domain + "/r/aion/ai_judge", "AppealSupremeCourt", a1)
             var banner str = "<div class=\"gno-alert gno-alert-warning\"><strong>Escalated to 0.5% Human Supreme Court!</strong> Appeal bond (500,000 AION) posted by <code>charlie</code>.</div>"
             if !ok1 { banner = "<div class=\"gno-alert gno-alert-warning\"><strong>Appeal Error:</strong> " + markdown.html_escape(res1) + "</div>" }
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, banner), false)
         }
 
         if raw_target == "/predict/supreme" {
@@ -1122,35 +1139,35 @@ func handle_remote_request(
             push(mut sa, "")
             _, _ = broadcast_call_and_wait(rhost, rport, chain_id, "bob", domain + "/r/aion/predict", "SettleMarket", sa)
             banner := "<div class=\"gno-alert\"><strong>Supreme Court Final Ruling Committed:</strong> Market overridden to <strong>" + markdown.html_escape(verdict) + "</strong>!</div>"
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, banner), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, banner), false)
         }
 
-        return GnoWebResponse{status: 404, content_type: "text/plain", csp: csp, location: "", body: "unknown POST action", cache_hit: false}
+        return gnoweb.make_web_response(404, "text/plain", csp, "", "unknown POST action", false)
     }
 
     if method != "GET" && method != "HEAD" {
-        return GnoWebResponse{status: 405, content_type: "text/plain; charset=utf-8", csp: csp, location: "", body: "Method Not Allowed", cache_hit: false}
+        return gnoweb.make_web_response(405, "text/plain; charset=utf-8", csp, "", "Method Not Allowed", false)
     }
     if raw_target == "/robots.txt" {
-        return GnoWebResponse{status: 200, content_type: "text/plain; charset=utf-8", csp: csp, location: "", body: "User-agent: *\nAllow: /\n", cache_hit: false}
+        return gnoweb.make_web_response(200, "text/plain; charset=utf-8", csp, "", "User-agent: *\nAllow: /\n", false)
     }
     if raw_target == "/static/predict.js" {
-        return GnoWebResponse{status: 200, content_type: "application/javascript; charset=utf-8", csp: csp, location: "", body: predict_client_js(), cache_hit: false}
+        return gnoweb.make_web_response(200, "application/javascript; charset=utf-8", csp, "", predict_client_js(), false)
     }
     if raw_target == "/explorer" {
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_explorer_page(rhost, rport, chain_id, domain), cache_hit: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_explorer_page(rhost, rport, chain_id, domain, dev_mode), false)
     }
     if raw_target == "/predict" {
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_predict_page(rhost, rport, chain_id, domain, ""), cache_hit: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_predict_page(rhost, rport, chain_id, domain, ""), false)
     }
 
     u := weburl.parse_url(raw_target, domain)
     if !u.is_valid {
         em := PageMeta{title: "Bad Request", description: "", chain_id: chain_id, domain: domain, path: raw_target, cert_hash: "", has_static: false}
-        return GnoWebResponse{status: 400, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_error(em, 400, "Bad Request", "Malformed URL"), cache_hit: false}
+        return gnoweb.make_web_response(400, "text/html; charset=utf-8", csp, "", components.render_view_error(em, 400, "Bad Request", "Malformed URL"), false)
     }
     if u.kind == weburl.KIND_PLAYGROUND || u.kind == weburl.KIND_RUN {
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_playground_page(chain_id, domain, "", "", ""), cache_hit: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_playground_page(chain_id, domain, "", "", ""), false)
     }
     if u.kind == weburl.KIND_STATIC {
         var rel str = u.path
@@ -1158,23 +1175,23 @@ func handle_remote_request(
         else if weburl.url_has_prefix(rel, "/public/") { rel = str_slice(rel, 8, len(rel)) }
         if map_has(static_app.static_idx, rel) {
             asset := static_app.static_list[map_get(static_app.static_idx, rel)]
-            return GnoWebResponse{status: 200, content_type: asset.content_type, csp: csp, location: "", body: asset.body, cache_hit: false}
+            return gnoweb.make_web_response(200, asset.content_type, csp, "", asset.body, false)
         }
-        return GnoWebResponse{status: 404, content_type: "text/plain", csp: csp, location: "", body: "static asset not found: " + rel, cache_hit: false}
+        return gnoweb.make_web_response(404, "text/plain", csp, "", "static asset not found: " + rel, false)
     }
     if u.kind == weburl.KIND_HOME {
         hc, hmd := rpc_abci_raw(rhost, rport, "vm/qrender", domain + "/r/gnoland/home:")
         if hc == 200 {
             if str_find(accept, "text/markdown") >= 0 {
-                return GnoWebResponse{status: 200, content_type: "text/markdown; charset=utf-8", csp: csp, location: "", body: hmd, cache_hit: false}
+                return gnoweb.make_web_response(200, "text/markdown; charset=utf-8", csp, "", hmd, false)
             }
             pm := PageMeta{title: "Home", description: "Aion.land Live Testchain", chain_id: chain_id, domain: domain, path: "/r/gnoland/home", cert_hash: "", has_static: false}
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_realm(pm, hmd), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_view_realm(pm, hmd), false)
         }
         _, praw := rpc_abci_raw(rhost, rport, "vm/qpaths", "")
         paths := gnoweb.split_lines_nonempty(praw)
         pm := PageMeta{title: "Home", description: "Aion.land Directory", chain_id: chain_id, domain: domain, path: "/", cert_hash: "", has_static: false}
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_directory(pm, "Deployed Realms & Packages", paths), cache_hit: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_view_directory(pm, "Deployed Realms & Packages", paths), false)
     }
     if u.kind == weburl.KIND_STATUS {
         _, st_js := rpc_get(rhost, rport, "/status")
@@ -1182,17 +1199,17 @@ func handle_remote_request(
         paths := gnoweb.split_lines_nonempty(praw)
         h := gnoclient.parse_json_i64_field(st_js, "latest_block_height")
         if str_find(accept, "application/json") >= 0 {
-            return GnoWebResponse{status: 200, content_type: "application/json; charset=utf-8", csp: csp, location: "", body: st_js, cache_hit: false}
+            return gnoweb.make_web_response(200, "application/json; charset=utf-8", csp, "", st_js, false)
         }
         pm := PageMeta{title: "Status", description: "Live 4-Node Status", chain_id: chain_id, domain: domain, path: "/status", cert_hash: "", has_static: false}
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_status(pm, h, st_js, len(paths)), cache_hit: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_view_status(pm, h, st_js, len(paths)), false)
     }
     if u.kind == weburl.KIND_MAP {
         _, praw := rpc_abci_raw(rhost, rport, "vm/qpaths", "")
         paths := gnoweb.split_lines_nonempty(praw)
         pm := PageMeta{title: "Chain Map", description: "Deployed Packages", chain_id: chain_id, domain: domain, path: "/map", cert_hash: "", has_static: false}
         svg := components.render_dep_graph_svg(domain + " (" + i64_to_str(len(paths)) + " active pkgs)", paths)
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_layout(pm, "<div class=\"card\"><h1>Chain Map (" + i64_to_str(len(paths)) + " active packages)</h1>" + svg + "</div>"), cache_hit: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_layout(pm, "<div class=\"card\"><h1>Chain Map (" + i64_to_str(len(paths)) + " active packages)</h1>" + svg + "</div>"), false)
     }
     if u.kind == weburl.KIND_SEARCH {
         q := weburl.url_decode_basic(weburl.url_query_get(u.query, "q"))
@@ -1207,20 +1224,35 @@ func handle_remote_request(
             i++
         }
         pm := PageMeta{title: "Search", description: "OmniSearch", chain_id: chain_id, domain: domain, path: "/search", cert_hash: "", has_static: false}
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_directory(pm, "Search \"" + q + "\" (" + i64_to_str(len(matched)) + ")", matched), cache_hit: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_view_directory(pm, "Search \"" + q + "\" (" + i64_to_str(len(matched)) + ")", matched), false)
     }
     if u.kind == weburl.KIND_USER {
-        addr_s := str_slice(u.path, 3, len(u.path))
+        raw_u := str_slice(u.path, 3, len(u.path))
+        var addr_s str = raw_u
+        if !weburl.url_has_prefix(raw_u, "g1") && len(raw_u) > 0 {
+            rc1, res1 := rpc_abci_raw(rhost, rport, "vm/qeval", domain + "/r/sys/users.Resolve(\"" + raw_u + "\")")
+            if rc1 == 200 && weburl.url_has_prefix(res1, "g1") {
+                addr_s = res1
+            } else {
+                rc2, res2 := rpc_abci_raw(rhost, rport, "vm/qeval", domain + "/r/sys/users.ResolveName(\"" + raw_u + "\")")
+                if rc2 == 200 && str_find(res2, "g1") >= 0 {
+                    g1p := str_find(res2, "g1")
+                    if g1p >= 0 && g1p + 40 <= len(res2) {
+                        addr_s = str_slice(res2, g1p, g1p + 40)
+                    }
+                }
+            }
+        }
         _, acc_js := rpc_abci_raw(rhost, rport, "auth/accounts/" + addr_s, "")
         _, bal_s := rpc_abci_raw(rhost, rport, "bank/balances/" + addr_s, "")
-        pm := PageMeta{title: addr_s, description: "Account", chain_id: chain_id, domain: domain, path: u.path, cert_hash: "", has_static: false}
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_user(pm, addr_s, bal_s, acc_js), cache_hit: false}
+        pm := PageMeta{title: raw_u, description: "Account", chain_id: chain_id, domain: domain, path: u.path, cert_hash: "", has_static: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_view_user(pm, addr_s, bal_s, acc_js), false)
     }
     if u.kind == weburl.KIND_REALM || u.kind == weburl.KIND_PURE {
         mc, meta_js := rpc_abci_raw(rhost, rport, "vm/qpkgmeta_json", u.pkg_path)
         if mc != 200 {
             em := PageMeta{title: "Not Found", description: "", chain_id: chain_id, domain: domain, path: u.path, cert_hash: "", has_static: false}
-            return GnoWebResponse{status: 404, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_error(em, 404, "Package Not Found", u.pkg_path), cache_hit: false}
+            return gnoweb.make_web_response(404, "text/html; charset=utf-8", csp, "", components.render_view_error(em, 404, "Package Not Found", u.pkg_path), false)
         }
         cert_h := gnoclient.parse_json_str_field(meta_js, "cert_hash")
         pm := PageMeta{title: u.path, description: u.pkg_path, chain_id: chain_id, domain: domain, path: u.path, cert_hash: cert_h, has_static: false}
@@ -1235,28 +1267,45 @@ func handle_remote_request(
                 push(mut views, SourceFileView{name: fnames[fi], body: fb})
                 fi++
             }
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_source(pm, u.pkg_path, views, u.file_param), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_view_source(pm, u.pkg_path, views, u.file_param), false)
         }
         if weburl.url_is_help(u) {
             _, fjs := rpc_abci_raw(rhost, rport, "vm/qfuncs", u.pkg_path)
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: render_interactive_help_page(pm, u.pkg_path, fjs), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", render_interactive_help_page(pm, u.pkg_path, fjs, u.query, dev_mode), false)
         }
         if u.mode == weburl.MODE_OVERVIEW || u.mode == weburl.MODE_STATE {
             _, st_raw := rpc_abci_raw(rhost, rport, "vm/qstorage", u.pkg_path)
             body := "<div class=\"card\"><h1>Overview: " + markdown.html_escape(u.pkg_path) + "</h1><h2>Metadata</h2><pre>" + markdown.html_escape(meta_js) + "</pre><h2>Storage</h2><pre>" + markdown.html_escape(st_raw) + "</pre></div>"
-            return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_layout(pm, body), cache_hit: false}
+            return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_layout(pm, body), false)
         }
         rc, md_out := rpc_abci_raw(rhost, rport, "vm/qrender", u.pkg_path + ":" + weburl.url_encode_render_args(u))
         if rc != 200 {
-            return GnoWebResponse{status: 500, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_error(pm, 500, "Render Error", md_out), cache_hit: false}
+            return gnoweb.make_web_response(500, "text/html; charset=utf-8", csp, "", components.render_view_error(pm, 500, "Render Error", md_out), false)
         }
         if str_find(accept, "text/markdown") >= 0 || u.mode == weburl.MODE_RAW {
-            return GnoWebResponse{status: 200, content_type: "text/markdown; charset=utf-8", csp: csp, location: "", body: md_out, cache_hit: false}
+            return gnoweb.make_web_response(200, "text/markdown; charset=utf-8", csp, "", md_out, false)
         }
-        return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_realm(pm, md_out), cache_hit: false}
+        return gnoweb.make_web_response(200, "text/html; charset=utf-8", csp, "", components.render_view_realm(pm, md_out), false)
     }
     em404 := PageMeta{title: "Not Found", description: "", chain_id: chain_id, domain: domain, path: u.path, cert_hash: "", has_static: false}
-    return GnoWebResponse{status: 404, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_error(em404, 404, "Not Found", u.path), cache_hit: false}
+    return gnoweb.make_web_response(404, "text/html; charset=utf-8", csp, "", components.render_view_error(em404, 404, "Not Found", u.path), false)
+}
+
+func handle_remote_request(
+    static_app Ref[GnoWebApp],
+    rhost str, rport i64,
+    chain_id str, domain str,
+    dev_mode bool,
+    raw_req str,
+    method str, raw_target str, accept str, req_body str
+) GnoWebResponse {
+    csp := gnoweb.make_csp_header_with_nonce(gen_csp_nonce())
+    inm := parse_if_none_match_header(raw_req)
+    resp := handle_remote_request_inner(static_app, rhost, rport, chain_id, domain, dev_mode, csp, raw_req, method, raw_target, accept, req_body)
+    if method == "GET" || method == "HEAD" {
+        return gnoweb.gnoweb_apply_conditional_etag(resp, inm)
+    }
+    return resp
 }
 
 func main() i64 {
@@ -1345,7 +1394,8 @@ func main() i64 {
                 resp := handle_remote_request(web, rhost, rport, chain_id, domain, dev_mode, raw, method, target, accept, body)
                 _ = tcp_write(cfd, gnoweb.format_http_response(resp))
             } else {
-                resp := gnoweb.gnoweb_handle(mut web, method, target, accept)
+                inm := parse_if_none_match_header(raw)
+                resp := gnoweb.gnoweb_handle_ex(mut web, method, target, accept, body, inm, gen_csp_nonce())
                 _ = tcp_write(cfd, gnoweb.format_http_response(resp))
             }
             _ = tcp_close(cfd)

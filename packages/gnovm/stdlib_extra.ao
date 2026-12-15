@@ -705,8 +705,13 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
         if fn_name == "QueryEscape" && len(args) >= 1 {
             return val_str(stdlib_url_escape(args[0].sval)), 1
         }
-        if fn_name == "QueryUnescape" && len(args) >= 1 {
-            u, e := stdlib_url_unescape(args[0].sval, 1)
+        if fn_name == "PathEscape" && len(args) >= 1 {
+            return val_str(gno_str_replace_all(stdlib_url_escape(args[0].sval), "+", "%20")), 1
+        }
+        if (fn_name == "QueryUnescape" || fn_name == "PathUnescape") && len(args) >= 1 {
+            var psp i64 = 1
+            if fn_name == "PathUnescape" { psp = 0 }
+            u, e := stdlib_url_unescape(args[0].sval, psp)
             var mv Ref[GnoVal] = make_val(10, "multi")
             push(mut mv.elems, heap_alloc(mut m, val_str(u)))
             if len(e) > 0 {
@@ -820,6 +825,32 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
             }
             return val_ptr(heap_alloc(mut m, rv), "*strings.Replacer"), 1
         }
+        if fn_name == "CutPrefix" && len(args) >= 2 {
+            s := args[0].sval
+            pfx := args[1].sval
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            if len(s) >= len(pfx) && str_slice(s, 0, len(pfx)) == pfx {
+                push(mut mv.elems, heap_alloc(mut m, val_str(str_slice(s, len(pfx), len(s)))))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(1)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_str(s)))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(0)))
+            }
+            return mv, 1
+        }
+        if fn_name == "CutSuffix" && len(args) >= 2 {
+            s := args[0].sval
+            sfx := args[1].sval
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            if len(s) >= len(sfx) && str_slice(s, len(s) - len(sfx), len(s)) == sfx {
+                push(mut mv.elems, heap_alloc(mut m, val_str(str_slice(s, 0, len(s) - len(sfx)))))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(1)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_str(s)))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(0)))
+            }
+            return mv, 1
+        }
     }
     if pkg_alias == "html" {
         if fn_name == "EscapeString" && len(args) >= 1 {
@@ -862,7 +893,424 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
             return val_int(256, "int"), 1
         }
     }
+    if pkg_alias == "path" {
+        if fn_name == "Join" {
+            var out str = ""
+            var ai i64 = 0
+            for ai < len(args) {
+                p := args[ai].sval
+                if len(p) > 0 {
+                    if len(out) == 0 {
+                        out = p
+                    } else {
+                        out = out + "/" + p
+                    }
+                }
+                ai++
+            }
+            return val_str(stdlib_path_clean(out)), 1
+        }
+        if fn_name == "Clean" && len(args) >= 1 {
+            return val_str(stdlib_path_clean(args[0].sval)), 1
+        }
+        if fn_name == "Base" && len(args) >= 1 {
+            return val_str(stdlib_path_base(args[0].sval)), 1
+        }
+        if fn_name == "Dir" && len(args) >= 1 {
+            return val_str(stdlib_path_dir(args[0].sval)), 1
+        }
+        if fn_name == "Ext" && len(args) >= 1 {
+            s := args[0].sval
+            var i i64 = len(s) - 1
+            for i >= 0 && str_byte(s, i) != 47 {
+                if str_byte(s, i) == 46 {
+                    return val_str(str_slice(s, i, len(s))), 1
+                }
+                i--
+            }
+            return val_str(""), 1
+        }
+    }
+    if pkg_alias == "json" {
+        if fn_name == "Marshal" && len(args) >= 1 {
+            js := stdlib_json_marshal(m, args[0], 0)
+            var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            var j i64 = 0
+            for j < len(js) {
+                push(mut arr.elems, heap_alloc(mut m, val_int(str_byte(js, j), "uint8")))
+                j++
+            }
+            var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.arr_cell = heap_alloc(mut m, arr)
+            sl.offset = 0
+            sl.length = len(arr.elems)
+            sl.capacity = len(arr.elems)
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, sl))
+            push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            return mv, 1
+        }
+        if fn_name == "Unmarshal" && len(args) >= 2 {
+            var raw str = ""
+            if args[0].kind == 5 && args[0].arr_cell >= 0 {
+                arr := heap_get(m, args[0].arr_cell)
+                var bs []u8 = make([]u8, 0)
+                var k i64 = 0
+                for k < args[0].length {
+                    push(mut bs, u8(heap_get(m, arr.elems[args[0].offset + k]).ival & 255))
+                    k++
+                }
+                raw = bytes_to_str(bs)
+            } else if args[0].kind == 3 {
+                raw = args[0].sval
+            }
+            if args[1].kind == 7 && args[1].target_cell >= 0 {
+                pv, _, perr := stdlib_json_parse_val(mut m, raw, 0, heap_get(m, args[1].target_cell))
+                if len(perr) > 0 {
+                    return val_str(perr), 1
+                }
+                heap_set(mut m, args[1].target_cell, pv)
+                return val_nil(), 1
+            }
+            return val_str("json: Unmarshal(non-pointer)"), 1
+        }
+    }
     return val_nil(), 0
+}
+
+func stdlib_path_clean(p str) str {
+    if len(p) == 0 { return "." }
+    var rooted i64 = 0
+    if str_byte(p, 0) == 47 { rooted = 1 }
+    var parts []str = make([]str, 0)
+    var i i64 = 0
+    for i < len(p) {
+        for i < len(p) && str_byte(p, i) == 47 { i++ }
+        if i >= len(p) { break }
+        st := i
+        for i < len(p) && str_byte(p, i) != 47 { i++ }
+        seg := str_slice(p, st, i)
+        if seg == "." {
+            continue
+        } else if seg == ".." {
+            if len(parts) > 0 && parts[len(parts) - 1] != ".." {
+                var nparts []str = make([]str, 0)
+                var k i64 = 0
+                for k < len(parts) - 1 {
+                    push(mut nparts, parts[k])
+                    k++
+                }
+                parts = nparts
+            } else if rooted == 0 {
+                push(mut parts, "..")
+            }
+        } else {
+            push(mut parts, seg)
+        }
+    }
+    if len(parts) == 0 {
+        if rooted == 1 { return "/" }
+        return "."
+    }
+    var out str = ""
+    if rooted == 1 { out = "/" }
+    var k i64 = 0
+    for k < len(parts) {
+        if k > 0 { out = out + "/" }
+        out = out + parts[k]
+        k++
+    }
+    return out
+}
+
+func stdlib_path_base(p str) str {
+    if len(p) == 0 { return "." }
+    var end i64 = len(p)
+    for end > 0 && str_byte(p, end - 1) == 47 { end-- }
+    if end == 0 { return "/" }
+    var i i64 = end - 1
+    for i >= 0 && str_byte(p, i) != 47 { i-- }
+    return str_slice(p, i + 1, end)
+}
+
+func stdlib_path_dir(p str) str {
+    var i i64 = len(p) - 1
+    for i >= 0 && str_byte(p, i) != 47 { i-- }
+    if i < 0 { return "." }
+    return stdlib_path_clean(str_slice(p, 0, i + 1))
+}
+
+func stdlib_json_escape_str(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        c := str_byte(s, i)
+        if c == 34 {
+            push(mut out, u8(92))
+            push(mut out, u8(34))
+        } else if c == 92 {
+            push(mut out, u8(92))
+            push(mut out, u8(92))
+        } else if c == 10 {
+            push(mut out, u8(92))
+            push(mut out, u8(110))
+        } else if c == 13 {
+            push(mut out, u8(92))
+            push(mut out, u8(114))
+        } else if c == 9 {
+            push(mut out, u8(92))
+            push(mut out, u8(116))
+        } else {
+            push(mut out, u8(c))
+        }
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func stdlib_json_marshal(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
+    if is_nil(v) || v.kind == 0 || depth > 24 { return "null" }
+    if v.kind == 7 {
+        if v.target_cell < 0 { return "null" }
+        return stdlib_json_marshal(m, heap_get(m, v.target_cell), depth + 1)
+    }
+    if v.kind == 1 { return i64_to_str(v.ival) }
+    if v.kind == 2 {
+        if v.ival != 0 { return "true" }
+        return "false"
+    }
+    if v.kind == 3 { return "\"" + stdlib_json_escape_str(v.sval) + "\"" }
+    if v.kind == 11 { return f64_to_str(v.fval) }
+    if v.kind == 4 {
+        var out str = "["
+        var i i64 = 0
+        for i < len(v.elems) {
+            if i > 0 { out = out + "," }
+            out = out + stdlib_json_marshal(m, heap_get(m, v.elems[i]), depth + 1)
+            i++
+        }
+        return out + "]"
+    }
+    if v.kind == 5 {
+        if v.arr_cell < 0 { return "null" }
+        arr := heap_get(m, v.arr_cell)
+        var out str = "["
+        var i i64 = 0
+        for i < v.length {
+            if i > 0 { out = out + "," }
+            out = out + stdlib_json_marshal(m, heap_get(m, arr.elems[v.offset + i]), depth + 1)
+            i++
+        }
+        return out + "]"
+    }
+    if v.kind == 6 {
+        var out str = "{"
+        var first i64 = 1
+        var i i64 = 0
+        for i < len(v.field_names) {
+            fnm := v.field_names[i]
+            if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
+                if first == 0 { out = out + "," }
+                first = 0
+                cid := map_get(v.field_cells, fnm)
+                out = out + "\"" + stdlib_json_escape_str(fnm) + "\":" + stdlib_json_marshal(m, heap_get(m, cid), depth + 1)
+            }
+            i++
+        }
+        return out + "}"
+    }
+    if v.kind == 8 {
+        var out str = "{"
+        var i i64 = 0
+        for i < len(v.map_keys) {
+            if i > 0 { out = out + "," }
+            k := v.map_keys[i]
+            cid := map_get(v.map_entries, k)
+            out = out + "\"" + stdlib_json_escape_str(k) + "\":" + stdlib_json_marshal(m, heap_get(m, cid), depth + 1)
+            i++
+        }
+        return out + "}"
+    }
+    return "null"
+}
+
+func stdlib_json_skip_ws(s str, pos i64) i64 {
+    var i i64 = pos
+    for i < len(s) {
+        c := str_byte(s, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i++
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+func stdlib_json_parse_str(s str, pos i64) (str, i64, str) {
+    if pos >= len(s) || str_byte(s, pos) != 34 {
+        return "", pos, "json: expected string"
+    }
+    var i i64 = pos + 1
+    var out []u8 = make([]u8, 0)
+    for i < len(s) {
+        c := str_byte(s, i)
+        if c == 34 {
+            return bytes_to_str(out), i + 1, ""
+        }
+        if c == 92 && i + 1 < len(s) {
+            nc := str_byte(s, i + 1)
+            if nc == 110 { push(mut out, u8(10)) }
+            else if nc == 114 { push(mut out, u8(13)) }
+            else if nc == 116 { push(mut out, u8(9)) }
+            else { push(mut out, u8(nc)) }
+            i = i + 2
+            continue
+        }
+        push(mut out, u8(c))
+        i++
+    }
+    return "", i, "json: unterminated string"
+}
+
+func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[GnoVal]) (Ref[GnoVal], i64, str) {
+    pos := stdlib_json_skip_ws(s, pos_in)
+    if pos >= len(s) { return val_nil(), pos, "json: unexpected EOF" }
+    c := str_byte(s, pos)
+    if c == 34 { // string
+        sv, np, err := stdlib_json_parse_str(s, pos)
+        if len(err) > 0 { return val_nil(), np, err }
+        var out Ref[GnoVal] = val_str(sv)
+        if !is_nil(dst) && dst.type_name == "address" { out.type_name = "address" }
+        return out, np, ""
+    }
+    if c == 116 && pos + 4 <= len(s) && str_slice(s, pos, pos + 4) == "true" {
+        return val_bool(1), pos + 4, ""
+    }
+    if c == 102 && pos + 5 <= len(s) && str_slice(s, pos, pos + 5) == "false" {
+        return val_bool(0), pos + 5, ""
+    }
+    if c == 110 && pos + 4 <= len(s) && str_slice(s, pos, pos + 4) == "null" {
+        return val_nil(), pos + 4, ""
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        st := pos
+        var i i64 = pos
+        if c == 45 { i++ }
+        for i < len(s) && str_byte(s, i) >= 48 && str_byte(s, i) <= 57 { i++ }
+        var is_f i64 = 0
+        if i < len(s) && str_byte(s, i) == 46 {
+            is_f = 1
+            i++
+            for i < len(s) && str_byte(s, i) >= 48 && str_byte(s, i) <= 57 { i++ }
+        }
+        ns := str_slice(s, st, i)
+        if is_f == 1 {
+            return val_float(str_to_f64(ns), "float64"), i, ""
+        }
+        var tn str = "int"
+        if !is_nil(dst) && dst.kind == 1 && len(dst.type_name) > 0 { tn = dst.type_name }
+        return val_int(str_to_i64(ns), tn), i, ""
+    }
+    if c == 91 { // '[' array
+        var arr Ref[GnoVal] = make_val(4, "[]any")
+        var i i64 = stdlib_json_skip_ws(s, pos + 1)
+        if i < len(s) && str_byte(s, i) == 93 {
+            var sl Ref[GnoVal] = make_val(5, "[]any")
+            sl.arr_cell = heap_alloc(mut m, arr)
+            return sl, i + 1, ""
+        }
+        for i < len(s) {
+            ev, np, err := stdlib_json_parse_val(mut m, s, i, val_nil())
+            if len(err) > 0 { return val_nil(), np, err }
+            push(mut arr.elems, heap_alloc(mut m, ev))
+            i = stdlib_json_skip_ws(s, np)
+            if i < len(s) && str_byte(s, i) == 44 {
+                i = stdlib_json_skip_ws(s, i + 1)
+                continue
+            }
+            if i < len(s) && str_byte(s, i) == 93 {
+                var sl Ref[GnoVal] = make_val(5, "[]any")
+                if !is_nil(dst) && dst.kind == 5 && len(dst.type_name) > 0 { sl.type_name = dst.type_name }
+                sl.arr_cell = heap_alloc(mut m, arr)
+                sl.length = len(arr.elems)
+                sl.capacity = len(arr.elems)
+                return sl, i + 1, ""
+            }
+            return val_nil(), i, "json: expected , or ]"
+        }
+        return val_nil(), i, "json: unterminated array"
+    }
+    if c == 123 { // '{' object -> struct or map[string]any
+        var use_struct i64 = 0
+        if !is_nil(dst) && dst.kind == 6 { use_struct = 1 }
+        var obj Ref[GnoVal] = dst
+        if use_struct == 0 {
+            obj = make_val(8, "map[string]any")
+            obj.key_type = "string"
+            obj.elem_type = "any"
+        }
+        var i i64 = stdlib_json_skip_ws(s, pos + 1)
+        if i < len(s) && str_byte(s, i) == 125 {
+            return obj, i + 1, ""
+        }
+        for i < len(s) {
+            k, np1, e1 := stdlib_json_parse_str(s, i)
+            if len(e1) > 0 { return val_nil(), np1, e1 }
+            i = stdlib_json_skip_ws(s, np1)
+            if i >= len(s) || str_byte(s, i) != 58 { return val_nil(), i, "json: expected :" }
+            var fdst Ref[GnoVal] = val_nil()
+            var target_fn str = ""
+            if use_struct == 1 {
+                var fi i64 = 0
+                for fi < len(obj.field_names) {
+                    fnm := obj.field_names[fi]
+                    if fnm == k || stdlib_ascii_lower(fnm) == stdlib_ascii_lower(k) {
+                        target_fn = fnm
+                        fdst = heap_get(m, map_get(obj.field_cells, fnm))
+                        break
+                    }
+                    fi++
+                }
+            }
+            v, np2, e2 := stdlib_json_parse_val(mut m, s, i + 1, fdst)
+            if len(e2) > 0 { return val_nil(), np2, e2 }
+            if use_struct == 1 {
+                if len(target_fn) > 0 {
+                    heap_set(mut m, map_get(obj.field_cells, target_fn), v)
+                }
+            } else {
+                if map_has(obj.map_entries, k) == 0 {
+                    push(mut obj.map_keys, k)
+                }
+                map_set(mut obj.map_entries, k, heap_alloc(mut m, v))
+                map_set(mut obj.map_key_cells, k, heap_alloc(mut m, val_str(k)))
+            }
+            i = stdlib_json_skip_ws(s, np2)
+            if i < len(s) && str_byte(s, i) == 44 {
+                i = stdlib_json_skip_ws(s, i + 1)
+                continue
+            }
+            if i < len(s) && str_byte(s, i) == 125 {
+                return obj, i + 1, ""
+            }
+            return val_nil(), i, "json: expected , or }"
+        }
+        return val_nil(), i, "json: unterminated object"
+    }
+    return val_nil(), pos, "json: invalid token"
+}
+
+func stdlib_ascii_lower(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        var c i64 = str_byte(s, i)
+        if c >= 65 && c <= 90 { c = c + 32 }
+        push(mut out, u8(c))
+        i++
+    }
+    return bytes_to_str(out)
 }
 
 func stdlib_html_escape(s str) str {
@@ -1415,6 +1863,14 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             if map_has(rv.map_entries, args[0].sval) == 1 { return val_bool(1) }
             return val_bool(0)
         }
+        if mn == "Del" && len(args) >= 1 {
+            k := args[0].sval
+            if map_has(rv.map_entries, k) == 1 {
+                map_del(mut rv.map_entries, k)
+                map_del(mut rv.map_key_cells, k)
+            }
+            return val_nil()
+        }
         if mn == "Set" && len(args) >= 2 {
             k := args[0].sval
             v := args[1].sval
@@ -1490,4 +1946,215 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
         if mn == "String" { return val_str(rv.sval) }
     }
     return val_nil()
+}
+
+func gno_pad2(n i64) str {
+    if n < 10 { return "0" + i64_to_str(n) }
+    return i64_to_str(n)
+}
+
+func gno_pad4(n i64) str {
+    if n < 10 { return "000" + i64_to_str(n) }
+    if n < 100 { return "00" + i64_to_str(n) }
+    if n < 1000 { return "0" + i64_to_str(n) }
+    return i64_to_str(n)
+}
+
+func gno_unix_to_utc(sec_in i64) (i64, i64, i64, i64, i64, i64) {
+    var sec i64 = sec_in
+    var days i64 = sec / 86400
+    var rem i64 = sec % 86400
+    if rem < 0 {
+        rem = rem + 86400
+        days = days - 1
+    }
+    hh := rem / 3600
+    mm := (rem % 3600) / 60
+    ss := rem % 60
+    z := days + 719468
+    var era i64 = z / 146097
+    if z < 0 { era = (z - 146096) / 146097 }
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y i64 = yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    d := doy - (153 * mp + 2) / 5 + 1
+    var m i64 = mp + 3
+    if mp >= 10 { m = mp - 9 }
+    if m <= 2 { y = y + 1 }
+    return y, m, d, hh, mm, ss
+}
+
+func gno_str_replace_all(s str, old_s str, new_s str) str {
+    if len(old_s) == 0 { return s }
+    var out str = ""
+    var pos i64 = 0
+    for pos < len(s) {
+        idx := str_find(str_slice(s, pos, len(s)), old_s)
+        if idx < 0 {
+            out = out + str_slice(s, pos, len(s))
+            break
+        }
+        out = out + str_slice(s, pos, pos + idx) + new_s
+        pos = pos + idx + len(old_s)
+    }
+    return out
+}
+
+func gno_month_name(mo i64, short_name i64) str {
+    if short_name == 1 {
+        if mo == 1 { return "Jan" }
+        if mo == 2 { return "Feb" }
+        if mo == 3 { return "Mar" }
+        if mo == 4 { return "Apr" }
+        if mo == 5 { return "May" }
+        if mo == 6 { return "Jun" }
+        if mo == 7 { return "Jul" }
+        if mo == 8 { return "Aug" }
+        if mo == 9 { return "Sep" }
+        if mo == 10 { return "Oct" }
+        if mo == 11 { return "Nov" }
+        return "Dec"
+    }
+    if mo == 1 { return "January" }
+    if mo == 2 { return "February" }
+    if mo == 3 { return "March" }
+    if mo == 4 { return "April" }
+    if mo == 5 { return "May" }
+    if mo == 6 { return "June" }
+    if mo == 7 { return "July" }
+    if mo == 8 { return "August" }
+    if mo == 9 { return "September" }
+    if mo == 10 { return "October" }
+    if mo == 11 { return "November" }
+    return "December"
+}
+
+func gno_layout_match_at(s str, pos i64, tok str) i64 {
+    if pos + len(tok) > len(s) { return 0 }
+    if str_slice(s, pos, pos + len(tok)) == tok { return 1 }
+    return 0
+}
+
+func gno_format_time_layout(sec i64, layout str) str {
+    y, mo, d, hh, mm, ss := gno_unix_to_utc(sec)
+    var h12 i64 = hh % 12
+    if h12 == 0 { h12 = 12 }
+    var ampm str = "am"
+    var ampm_u str = "AM"
+    if hh >= 12 {
+        ampm = "pm"
+        ampm_u = "PM"
+    }
+    var out str = ""
+    var pos i64 = 0
+    for pos < len(layout) {
+        if gno_layout_match_at(layout, pos, "January") == 1 {
+            out = out + gno_month_name(mo, 0)
+            pos = pos + 7
+        } else if gno_layout_match_at(layout, pos, "Z07:00") == 1 {
+            out = out + "Z"
+            pos = pos + 6
+        } else if gno_layout_match_at(layout, pos, "-07:00") == 1 {
+            out = out + "+00:00"
+            pos = pos + 6
+        } else if gno_layout_match_at(layout, pos, "-0700") == 1 {
+            out = out + "+0000"
+            pos = pos + 5
+        } else if gno_layout_match_at(layout, pos, "2006") == 1 {
+            out = out + gno_pad4(y)
+            pos = pos + 4
+        } else if gno_layout_match_at(layout, pos, "Jan") == 1 {
+            out = out + gno_month_name(mo, 1)
+            pos = pos + 3
+        } else if gno_layout_match_at(layout, pos, "MST") == 1 {
+            out = out + "UTC"
+            pos = pos + 3
+        } else if gno_layout_match_at(layout, pos, "01") == 1 {
+            out = out + gno_pad2(mo)
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "02") == 1 {
+            out = out + gno_pad2(d)
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "_2") == 1 {
+            if d < 10 { out = out + " " + i64_to_str(d) } else { out = out + i64_to_str(d) }
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "15") == 1 {
+            out = out + gno_pad2(hh)
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "03") == 1 {
+            out = out + gno_pad2(h12)
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "04") == 1 {
+            out = out + gno_pad2(mm)
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "05") == 1 {
+            out = out + gno_pad2(ss)
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "06") == 1 {
+            out = out + gno_pad2(y % 100)
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "3:") == 1 {
+            out = out + i64_to_str(h12) + ":"
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "PM") == 1 {
+            out = out + ampm_u
+            pos = pos + 2
+        } else if gno_layout_match_at(layout, pos, "pm") == 1 {
+            out = out + ampm
+            pos = pos + 2
+        } else {
+            out = out + str_slice(layout, pos, pos + 1)
+            pos = pos + 1
+        }
+    }
+    return out
+}
+
+func eval_time_method(tv Ref[GnoVal], tmn str, args []Ref[GnoVal]) Ref[GnoVal] {
+    if tmn == "Unix" { return val_int(tv.ival, "int64") }
+    if tmn == "UnixMilli" { return val_int(tv.ival * 1000, "int64") }
+    if tmn == "UnixMicro" { return val_int(tv.ival * 1000000, "int64") }
+    if tmn == "UnixNano" { return val_int(tv.ival * 1000000000, "int64") }
+    if tmn == "IsZero" {
+        if tv.ival == 0 { return val_bool(1) }
+        return val_bool(0)
+    }
+    if tmn == "UTC" || tmn == "Local" { return tv }
+    if tmn == "String" { return val_str(gno_format_time_layout(tv.ival, "2006-01-02 15:04:05 +0000 UTC")) }
+    if tmn == "Format" {
+        var lay str = "2006-01-02T15:04:05Z07:00"
+        if len(args) >= 1 && !is_nil(args[0]) { lay = args[0].sval }
+        return val_str(gno_format_time_layout(tv.ival, lay))
+    }
+    if tmn == "Before" && len(args) >= 1 && !is_nil(args[0]) {
+        if tv.ival < args[0].ival { return val_bool(1) }
+        return val_bool(0)
+    }
+    if tmn == "After" && len(args) >= 1 && !is_nil(args[0]) {
+        if tv.ival > args[0].ival { return val_bool(1) }
+        return val_bool(0)
+    }
+    if tmn == "Equal" && len(args) >= 1 && !is_nil(args[0]) {
+        if tv.ival == args[0].ival { return val_bool(1) }
+        return val_bool(0)
+    }
+    if tmn == "Add" && len(args) >= 1 && !is_nil(args[0]) {
+        var nt Ref[GnoVal] = make_val(6, "time.Time")
+        nt.ival = tv.ival + (args[0].ival / 1000000000)
+        return nt
+    }
+    if tmn == "Sub" && len(args) >= 1 && !is_nil(args[0]) {
+        return val_int((tv.ival - args[0].ival) * 1000000000, "time.Duration")
+    }
+    if tmn == "Truncate" { return tv }
+    y, mo, d, hh, mm, ss := gno_unix_to_utc(tv.ival)
+    if tmn == "Year" { return val_int(y, "int") }
+    if tmn == "Month" { return val_int(mo, "time.Month") }
+    if tmn == "Day" { return val_int(d, "int") }
+    if tmn == "Hour" { return val_int(hh, "int") }
+    if tmn == "Minute" { return val_int(mm, "int") }
+    if tmn == "Second" { return val_int(ss, "int") }
+    return val_str(gno_format_time_layout(tv.ival, "2006-01-02T15:04:05Z"))
 }
