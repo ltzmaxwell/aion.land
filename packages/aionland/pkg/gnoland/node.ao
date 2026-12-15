@@ -15,6 +15,7 @@ import "../../../tm2/pkg/crypto/tmhash"
 import "../../../tm2/pkg/p2p"
 import "../../../tm2/pkg/sdk"
 import "../../../tm2/pkg/std"
+import "../../../tm2/pkg/store"
 import "../sdk/vm"
 
 // 1:1 pure-Aion implementation of gnolang/gno/gno.land/pkg/gnoland/node_inmemory.go & node_params.go:
@@ -153,12 +154,17 @@ func new_inmemory_node(chain_id str, gs GnoGenesisState, opts AppOptions) (Ref[G
     return new_gnoland_node(gen, gs, opts, val_pv, p2p_nk, 26656)
 }
 
-// Submits a raw signed Tx to CheckTx + Mempool.
+// Submits a raw signed Tx to CheckTx + Mempool, rolling back check_cms if mempool rejects!
 func gnoland_node_submit_tx(mut nd Ref[GnoLandNode], tx_bytes []u8) (ResponseCheckTx, str) {
     if is_nil(nd) {
         return ResponseCheckTx{base: abci.response_err(1, "nil node"), gas_wanted: 0, gas_used: 0}, "nil node"
     }
     var app Ref[GnoLandApp] = nd.app
+    var ba Ref[BaseApp] = app.base
+    var prev_chk Ref[CacheMultiStore] = nil
+    if !is_nil(ba.check_cms) {
+        prev_chk = store.cms_clone(ba.check_cms)
+    }
     chk := gnoland_check_tx(mut app, RequestCheckTx{tx: tx_bytes, check_typ: 0})
     if chk.base.code != 0 {
         return chk, chk.base.log
@@ -166,6 +172,7 @@ func gnoland_node_submit_tx(mut nd Ref[GnoLandNode], tx_bytes []u8) (ResponseChe
     var mp Ref[CListMempool] = nd.mempool
     merr := mempool.mp_check_tx(mut mp, tx_bytes, chk.gas_wanted)
     if merr != "" {
+        ba.check_cms = prev_chk
         return chk, merr
     }
     return chk, ""

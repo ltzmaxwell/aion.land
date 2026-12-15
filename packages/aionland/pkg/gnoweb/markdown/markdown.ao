@@ -70,21 +70,48 @@ func md_input_size_valid(n i64) bool
 // 2. HTML Escaping, Slugification & XSS URL Validator
 // =========================================================================
 
+// O(N) HTML entity escaping using a flat byte buffer (prevents O(N^2) string allocation DoS).
 func html_escape(s str) str {
-    var out str = ""
+    var out []u8 = make([]u8, 0)
     var i i64 = 0
     n := len(s)
     for i < n {
         b := str_byte(s, i)
-        if b == 38 { out = out + "&amp;" }
-        else if b == 60 { out = out + "&lt;" }
-        else if b == 62 { out = out + "&gt;" }
-        else if b == 34 { out = out + "&quot;" }
-        else if b == 39 { out = out + "&#39;" }
-        else { out = out + str_slice(s, i, i + 1) }
+        if b == 38 {
+            push(mut out, u8(38))
+            push(mut out, u8(97))
+            push(mut out, u8(109))
+            push(mut out, u8(112))
+            push(mut out, u8(59))
+        } else if b == 60 {
+            push(mut out, u8(38))
+            push(mut out, u8(108))
+            push(mut out, u8(116))
+            push(mut out, u8(59))
+        } else if b == 62 {
+            push(mut out, u8(38))
+            push(mut out, u8(103))
+            push(mut out, u8(116))
+            push(mut out, u8(59))
+        } else if b == 34 {
+            push(mut out, u8(38))
+            push(mut out, u8(113))
+            push(mut out, u8(117))
+            push(mut out, u8(111))
+            push(mut out, u8(116))
+            push(mut out, u8(59))
+        } else if b == 39 {
+            push(mut out, u8(38))
+            push(mut out, u8(35))
+            push(mut out, u8(51))
+            push(mut out, u8(57))
+            push(mut out, u8(59))
+        } else {
+            push(mut out, u8(b))
+        }
         i++
     }
-    return out
+    return bytes_to_str(out)
 }
 
 func to_lower_ascii(s str) str {
@@ -613,12 +640,38 @@ func render_markdown(md str) RenderResult {
             continue
         }
         if tln == "</gno-foreign>" && in_foreign > 0 {
-            if list_kind != 0 {
-                html = html + close_list_tag(list_kind)
-                list_kind = 0
+            // Prevent untrusted user content inside <gno-foreign> from prematurely closing the sandbox:
+            // if another </gno-foreign> appears later before any subsequent <gno-foreign>, treat this early close as escaped text!
+            var has_later_close bool = false
+            var sp i64 = end + 1
+            for sp < n {
+                var se i64 = sp
+                for se < n && str_byte(md, se) != 10 { se++ }
+                var sln str = str_slice(md, sp, se)
+                if len(sln) > 0 && str_byte(sln, len(sln) - 1) == 13 {
+                    sln = str_slice(sln, 0, len(sln) - 1)
+                }
+                stln := md_trim_spaces(sln)
+                if stln == "<gno-foreign>" {
+                    break
+                }
+                if stln == "</gno-foreign>" {
+                    has_later_close = true
+                    break
+                }
+                if se == n { break }
+                sp = se + 1
             }
-            in_foreign = in_foreign - 1
-            html = html + "</div>\n"
+            if in_foreign == 1 && has_later_close {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+            } else {
+                if list_kind != 0 {
+                    html = html + close_list_tag(list_kind)
+                    list_kind = 0
+                }
+                in_foreign = in_foreign - 1
+                html = html + "</div>\n"
+            }
             if end == n { break }
             pos = end + 1
             continue

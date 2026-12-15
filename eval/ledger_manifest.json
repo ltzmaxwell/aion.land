@@ -17935,7 +17935,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:7ac452a1c50c9b27bb9ce1c747717f3e389f2e53c5794fb9ae9e94dedc17eae1",
-      "verdict": "KnownIssue M58-out_mismatch"
+      "verdict": "Clean"
     },
     {
       "file": "predefine_split_stale.gno",

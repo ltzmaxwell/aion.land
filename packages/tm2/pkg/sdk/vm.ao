@@ -356,11 +356,21 @@ func vm_handle_call(mut ctx Ref[Context], mut vm Ref[GnoMachine], m MsgCall, gas
     return out, ""
 }
 
-func vm_handle_run(mut ctx Ref[Context], mut vm Ref[GnoMachine], m MsgRun) (str, str) {
+func vm_handle_run(mut ctx Ref[Context], mut vm Ref[GnoMachine], m MsgRun, gas_limit i64) (str, str) {
     if !vm_source_len_valid(len(m.body)) {
         return "", "invalid MsgRun body length"
     }
+    if gas_limit <= 0 {
+        return "", "out of gas"
+    }
+    if len(m.send) > 0 {
+        serr := bank_send_coins(mut ctx, m.caller, derive_pkg_address("gno.land/e/" + crypto.address_to_bech32(m.caller) + "/run"), m.send)
+        if serr != "" { return "", serr }
+    }
     vm.stdout = ""
+    vm.gas_limit = gas_limit
+    vm.gas_used = 0
+    vm.oog = 0
     rerr := gnovm.run_file(mut vm, m.body)
     if len(rerr) > 0 {
         return "", rerr

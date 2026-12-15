@@ -203,12 +203,14 @@ grep -q "HANDSHAKE_OK" "$BRIDGE_LOG" || { echo "FAIL: missing HANDSHAKE_OK" >&2;
 grep -q "TX_GOSSIP_SENT channel=0x30" "$BRIDGE_LOG" || { echo "FAIL: missing TX_GOSSIP_SENT" >&2; exit 1; }
 grep -q "pong=1" "$BRIDGE_LOG" || { echo "FAIL: missing MConnection Ping/Pong" >&2; exit 1; }
 grep -q "block_ok=1" "$BRIDGE_LOG" || { echo "FAIL: missing BlockchainReactor BlockResponse" >&2; exit 1; }
-P2P_BLK1_HASH="$(sed -n 's/.*BLOCK_RESPONSE .*hash=\([0-9a-f]*\).*/\1/p' "$BRIDGE_LOG" | head -n 1)"
+P2P_BLK1_HASH="$(sed -n 's/.*BLOCK_RESPONSE .*hash=\([0-9a-fA-F]*\).*/\1/p' "$BRIDGE_LOG" | head -n 1 | tr '[:upper:]' '[:lower:]')"
+GO_BLK1_HASH_LC="$(echo "$GO_BLK1_HASH" | tr '[:upper:]' '[:lower:]')"
 echo "  Encrypted P2P BlockResponse #1 hash: ${P2P_BLK1_HASH}"
-if [[ -z "$P2P_BLK1_HASH" ]]; then
-    echo "FAIL: empty BlockResponse hash" >&2
+if [[ -z "$P2P_BLK1_HASH" || "$P2P_BLK1_HASH" != "$GO_BLK1_HASH_LC" ]]; then
+    echo "FAIL: BlockResponse #1 hash mismatch: P2P=${P2P_BLK1_HASH} vs Go RPC=${GO_BLK1_HASH_LC}" >&2
     exit 1
 fi
+echo "  [OK] Encrypted P2P BlockResponse #1 hash matches Go RPC byte-for-byte!"
 
 echo "[5/5] Verifying Go mined Pure-Aion P2P-gossiped MempoolReactor tx (NO RPC broadcast!)..."
 GOT_BAL=""

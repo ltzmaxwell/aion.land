@@ -682,23 +682,41 @@ func main() i64 {
             print_str("error: hydrate tx signers failed: " + herr + "\n")
             return 1
         }
-        if len(tx.signatures) == 0 {
-            print_str("verified=0 error=unsigned_tx\n")
+        signers := std.tx_get_signers(tx)
+        if len(signers) == 0 || len(tx.signatures) != len(signers) {
+            print_str("verified=0 error=signature_count_mismatch\n")
             return 1
         }
         var cid str = chain_id_flag
         if cid == "" { cid = "dev" }
         sd1, sd2 := gnoland.gnoland_build_amino_sign_docs(cid, acc_num_flag, seq_flag, tx)
-        sg := tx.signatures[0]
-        var ok_v bool = false
-        if len(sg.pub_key.data) == 33 {
-            pk_s := PubKeySecp256k1{data: sg.pub_key.data}
-            ok_v = crypto.secp256k1_pubkey_verify(pk_s, sd1, sg.signature) || crypto.secp256k1_pubkey_verify(pk_s, sd2, sg.signature)
-        } else if len(sg.pub_key.data) == 32 {
-            sb := sdk.tx_sign_doc_bytes(cid, acc_num_flag, seq_flag, tx.fee, tx.msgs, tx.memo)
-            ok_v = crypto.ed25519_pubkey_verify(sg.pub_key, sb, sg.signature) || crypto.ed25519_pubkey_verify(sg.pub_key, sd1, sg.signature)
+        sb := sdk.tx_sign_doc_bytes(cid, acc_num_flag, seq_flag, tx.fee, tx.msgs, tx.memo)
+        var all_ok bool = true
+        var si i64 = 0
+        for si < len(tx.signatures) {
+            sg := tx.signatures[si]
+            expected_signer := signers[si]
+            var derived Address = crypto.zero_address()
+            var ok_i bool = false
+            if len(sg.pub_key.data) == 33 {
+                pk_s := PubKeySecp256k1{data: sg.pub_key.data}
+                derived = crypto.secp256k1_pubkey_address(pk_s)
+                if crypto.address_equals(derived, expected_signer) {
+                    ok_i = crypto.secp256k1_pubkey_verify(pk_s, sd1, sg.signature) || crypto.secp256k1_pubkey_verify(pk_s, sd2, sg.signature) || crypto.secp256k1_pubkey_verify(pk_s, sb, sg.signature)
+                }
+            } else if len(sg.pub_key.data) == 32 {
+                derived = crypto.ed25519_pubkey_address(sg.pub_key)
+                if crypto.address_equals(derived, expected_signer) {
+                    ok_i = crypto.ed25519_pubkey_verify(sg.pub_key, sb, sg.signature) || crypto.ed25519_pubkey_verify(sg.pub_key, sd1, sg.signature) || crypto.ed25519_pubkey_verify(sg.pub_key, sd2, sg.signature)
+                }
+            }
+            if !ok_i {
+                all_ok = false
+                break
+            }
+            si++
         }
-        if ok_v {
+        if all_ok {
             print_str("verified=1 tx_hash=" + tmhash.sum_hex(raw_in) + " sigs=" + i64_to_str(len(tx.signatures)) + "\n")
             return 0
         }

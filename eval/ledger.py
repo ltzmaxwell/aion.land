@@ -790,6 +790,16 @@ if __name__ == "__main__":
             for p_hash in (os.path.abspath(__file__), MANIFEST_PATH, args.runner):
                 with open(p_hash, "rb") as hf:
                     h.update(hashlib.sha256(hf.read()).digest())
+            for corpus_dir in (UPSTREAM_FILES, UPSTREAM_GOCORPUS):
+                if os.path.isdir(corpus_dir):
+                    for rdir, dirs, files in os.walk(corpus_dir):
+                        dirs.sort()
+                        for fn in sorted(files):
+                            fp = os.path.join(rdir, fn)
+                            rel = os.path.relpath(fp, corpus_dir)
+                            h.update(rel.encode("utf-8") + b"\x00")
+                            with open(fp, "rb") as cf_in:
+                                h.update(hashlib.sha256(cf_in.read()).digest())
             cache_file = os.path.join(cache_dir, f"verify_{h.hexdigest()[:24]}.txt")
             if os.path.isfile(cache_file):
                 with open(cache_file, "r", encoding="utf-8") as cf:

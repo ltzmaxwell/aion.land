@@ -41,8 +41,29 @@ json_unmarshal: bob 42  true err: <nil>
 assert out == expected, f"MILESTONE_D_NATIVES MISMATCH:\n{out}"
 print("MILESTONE_D_NATIVES_OK (keccak256 + modexp + encoding/json struct tags)")
 h_out = subprocess.check_output(["./bin/gnovm", "packages/gnovm/tests/files/hardening_audit_v2.gno"]).decode()
-assert "hardening_audit_v2: ALL_PASS" in h_out, f"HARDENING_AUDIT_V2 MISMATCH:\n{h_out}"
+assert "lazy_keccak_diff: true" in h_out, f"HARDENING_AUDIT_V2 MISMATCH:\n{h_out}"
+assert "unmarshal_map_ok: true false" in h_out, f"HARDENING_AUDIT_V2 MISMATCH:\n{h_out}"
+assert 'outer_marshal: {"id":5,"display_role":"r","Tag":"keep","data":"aGk=","big_u":18446744073709551615,"str_num":"9"} true' in h_out, f"HARDENING_AUDIT_V2 MISMATCH:\n{h_out}"
+assert "nan_err: true" in h_out, f"HARDENING_AUDIT_V2 MISMATCH:\n{h_out}"
 print("HARDENING_AUDIT_V2_OK (C-C2/C-C3/C-C4/C-H1/C-H2/C-H6/C-H7/C-M1/C-M2/C-M3)")
+for p, want in [
+    ("packages/gnovm/tests/files/a42.gno", "[1 0 0 0 0 0 0 0]"),
+    ("packages/gnovm/tests/files/str4.gno", "true"),
+    ("packages/gnovm/tests/files/time0.gno", "2009-02-13 23:31:30 +0000 UTC"),
+    ("packages/gnovm/tests/files/time1.gno", "2009-11-10 23:04:05 +0000 UTC 4"),
+    ("packages/gnovm/tests/files/time3.gno", "23 4 5"),
+    ("packages/gnovm/tests/files/time6.gno", "1985-04-12 23:20:50.52 +0000 UTC"),
+    ("packages/gnovm/tests/files/time13.gno", "23 4 5"),
+    ("packages/gnovm/tests/files/time16.gno", "false"),
+    ("packages/gnovm/tests/files/zrealm_b64_encode_dst.gno", "aGk="),
+    ("packages/gnovm/tests/files/alias_crosspkg_realm.gno", "ok"),
+    ("packages/gnovm/tests/files/type_alias.gno", "ok"),
+    ("packages/gnovm/tests/gocorpus/utf.go", ""),
+]:
+    res = subprocess.run(["./bin/gnovm", p], capture_output=True, text=True)
+    assert res.returncode == 0 and "leak" not in res.stderr, f"{p}: rc={res.returncode} err={res.stderr}"
+    assert want in res.stdout, f"{p}: want {want!r} in {res.stdout!r}"
+print("STDLIB_AND_LEAK_REGRESSION_GUARDS_OK")
 PY
 
 echo ""

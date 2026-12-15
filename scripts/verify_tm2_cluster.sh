@@ -141,6 +141,11 @@ func main() {
 
 	// Layer 2: NodeInfo exchange over SecretConnection
 	goNI := p2ptypes.NodeInfo{
+		NetAddress: &p2ptypes.NetAddress{
+			ID:   p2ptypes.ID(goPriv.PubKey().Address().String()),
+			IP:   net.ParseIP("127.0.0.1"),
+			Port: 27991,
+		},
 		Network:  "gnoland-interop",
 		Software: "tm2-go",
 		Version:  "1.0.0",
@@ -530,6 +535,7 @@ func main() {
 	// Layer 3 & 4: Real Go MConnection over standard TM2 channels
 	var mu sync.Mutex
 	blocks := make(map[int64]*types.Block)
+	propPartRoots := make(map[int64][]byte)
 	var gotNRS, gotProp, gotPart, gotVote int
 	var verifiedVoteSigs int
 	var verifiedPartProofs int
@@ -562,13 +568,22 @@ func main() {
 			gotNRS++
 		case *cs.ProposalMessage:
 			gotProp++
+			if m.Proposal != nil && len(m.Proposal.BlockID.PartsHeader.Hash) == 32 {
+				propPartRoots[m.Proposal.Height] = m.Proposal.BlockID.PartsHeader.Hash
+			}
 		case *cs.BlockPartMessage:
 			gotPart++
-			if m.Part != nil && m.Part.Proof.Verify(m.Part.Proof.LeafHash, m.Part.Bytes) == nil {
-				// Note: for 1-part block, LeafHash == RootHash; check ValidateBasic
-			}
 			if m.Part != nil && m.Part.ValidateBasic() == nil {
-				verifiedPartProofs++
+				root := propPartRoots[m.Height]
+				if len(root) == 32 {
+					if err := m.Part.Proof.Verify(root, m.Part.Bytes); err == nil {
+						verifiedPartProofs++
+					}
+				} else if m.Part.Proof.Total == 1 {
+					if err := m.Part.Proof.Verify(m.Part.Proof.LeafHash, m.Part.Bytes); err == nil {
+						verifiedPartProofs++
+					}
+				}
 			}
 		case *cs.VoteMessage:
 			gotVote++
@@ -689,6 +704,14 @@ func main() {
 		if pc != nil {
 			validCommitSigs++
 		}
+	}
+	if nVSigs == 0 {
+		fmt.Fprintf(os.Stderr, "expected >=1 live Go-verified consensus Vote signature, got 0 (votes=%d)\n", nVote)
+		os.Exit(1)
+	}
+	if nPartsOK == 0 {
+		fmt.Fprintf(os.Stderr, "expected >=1 live Go-verified BlockPart Merkle proof, got 0 (parts=%d)\n", nPart)
+		os.Exit(1)
 	}
 	fmt.Printf("  OK: Upstream Go live peer synced Block %d & %d from LIVE Aion val0 (%s)!\n", targetH, targetH+1, theirNI.Moniker)
 	fmt.Printf("      - Go ValidateBasic() == nil on both blocks (b%d has %d GnoVM tx)\n", targetH, len(b1.Data.Txs))

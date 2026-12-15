@@ -328,8 +328,8 @@ H_HALT="$(get_height "$GO_RPC_PORT")"
 sleep 2.5
 H_AFTER_WAIT="$(get_height "$GO_RPC_PORT")"
 echo "  Go height with Pure-Aion stopped: before_wait=${H_HALT}, after_2.5s=${H_AFTER_WAIT}"
-if [[ "$H_AFTER_WAIT" -ne "$H_HALT" ]]; then
-    echo "ERROR: safety violation — Go val0 advanced alone without >2/3 quorum (${H_HALT} -> ${H_AFTER_WAIT})!" >&2
+if [[ "$H_HALT" -le 0 || "$H_AFTER_WAIT" -ne "$H_HALT" ]]; then
+    echo "ERROR: safety violation or RPC failure during halt check (${H_HALT} -> ${H_AFTER_WAIT})!" >&2
     exit 1
 fi
 echo "  [OK] Go val0 safely halted at height=${H_HALT} (10/20 < 2/3 quorum)!"

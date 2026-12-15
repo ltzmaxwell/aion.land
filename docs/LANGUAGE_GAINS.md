@@ -40,10 +40,10 @@ Go's `+`, `-`, `*` silently wrap modulo $2^{64}$ on overflow. Consensus and econ
 
 ### What Aion gives by construction
 1. **Default trapping arithmetic (`SPEC.md §3`):** Every `+`, `-`, `*`, and unary `-` traps on signed overflow/underflow or unsigned wraparound unless wrapping is explicitly requested. Silent wraparound (like `UnixNano` wrapping year 2611 into a valid-looking smaller integer) **cannot happen silently**.
-2. **Compile-time SMT verification (`nopanic`, `requires`/`ensures`):** Across `aion.land`, **1,717 proof obligations across 44 certified packages** (`packages/gnovm`: 762 [755 builtin + 7 Z3], `packages/tm2`: 752 across 29 packages including `bptree`, `packages/aionland`: 203 across 14 packages; plus 189 in `../aion/packages/llm`) are statically proved with `status=proven unknown=0` purely via `aionc` builtin LIA + Z3 SMT (zero Docker/Silicon dependency; optional `GNOPROVE=1`) — covering overflow-free gas charging (`gas_charge_step`), coin conservation (`coin_transfer_conserves`), 128-bit gas-price cross-products (`mul_u64_128`), storage deposit bounds, B+32 `bptree` split/heap/depth bounds, `blocks.idx` $O(1)$ index offset bounds, auto-compaction thresholds, and BFT2 quorum/lock-safety math.
+2. **Compile-time SMT contract verification (`requires`/`ensures`/`assert`/`invariant`):** Across `aion.land`, **1,719 proof obligations across 44 certified packages** (`42` production packages = `1,623` obligations + `2` legacy facades = `96` obligations: `packages/gnovm`: `764` [`757` builtin + `7` Z3], `packages/tm2`: `752` across 29 packages including `bptree`, `packages/aionland`: `203` across 14 packages; plus `189` in `../aion/packages/llm`) are statically proved with `status=proven unknown=0` purely via `aionc` builtin LIA + Z3 SMT (zero Docker/Silicon dependency; optional `GNOPROVE=1`) — covering overflow-free gas charging (`gas_charge_step`), coin conservation (`coin_transfer_conserves`), storage deposit bounds, B+32 `bptree` split/heap/depth bounds, `blocks.idx` $O(1)$ index offset bounds, auto-compaction thresholds, and BFT2 quorum/lock-safety math. *(Honest note: `mul_u64_128` is a `runtime_checked_fns` helper rather than SMT-proven, and default `aionc check` discharges `requires`/`ensures`/`assert`/`invariant` obligations with `0` `nopanic` obligations — `nopanic` verification requires optional `--gnoprove` Viper/Silicon, which is not run in default CI.)*
 
 ### Honest caveat
-- **Trap ≠ Recovery:** Turning silent wraparound into a runtime trap prevents silent state corruption, but an unguarded trap on a consensus path would still halt a validator (DoS). Eliminating the halt requires either explicit input bounds or a `nopanic` SMT proof on that path.
+- **Trap ≠ Recovery:** Turning silent wraparound into a runtime trap prevents silent state corruption, but an unguarded trap on a consensus path would still halt a validator (DoS). Eliminating the halt requires explicit input bounds and/or SMT-checked preconditions (or optional `--gnoprove` `nopanic` verification).
 - **Domain specs still matter:** Subtle multi-step protocol accounting rules (e.g., `gno.land/adr/pr6504_endblock_valset_power_bound.md`, where `verifyUpdates` ignores same-delta removals) are protocol design invariants — Aion makes them statically verifiable once specified, but does not invent protocol rules on its own.
 
 ---
@@ -98,7 +98,7 @@ Measured on Apple Silicon macOS hammering `/status`, JSON-RPC `abci_query` (`ban
 
 ---
 
-## 5. Boundary Panics, Sentinel Collisions & Contract Verification → `nopanic` Kernels + On-Chain `gnoprove`
+## 5. Boundary Panics, Sentinel Collisions & Contract Verification → SMT-Checked Safety Kernels + On-Chain `gnoprove`
 
 ### What happened in upstream `gnolang/gno` (Go)
 - **Commit [`acd01fa29`](https://github.com/gnolang/gno/commit/acd01fa29) ([`tm2/adr/acd01fa29_multisig_key_structure_bounds.md`](https://github.com/gnolang/gno/blob/88512d77066fede5efcf35fa4388fba7559db32b/tm2/adr/acd01fa29_multisig_key_structure_bounds.md))**: `amino.MustUnmarshal` panicked on 4 bytes of `0xff`, and `PubKeyMultisigThreshold.VerifyBytes` panicked with `index out of range [2] with length 2` when given 3 set bits and 2 signatures.
@@ -107,11 +107,11 @@ Measured on Apple Silicon macOS hammering `/status`, JSON-RPC `abci_query` (`ban
 - **Commit [`acd01fa29`](https://github.com/gnolang/gno/commit/acd01fa29) ([`tm2/adr/acd01fa29_merkle_proof_nil_root.md`](https://github.com/gnolang/gno/blob/88512d77066fede5efcf35fa4388fba7559db32b/tm2/adr/acd01fa29_merkle_proof_nil_root.md))**: `ComputeRootHash()` returned `nil` on error and `bytes.Equal(nil, []byte{}) == true`, making invalid Merkle proofs verify as `true` against an empty root.
 
 ### What Aion gives by construction
-- **`nopanic` verified safety kernels:** Wire-length caps, varint/frame bounds, `BitArray` index guards, Merkle leaf bounds, BFT2 vote/quorum/lock-safety checks, and `gnoweb` URL/nesting guards are statically proved panic-free (`nopanic`, `unknown=0`).
+- **SMT-checked safety kernels (`requires`/`ensures`/`assert`/`invariant`):** Wire-length caps, varint/frame bounds, `BitArray` index guards, Merkle leaf bounds, BFT2 vote/quorum/lock-safety checks, and `gnoweb` URL/nesting guards have machine-checked `requires`/`ensures` contract obligations (`unknown=0`) discharged by `aionc` LIA + Z3. *(Optional `--gnoprove` adds Viper/Silicon `nopanic` checking outside default CI.)*
 - **On-chain `gnoprove` smart-contract verification:** Beyond host safety, `aion.land`'s `VMKeeper` runs static `@requires`/`@ensures` verification on `MsgAddPackage` (and live via `POST /vm/verify` in Playground), rejecting mathematically broken contracts before deployment and attaching cryptographic `cert_hash` badges to proven realms.
 
 ### Honest caveat
-- **`nopanic` + SMT proofs in `aion.land` cover the 1,717 safety-kernel obligations**, not every line of the Gno parser, VM interpreter, or HTTP glue. Aion's `Ref[T]` is still nullable outside proved kernels, so nil checks in general application code rely on explicit `is_nil(...)` guards and testing, not a non-null type system.
+- **SMT contract proofs in `aion.land` cover the `510` `proven_fns` safety kernels (`1,719` `requires`/`ensures`/`assert`/`invariant` obligations; `0` `nopanic` obligations in default `aionc check`)**, not every line of the Gno parser, VM interpreter, or HTTP glue (`1,849` `runtime_checked_fns`). Aion's `Ref[T]` is still nullable outside proved kernels, so nil checks in general application code rely on explicit `is_nil(...)` guards and testing, not a non-null type system.
 
 ---
 

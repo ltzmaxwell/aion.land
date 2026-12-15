@@ -243,6 +243,27 @@ func comp_url_decode(s str) str {
     return bytes_to_str(bz)
 }
 
+// POSIX-safe single-quote shell escaping (strips CR/LF/NUL and replaces ' with '\'').
+func comp_shell_quote(s str) str {
+    var out []u8 = make([]u8, 0)
+    push(mut out, u8(39))
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        if b == 39 {
+            push(mut out, u8(39))
+            push(mut out, u8(92))
+            push(mut out, u8(39))
+            push(mut out, u8(39))
+        } else if b >= 32 && b != 127 {
+            push(mut out, u8(b))
+        }
+        i++
+    }
+    push(mut out, u8(39))
+    return bytes_to_str(out)
+}
+
 func render_view_action_prefilled(meta PageMeta, pkg_path str, funcs_json str, raw_query str, dev_mode bool) str {
     var fn_name str = ""
     var arg_keys []str = make([]str, 0)
@@ -279,7 +300,7 @@ func render_view_action_prefilled(meta PageMeta, pkg_path str, funcs_json str, r
     var params_rows str = ""
     var i i64 = 0
     for i < len(arg_vals) {
-        args_cli = args_cli + " -args \"" + arg_vals[i] + "\""
+        args_cli = args_cli + " -args " + comp_shell_quote(arg_vals[i])
         if i > 0 { args_csv = args_csv + "," }
         args_csv = args_csv + arg_vals[i]
         params_rows = params_rows + "<li><code>" + markdown.html_escape(arg_keys[i]) + "</code> = <code>" + markdown.html_escape(arg_vals[i]) + "</code></li>"
@@ -287,9 +308,9 @@ func render_view_action_prefilled(meta PageMeta, pkg_path str, funcs_json str, r
     }
     var send_cli str = ""
     if send_val != "" {
-        send_cli = " -send \"" + send_val + "\""
+        send_cli = " -send " + comp_shell_quote(send_val)
     }
-    cli_cmd := "gnokey maketx call -pkgpath \"" + pkg_path + "\" -func \"" + disp_fn + "\"" + args_cli + send_cli + " -gas-fee 1000000ugnot -gas-wanted 2000000 -broadcast -chainid " + meta.chain_id + " <key>"
+    cli_cmd := "gnokey maketx call -pkgpath " + comp_shell_quote(pkg_path) + " -func " + comp_shell_quote(disp_fn) + args_cli + send_cli + " -gas-fee 1000000ugnot -gas-wanted 2000000 -broadcast -chainid " + comp_shell_quote(meta.chain_id) + " <key>"
 
     extra_head := "<meta name=\"gnoconnect:pkg-path\" content=\"" + markdown.html_escape(pkg_path) + "\" />" +
         "<meta name=\"gnoconnect:func\" content=\"" + markdown.html_escape(fn_name) + "\" />" +

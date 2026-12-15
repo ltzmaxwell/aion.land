@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Export Ed25519-signed Aion proof certificates (`aion/cert/v1`) for aion.land's
-# three core blockchain packages (`packages/tm2`, `packages/gnovm`, `packages/aionland`),
-# verify every certificate offline (zero Z3/JVM), test fail-closed tamper/rogue-key
+# three top-level packages (`packages/tm2` facade, `packages/gnovm`, `packages/aionland`
+# facade; the 41 production subpackages are verified individually by verify_tm2.sh and
+# verify_aionland.sh), verify every certificate offline, test fail-closed tamper/rogue-key
 # rejection, and emit GnoSight-ready JSON bundles (`ltzmaxwell/gnosight`).
+# Note: when --sign-key/--pub-key are omitted, a fresh ephemeral Ed25519 keypair is
+# generated per run (pass persistent release keys for production attestation).
 #
 # Usage:
 #   bash scripts/export_gnosight_certs.sh [--out-dir <dir>] [--sign-key <key> --pub-key <pub>]
@@ -121,19 +124,27 @@ echo "$SDK_REP" | grep -q "unknown=0"
     "$ROOT/packages/aionland" "$TMP_DIR/aionland.cert.json"
 
 echo "=== [3/4] Fail-closed supply-chain negative checks (rogue key & tampered cert) ==="
-if "$AIONC" cert export-gnosight --pkg-path gno.land/p/aionland/tm2 --pubkey "$ROGUE_PUB" "$TMP_DIR/tm2.cert.json" >/dev/null 2>&1; then
-    echo "FAIL: export-gnosight accepted rogue Ed25519 pubkey!" >&2
+set +e
+ROGUE_OUT="$("$AIONC" cert export-gnosight --pkg-path gno.land/p/aionland/tm2 --pubkey "$ROGUE_PUB" "$TMP_DIR/tm2.cert.json" 2>&1)"
+ROGUE_RC=$?
+set -e
+if [ "$ROGUE_RC" -eq 0 ] || ! echo "$ROGUE_OUT" | grep -q "E306_CERT_SIGNATURE_INVALID"; then
+    echo "FAIL: expected E306_CERT_SIGNATURE_INVALID for rogue pubkey, got rc=$ROGUE_RC out=$ROGUE_OUT" >&2
     exit 1
 fi
 echo "  PASS rogue Ed25519 pubkey rejected (E306_CERT_SIGNATURE_INVALID)"
 
 python3 -c 'import sys; s=open(sys.argv[1]).read().replace("\"proven\"", "\"unknown\"", 1); open(sys.argv[2], "w").write(s)' \
     "$TMP_DIR/tm2.cert.json" "$TMP_DIR/tm2.tampered.cert.json"
-if "$AIONC" cert export-gnosight --pkg-path gno.land/p/aionland/tm2 "$TMP_DIR/tm2.tampered.cert.json" >/dev/null 2>&1; then
-    echo "FAIL: export-gnosight accepted tampered cert!" >&2
+set +e
+TAMP_OUT="$("$AIONC" cert export-gnosight --pkg-path gno.land/p/aionland/tm2 --pubkey "$PUB_KEY" "$TMP_DIR/tm2.tampered.cert.json" 2>&1)"
+TAMP_RC=$?
+set -e
+if [ "$TAMP_RC" -eq 0 ] || ! echo "$TAMP_OUT" | grep -qE "E304_CERT_INVALID|E306_CERT_SIGNATURE_INVALID"; then
+    echo "FAIL: expected E304_CERT_INVALID/E306_CERT_SIGNATURE_INVALID for tampered cert, got rc=$TAMP_RC out=$TAMP_OUT" >&2
     exit 1
 fi
-echo "  PASS tampered cert hash rejected (E304_CERT_INVALID)"
+echo "  PASS tampered cert rejected ($(echo "$TAMP_OUT" | grep -oE 'E30[46]_CERT_[A-Z_]+' | head -n 1))"
 
 echo "=== [4/4] Export GnoSight aion/cert/v1 bundles -> $OUT_DIR ==="
 "$AIONC" cert export-gnosight --pkg-path gno.land/p/aionland/tm2 --pubkey "$PUB_KEY" -o "$OUT_DIR/tm2.gnosight.json" "$TMP_DIR/tm2.cert.json"
@@ -160,7 +171,7 @@ for fn in files:
     assert len(r["proved"]) > 0 and len(r["refused"]) == 0 and len(r["assumed"]) == 0
     total_p += len(r["proved"])
     print(f"  {d['package']['path']:<30s} {r['verdict']:<8s} {len(r['proved']):>6d} {len(r['notCovered']):>6d} {len(r['assumed']):>7d} {'VERIFIED':<10s} YES")
-print(f"\n  Total: {total_p} statically proven obligations across aion.land core (Ed25519-signed; PARTIAL reflects runtime-checked helpers honestly).")
+print(f"\n  Total: {total_p} statically proven obligations across 3 top-level packages (gnovm + tm2/aionland facades; Ed25519-signed; PARTIAL reflects runtime-checked helpers honestly).")
 print(f"  Inspect live in GnoSight (https://github.com/ltzmaxwell/gnosight):")
 print(f"    ./bin/gnosight-server --aion-certs-dir {out_dir}")
 PY

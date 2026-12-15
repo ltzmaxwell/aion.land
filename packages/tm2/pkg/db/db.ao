@@ -542,10 +542,11 @@ func prefixdb_iterator(p Ref[PrefixDB], start []u8, end []u8, has_end bool, reve
             phas_end = true
         }
     }
-    raw_it, err := memdb_iterator(p.parent, pstart, pend, phas_end, reverse)
+    raw_it0, err := memdb_iterator(p.parent, pstart, pend, phas_end, reverse)
     if err != "" {
         return nil, err
     }
+    var raw_it Ref[MemIterator] = raw_it0
     var stripped []Entry = make([]Entry, 0)
     for iter_valid(raw_it) {
         rk := iter_key(raw_it)

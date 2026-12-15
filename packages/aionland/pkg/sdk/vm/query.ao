@@ -227,15 +227,27 @@ func vm_readonly_eval_expr(mut vmk Ref[VMKeeper], pkg_path str, expr str) (str, 
     if meta.status != PKG_STATUS_ACTIVE {
         return "", "package is not active: " + pkg_path
     }
-    // 1. Direct package-level variable read (e.g. "count", "totalSupply")
+    // 1. Direct package-level variable read (e.g. "count", "totalSupply") — wrapped in read-only gas-bounded rollback!
     if map_has(vmk.machine.pkgs, pkg_path) {
         gp := map_get(vmk.machine.pkgs, pkg_path)
         if !is_nil(gp) && gp.env_id >= 0 {
             var mm Ref[GnoMachine] = vmk.machine
             cid := gnovm.env_lookup(mm, gp.env_id, expr)
             if cid >= 0 && cid < len(mm.heap) {
+                gnovm.m_clear_bank_coins(mut mm)
+                gnovm.set_exec_context(mut mm, "", vmk.params.chain_domain, 0, 0, "", "")
+                mm.gas_used = 0
+                mm.gas_limit = vmk.params.query_max_gas
+                snap_a0 := gnovm.store_snapshot(mm.store)
+                snap_b0 := gnovm.bc_tx_begin(mut mm)
                 hv := mm.heap[cid]
-                return gnovm.fmt_val_to_str(mut mm, hv), ""
+                out_v := gnovm.fmt_val_to_str(mut mm, hv)
+                var rs0 Ref[BcRunStats] = empty_bc_stats()
+                _ = gnovm.bc_tx_rollback(mut mm, snap_b0, mut rs0)
+                _ = gnovm.store_rollback(mut mm.store, snap_a0)
+                mm.bank_ops = make([]str, 0)
+                mm.emitted_events = make([]str, 0)
+                return out_v, ""
             }
         }
     }
@@ -245,6 +257,10 @@ func vm_readonly_eval_expr(mut vmk Ref[VMKeeper], pkg_path str, expr str) (str, 
         return vm_readonly_call(mut vmk, pkg_path, fn_name, args)
     }
     // 3. General expression evaluation (chained calls, arithmetic, field access) via ephemeral rollback package
+    // Reject IIFE / closure literals and block statements in qeval expressions.
+    if str_find(expr, "func(") >= 0 || str_find(expr, "func ") >= 0 || str_find(expr, "{") >= 0 || str_find(expr, "}") >= 0 || str_find(expr, ";") >= 0 {
+        return "", "qeval rejected: closures and statement blocks are not permitted"
+    }
     alias := meta.pkg_name
     var qualified str = expr
     if !has_prefix_str(expr, alias + ".") {
@@ -265,6 +281,8 @@ func vm_readonly_eval_expr(mut vmk Ref[VMKeeper], pkg_path str, expr str) (str, 
     if m.max_alloc <= 0 {
         m.max_alloc = 16777216
     }
+    gnovm.m_clear_bank_coins(mut m)
+    gnovm.set_exec_context(mut m, "", vmk.params.chain_domain, 0, 0, "", "")
     m.gas_used = 0
     m.gas_limit = vmk.params.query_max_gas
     snap_avl := gnovm.store_snapshot(m.store)
@@ -288,6 +306,8 @@ func vm_readonly_eval_expr(mut vmk Ref[VMKeeper], pkg_path str, expr str) (str, 
     var rstats Ref[BcRunStats] = empty_bc_stats()
     _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
     _ = gnovm.store_rollback(mut m.store, snap_avl)
+    m.bank_ops = make([]str, 0)
+    m.emitted_events = make([]str, 0)
     m.max_alloc = prev_max_alloc
     return out, err
 }
@@ -302,12 +322,16 @@ func vm_readonly_call(mut vmk Ref[VMKeeper], pkg_path str, fn_name str, args []s
         return "", "package is not active: " + pkg_path
     }
     var m Ref[GnoMachine] = vmk.machine
+    gnovm.m_clear_bank_coins(mut m)
+    gnovm.set_exec_context(mut m, "", vmk.params.chain_domain, 0, 0, "", "")
     snap_avl := gnovm.store_snapshot(m.store)
     snap_bc := gnovm.bc_tx_begin(mut m)
     out, err := gnovm.call_pkg_tx(mut m, pkg_path, fn_name, args, vmk.params.query_max_gas)
     var rstats Ref[BcRunStats] = empty_bc_stats()
     _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
     _ = gnovm.store_rollback(mut m.store, snap_avl)
+    m.bank_ops = make([]str, 0)
+    m.emitted_events = make([]str, 0)
     return out, err
 }
 
@@ -611,6 +635,12 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
             gp := map_get(vmk.machine.pkgs, data_str)
             if !is_nil(gp) {
                 var mm Ref[GnoMachine] = vmk.machine
+                gnovm.m_clear_bank_coins(mut mm)
+                gnovm.set_exec_context(mut mm, "", vmk.params.chain_domain, 0, 0, "", "")
+                mm.gas_used = 0
+                mm.gas_limit = vmk.params.query_max_gas
+                snap_ap := gnovm.store_snapshot(mm.store)
+                snap_bp := gnovm.bc_tx_begin(mut mm)
                 vars_js = "["
                 values_js = "{"
                 var vi i64 = 0
@@ -634,6 +664,11 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
                 }
                 vars_js = vars_js + "]"
                 values_js = values_js + "}"
+                var rsp Ref[BcRunStats] = empty_bc_stats()
+                _ = gnovm.bc_tx_rollback(mut mm, snap_bp, mut rsp)
+                _ = gnovm.store_rollback(mut mm.store, snap_ap)
+                mm.bank_ops = make([]str, 0)
+                mm.emitted_events = make([]str, 0)
             }
         }
         js := "{\"@type\":\"/gno.PackageValue\",\"pkg_path\":\"" + vm_json_escape(meta.pkg_path) + "\",\"pkg_name\":\"" + vm_json_escape(meta.pkg_name) + "\",\"store_root\":\"" + gnovm.store_root_hash(vmk.machine.store) + "\",\"vars\":" + vars_js + ",\"values\":" + values_js + "}"

@@ -37,11 +37,13 @@ func new_base_app(name str) Ref[BaseApp] {
     _ = store.rms_mount_store(mut rms, "bank")
     _ = store.rms_mount_store(mut rms, "params")
     _ = store.rms_mount_store(mut rms, "vm")
+    var vm_m Ref[GnoMachine] = gnovm.new_machine(2000000)
+    gnovm.m_set_onchain_mode(mut vm_m, 33554432)
     return new(BaseApp{
         name: name,
         chain_id: "",
         rms: rms,
-        vm: gnovm.new_machine(2000000),
+        vm: vm_m,
         deliver_cms: nil,
         check_cms: nil,
         deliver_height: 0,
@@ -111,14 +113,14 @@ func baseapp_begin_block(mut app Ref[BaseApp], req RequestBeginBlock) ResponseBe
 
 // AnteHandler: ValidateBasic -> Memo/Size gas -> MinGasPrice -> Fee -> Polymorphic (secp256k1 / Ed25519) sig verify -> Seq++
 // Supports upstream canonical sorted Amino JSON SignDoc (Ledger & Legacy) AND binary Aion SignDoc.
-func run_ante_handler_ex(
+func run_ante_handler_multi_ex(
     mut ctx Ref[Context],
     tx Tx,
     tx_len i64,
     has_min_gp bool,
     min_gp GasPrice,
-    alt_sdoc_1 []u8,
-    alt_sdoc_2 []u8
+    alt_sdocs_1 []Bytes,
+    alt_sdocs_2 []Bytes
 ) str {
     verr := std.tx_validate_basic(tx)
     if verr != "" {
@@ -160,7 +162,7 @@ func run_ante_handler_ex(
         }
     }
 
-    // Verify every signer's polymorphic pubkey (secp256k1 33B or Ed25519 32B) & increment sequence
+    // Verify every signer's polymorphic pubkey (secp256k1 33B or Ed25519 32B) against its OWN (account_number, sequence) SignDoc!
     var i i64 = 0
     for i < len(signers) {
         saddr := signers[i]
@@ -192,13 +194,21 @@ func run_ante_handler_ex(
             return gerr2
         }
         sdoc_bin := tx_sign_doc_bytes(ctx.chain_id, acc.account_number, acc.sequence, tx.fee, tx.msgs, tx.memo)
+        var sdoc_alt_1 []u8 = make([]u8, 0)
+        var sdoc_alt_2 []u8 = make([]u8, 0)
+        if i < len(alt_sdocs_1) {
+            sdoc_alt_1 = alt_sdocs_1[i].data
+        }
+        if i < len(alt_sdocs_2) {
+            sdoc_alt_2 = alt_sdocs_2[i].data
+        }
         var verified bool = false
         if is_secp {
             sp := PubKeySecp256k1{data: sig.pub_key.data}
-            if len(alt_sdoc_1) > 0 && crypto.secp256k1_pubkey_verify(sp, alt_sdoc_1, sig.signature) {
+            if len(sdoc_alt_1) > 0 && crypto.secp256k1_pubkey_verify(sp, sdoc_alt_1, sig.signature) {
                 verified = true
             }
-            if !verified && len(alt_sdoc_2) > 0 && crypto.secp256k1_pubkey_verify(sp, alt_sdoc_2, sig.signature) {
+            if !verified && len(sdoc_alt_2) > 0 && crypto.secp256k1_pubkey_verify(sp, sdoc_alt_2, sig.signature) {
                 verified = true
             }
             if !verified && crypto.secp256k1_pubkey_verify(sp, sdoc_bin, sig.signature) {
@@ -208,10 +218,10 @@ func run_ante_handler_ex(
                 return "invalid secp256k1 tx signature"
             }
         } else {
-            if len(alt_sdoc_1) > 0 && crypto.ed25519_pubkey_verify(sig.pub_key, alt_sdoc_1, sig.signature) {
+            if len(sdoc_alt_1) > 0 && crypto.ed25519_pubkey_verify(sig.pub_key, sdoc_alt_1, sig.signature) {
                 verified = true
             }
-            if !verified && len(alt_sdoc_2) > 0 && crypto.ed25519_pubkey_verify(sig.pub_key, alt_sdoc_2, sig.signature) {
+            if !verified && len(sdoc_alt_2) > 0 && crypto.ed25519_pubkey_verify(sig.pub_key, sdoc_alt_2, sig.signature) {
                 verified = true
             }
             if !verified && crypto.ed25519_pubkey_verify(sig.pub_key, sdoc_bin, sig.signature) {
@@ -231,6 +241,22 @@ func run_ante_handler_ex(
         i++
     }
     return ""
+}
+
+func run_ante_handler_ex(
+    mut ctx Ref[Context],
+    tx Tx,
+    tx_len i64,
+    has_min_gp bool,
+    min_gp GasPrice,
+    alt_sdoc_1 []u8,
+    alt_sdoc_2 []u8
+) str {
+    var a1 []Bytes = make([]Bytes, 0)
+    var a2 []Bytes = make([]Bytes, 0)
+    if len(alt_sdoc_1) > 0 { push(mut a1, Bytes{data: alt_sdoc_1}) }
+    if len(alt_sdoc_2) > 0 { push(mut a2, Bytes{data: alt_sdoc_2}) }
+    return run_ante_handler_multi_ex(mut ctx, tx, tx_len, has_min_gp, min_gp, a1, a2)
 }
 
 func run_ante_handler(mut ctx Ref[Context], tx Tx, tx_len i64, has_min_gp bool, min_gp GasPrice) str {
@@ -267,7 +293,14 @@ func run_msgs(mut ctx Ref[Context], mut vm Ref[GnoMachine], msgs []MsgData, gas_
             var gm Ref[GasMeter] = ctx.gas_meter
             gerr := store.gas_consume(mut gm, 5000, "vmAddPackage")
             if gerr != "" { return "", gerr }
-            out, verr := vm_handle_add_pkg(mut ctx, mut vm, ma, gas_limit)
+            rem_g := store.gas_remaining(gm)
+            if rem_g <= 0 { return "", "out of gas" }
+            vm.gas_used = 0
+            out, verr := vm_handle_add_pkg(mut ctx, mut vm, ma, rem_g)
+            if vm.gas_used > 0 {
+                vgerr := store.gas_consume(mut gm, vm.gas_used, "vmAddPackageExec")
+                if vgerr != "" { return "", vgerr }
+            }
             if verr != "" { return "", verr }
             last_out = out
         } else if m.type_url == TYPE_URL_MSG_CALL {
@@ -276,7 +309,14 @@ func run_msgs(mut ctx Ref[Context], mut vm Ref[GnoMachine], msgs []MsgData, gas_
             var gm Ref[GasMeter] = ctx.gas_meter
             gerr := store.gas_consume(mut gm, 3000, "vmCall")
             if gerr != "" { return "", gerr }
-            out, verr := vm_handle_call(mut ctx, mut vm, mc, gas_limit)
+            rem_g := store.gas_remaining(gm)
+            if rem_g <= 0 { return "", "out of gas" }
+            vm.gas_used = 0
+            out, verr := vm_handle_call(mut ctx, mut vm, mc, rem_g)
+            if vm.gas_used > 0 {
+                vgerr := store.gas_consume(mut gm, vm.gas_used, "vmCallExec")
+                if vgerr != "" { return "", vgerr }
+            }
             if verr != "" { return "", verr }
             last_out = out
         } else if m.type_url == TYPE_URL_MSG_RUN {
@@ -285,7 +325,14 @@ func run_msgs(mut ctx Ref[Context], mut vm Ref[GnoMachine], msgs []MsgData, gas_
             var gm Ref[GasMeter] = ctx.gas_meter
             gerr := store.gas_consume(mut gm, 3000, "vmRun")
             if gerr != "" { return "", gerr }
-            out, verr := vm_handle_run(mut ctx, mut vm, mr)
+            rem_g := store.gas_remaining(gm)
+            if rem_g <= 0 { return "", "out of gas" }
+            vm.gas_used = 0
+            out, verr := vm_handle_run(mut ctx, mut vm, mr, rem_g)
+            if vm.gas_used > 0 {
+                vgerr := store.gas_consume(mut gm, vm.gas_used, "vmRunExec")
+                if vgerr != "" { return "", vgerr }
+            }
             if verr != "" { return "", verr }
             last_out = out
         } else {
@@ -368,9 +415,36 @@ func baseapp_run_tx(mut app Ref[BaseApp], tx_bytes []u8, is_check bool) (Respons
         events: make([]Event, 0),
     })
     var vm Ref[GnoMachine] = app.vm
+    vm_snap := gnovm.bc_tx_begin(mut vm)
+    prev_pkgs := map_keys(vm.pkgs)
     out_str, msg_err := run_msgs(mut msg_ctx, mut vm, tx.msgs, gw)
     if msg_err != "" {
-        // Atomic rollback of ONLY msg_branch (AnteHandler fee + sequence stay committed!).
+        // Atomic rollback of BOTH msg_branch AND GnoVM heap/packages (AnteHandler fee + sequence stay committed!).
+        var rb_stats Ref[BcRunStats] = new(BcRunStats{
+            instructions: 0, cpu_gas: 0, alloc_bytes: 0, max_alloc: 0,
+            max_sp: 0, max_depth: 0, compiled_ops: 0, compiled_fns: 0,
+            storage_bytes_delta: 0, storage_gas: 0, state_root: "",
+            realm_diff: "", committed: 0, rolled_back: 0,
+        })
+        _ = gnovm.bc_tx_rollback(mut vm, vm_snap, mut rb_stats)
+        cur_pkgs := map_keys(vm.pkgs)
+        var pki i64 = 0
+        for pki < len(cur_pkgs) {
+            pk := cur_pkgs[pki]
+            var existed bool = false
+            var pkj i64 = 0
+            for pkj < len(prev_pkgs) {
+                if prev_pkgs[pkj] == pk {
+                    existed = true
+                    break
+                }
+                pkj++
+            }
+            if !existed {
+                map_del(mut vm.pkgs, pk)
+            }
+            pki++
+        }
         return abci.response_err(5, msg_err), gw, store.gas_consumed_to_limit(gm)
     }
     store.cms_write(mut msg_branch)
@@ -423,7 +497,15 @@ func baseapp_query_store(app Ref[BaseApp], store_name str, key []u8, height i64)
     }
     if store_name == "vm/qeval" {
         var vm Ref[GnoMachine] = app.vm
+        q_snap := gnovm.bc_tx_begin(mut vm)
         out, qerr := vm_qeval(mut vm, bytes_to_str(key))
+        var qrb_stats Ref[BcRunStats] = new(BcRunStats{
+            instructions: 0, cpu_gas: 0, alloc_bytes: 0, max_alloc: 0,
+            max_sp: 0, max_depth: 0, compiled_ops: 0, compiled_fns: 0,
+            storage_bytes_delta: 0, storage_gas: 0, state_root: "",
+            realm_diff: "", committed: 0, rolled_back: 0,
+        })
+        _ = gnovm.bc_tx_rollback(mut vm, q_snap, mut qrb_stats)
         if qerr != "" {
             return ResponseQuery{base: abci.response_err(7, qerr), key: key, value: make([]u8, 0), height: qh, proof_ok: false}
         }

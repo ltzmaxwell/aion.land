@@ -692,15 +692,28 @@ func decode_upstream_sig_bytes(sbz []u8) (Signature, str) {
             } else {
                 env, ae := amino.unmarshal_any(b, 0)
                 if ae != "" { return empty, "invalid pubkey Any: " + ae }
-                if len(env.value) > 0 {
-                    pf, pt, ph, pe := amino.decode_field_key_at(env.value, 0)
-                    if pe != "" || pf != 1 || pt != amino.TYP3_BYTE_LENGTH {
-                        return empty, "invalid pubkey Any value"
-                    }
-                    raw_pk, _, rpe := amino.decode_byte_slice_at(env.value, ph)
-                    if rpe != "" { return empty, rpe }
-                    pk = raw_pk
+                if env.type_url != "/tm.PubKeySecp256k1" && env.type_url != "/tm.PubKeyEd25519" {
+                    return empty, "unsupported pubkey Any type_url: " + env.type_url
                 }
+                if len(env.value) == 0 {
+                    return empty, "empty pubkey Any value"
+                }
+                pf, pt, ph, pe := amino.decode_field_key_at(env.value, 0)
+                if pe != "" || pf != 1 || pt != amino.TYP3_BYTE_LENGTH {
+                    return empty, "invalid pubkey Any value"
+                }
+                raw_pk, pk_n, rpe := amino.decode_byte_slice_at(env.value, ph)
+                if rpe != "" { return empty, rpe }
+                if ph + pk_n != len(env.value) {
+                    return empty, "trailing bytes in pubkey Any value"
+                }
+                if env.type_url == "/tm.PubKeySecp256k1" && len(raw_pk) != 33 {
+                    return empty, "invalid secp256k1 pubkey length"
+                }
+                if env.type_url == "/tm.PubKeyEd25519" && len(raw_pk) != 32 {
+                    return empty, "invalid ed25519 pubkey length"
+                }
+                pk = raw_pk
             }
             soff = soff + sn
         } else if sf == 2 && st == amino.TYP3_BYTE_LENGTH {
@@ -835,17 +848,81 @@ func gnoland_decode_tx(buf []u8) (Tx, str) {
     return Tx{msgs: msgs, fee: Fee{gas_wanted: gw, gas_fee: gf}, signatures: sigs, memo: memo}, ""
 }
 
-// Helper: resolves first signer's (account_number, sequence) to construct upstream Amino SignDocs.
-func gnoland_amino_sign_docs_for_cms(cms Ref[CacheMultiStore], chain_id str, tx Tx) ([]u8, []u8) {
+// Helper: resolves EVERY signer's own (account_number, sequence) to construct per-signer upstream Amino SignDocs.
+func gnoland_amino_sign_docs_multi_for_cms(cms Ref[CacheMultiStore], chain_id str, tx Tx) ([]Bytes, []Bytes) {
+    var out1 []Bytes = make([]Bytes, 0)
+    var out2 []Bytes = make([]Bytes, 0)
     signers := std.tx_get_signers(tx)
-    if len(signers) == 0 {
-        return make([]u8, 0), make([]u8, 0)
+    var i i64 = 0
+    for i < len(signers) {
+        acc, ok := sdk.cms_auth_get_account(cms, signers[i])
+        if !ok {
+            push(mut out1, Bytes{data: make([]u8, 0)})
+            push(mut out2, Bytes{data: make([]u8, 0)})
+        } else {
+            s1, s2 := gnoland_build_amino_sign_docs(chain_id, acc.account_number, acc.sequence, tx)
+            push(mut out1, Bytes{data: s1})
+            push(mut out2, Bytes{data: s2})
+        }
+        i++
     }
-    acc, ok := sdk.cms_auth_get_account(cms, signers[0])
-    if !ok {
-        return make([]u8, 0), make([]u8, 0)
+    return out1, out2
+}
+
+// Stateless basic validation for every message in CheckTx so malformed msgs never enter mempool.
+func gnoland_validate_msgs_basic(msgs []MsgData) str {
+    var i i64 = 0
+    for i < len(msgs) {
+        m := msgs[i]
+        if m.type_url == sdk.TYPE_URL_MSG_SEND {
+            ms, derr := sdk.decode_msg_send(m.payload)
+            if derr != "" { return derr }
+            if len(ms.from_address.data) != 20 || len(ms.to_address.data) != 20 {
+                return "invalid MsgSend address"
+            }
+            if len(ms.amount) == 0 {
+                return "invalid MsgSend empty amount"
+            }
+            var ci i64 = 0
+            for ci < len(ms.amount) {
+                if len(ms.amount[ci].denom) == 0 || ms.amount[ci].amount <= 0 {
+                    return "invalid MsgSend coin amount"
+                }
+                ci++
+            }
+        } else if m.type_url == sdk.TYPE_URL_MSG_PARAM {
+            if len(m.payload) == 0 { return "empty MsgSetParam payload" }
+        } else if m.type_url == vm.TYPE_URL_MSG_ADDPKG {
+            dm, derr := vm.decode_msg_add_package(m.payload)
+            if derr != "" { return derr }
+            verr := vm.msg_add_package_validate(dm)
+            if verr != "" { return verr }
+        } else if m.type_url == vm.TYPE_URL_MSG_CALL {
+            dm, derr := vm.decode_msg_call(m.payload)
+            if derr != "" { return derr }
+            verr := vm.msg_call_validate(dm)
+            if verr != "" { return verr }
+        } else if m.type_url == vm.TYPE_URL_MSG_RUN {
+            dm, derr := vm.decode_msg_run(m.payload)
+            if derr != "" { return derr }
+            verr := vm.msg_run_validate(dm)
+            if verr != "" { return verr }
+        } else if m.type_url == vm.TYPE_URL_MSG_ENABLEPKG {
+            dm, derr := vm.decode_msg_enable_package(m.payload)
+            if derr != "" { return derr }
+            verr := vm.msg_enable_package_validate(dm)
+            if verr != "" { return verr }
+        } else if m.type_url == vm.TYPE_URL_MSG_REJECTPKG {
+            dm, derr := vm.decode_msg_reject_package(m.payload)
+            if derr != "" { return derr }
+            verr := vm.msg_reject_package_validate(dm)
+            if verr != "" { return verr }
+        } else {
+            return "unknown message route: " + m.type_url
+        }
+        i++
     }
-    return gnoland_build_amino_sign_docs(chain_id, acc.account_number, acc.sequence, tx)
+    return ""
 }
 
 // Encodes ResponseDeliverTx as exact upstream Amino protobuf for `.app/simulate`:
@@ -954,6 +1031,10 @@ func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_
     var gm Ref[GasMeter] = store.new_gas_meter(gw)
 
     if is_check {
+        mverr := gnoland_validate_msgs_basic(tx.msgs)
+        if mverr != "" {
+            return abci.response_err(3, mverr), gw, 0
+        }
         var ba Ref[BaseApp] = app.base
         if is_nil(ba.check_cms) {
             ba.check_cms = store.rms_cache_multi_store(ba.rms)
@@ -969,8 +1050,8 @@ func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_
             events: make([]Event, 0),
         })
         if !skip_sig {
-            sdoc1, sdoc2 := gnoland_amino_sign_docs_for_cms(chk_branch, ba.chain_id, tx)
-            ante_err := sdk.run_ante_handler_ex(mut chk_ctx, tx, len(tx_bytes), ba.has_min_gp, ba.min_gas_price, sdoc1, sdoc2)
+            sdocs1, sdocs2 := gnoland_amino_sign_docs_multi_for_cms(chk_branch, ba.chain_id, tx)
+            ante_err := sdk.run_ante_handler_multi_ex(mut chk_ctx, tx, len(tx_bytes), ba.has_min_gp, ba.min_gas_price, sdocs1, sdocs2)
             if ante_err != "" {
                 return abci.response_err(4, ante_err), gw, store.gas_consumed_to_limit(gm)
             }
@@ -979,33 +1060,37 @@ func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_
         return abci.response_ok(make([]u8, 0)), gw, store.gas_consumed_to_limit(gm)
     }
 
-    // DeliverTx Phase 1: AnteHandler on ante_branch, checkpointed immediately on success!
+    // DeliverTx Phase 1: AnteHandler on isolated branch over deliver_cms (never mutates live rms before Commit!).
+    var ba_del Ref[BaseApp] = app.base
+    if is_nil(ba_del.deliver_cms) {
+        ba_del.deliver_cms = store.rms_cache_multi_store(ba_del.rms)
+    }
     if !skip_sig {
-        var ante_branch Ref[CacheMultiStore] = store.rms_cache_multi_store(app.base.rms)
+        var ante_branch Ref[CacheMultiStore] = store.cms_branch(ba_del.deliver_cms)
         var ante_ctx Ref[Context] = new(Context{
-            chain_id: app.base.chain_id,
-            block_height: app.base.deliver_height,
-            block_time_sec: app.base.deliver_time,
+            chain_id: ba_del.chain_id,
+            block_height: ba_del.deliver_height,
+            block_time_sec: ba_del.deliver_time,
             cms: ante_branch,
             gas_meter: gm,
             is_check_tx: false,
             events: make([]Event, 0),
         })
-        sdoc1, sdoc2 := gnoland_amino_sign_docs_for_cms(ante_branch, app.base.chain_id, tx)
-        ante_err := sdk.run_ante_handler_ex(mut ante_ctx, tx, len(tx_bytes), app.base.has_min_gp, app.base.min_gas_price, sdoc1, sdoc2)
+        sdocs1, sdocs2 := gnoland_amino_sign_docs_multi_for_cms(ante_branch, ba_del.chain_id, tx)
+        ante_err := sdk.run_ante_handler_multi_ex(mut ante_ctx, tx, len(tx_bytes), ba_del.has_min_gp, ba_del.min_gas_price, sdocs1, sdocs2)
         if ante_err != "" {
             return abci.response_err(4, ante_err), gw, store.gas_consumed_to_limit(gm)
         }
-        // Checkpoint fee deduction (to fee_collector) + sequence++ BEFORE msg execution!
+        // Checkpoint fee deduction (to fee_collector) + sequence++ into deliver_cms BEFORE msg execution!
         store.cms_write(mut ante_branch)
     }
 
-    // DeliverTx Phase 2: Message execution on isolated msg_branch + GnoMachine + VMKeeper.pkg_metas snapshot!
-    var msg_branch Ref[CacheMultiStore] = store.rms_cache_multi_store(app.base.rms)
+    // DeliverTx Phase 2: Message execution on isolated msg_branch over deliver_cms + GnoMachine + VMKeeper.pkg_metas snapshot!
+    var msg_branch Ref[CacheMultiStore] = store.cms_branch(ba_del.deliver_cms)
     var msg_ctx Ref[Context] = new(Context{
-        chain_id: app.base.chain_id,
-        block_height: app.base.deliver_height,
-        block_time_sec: app.base.deliver_time,
+        chain_id: ba_del.chain_id,
+        block_height: ba_del.deliver_height,
+        block_time_sec: ba_del.deliver_time,
         cms: msg_branch,
         gas_meter: gm,
         is_check_tx: false,

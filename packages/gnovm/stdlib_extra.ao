@@ -161,8 +161,14 @@ func re_parse_quant(pat str, qpos i64, pend i64) (i64, i64, i64) {
     return 1, 1, qpos
 }
 
+type ReBudget struct {
+    steps i64
+}
+
 // Matches a single atom [astart, aend) at text[tpos]; returns (matched, next_tpos).
-func re_match_atom(pat str, astart i64, aend i64, text str, tpos i64, ci i64, depth i64) (i64, i64) {
+func re_match_atom(pat str, astart i64, aend i64, text str, tpos i64, ci i64, depth i64, mut bgt Ref[ReBudget]) (i64, i64) {
+    if bgt.steps >= 50000 { return 0, tpos }
+    bgt.steps = bgt.steps + 1
     if astart >= aend || depth > 64 {
         return 0, tpos
     }
@@ -173,7 +179,7 @@ func re_match_atom(pat str, astart i64, aend i64, text str, tpos i64, ci i64, de
         if gs + 1 < g_end && str_byte(pat, gs) == 63 && str_byte(pat, gs + 1) == 58 {
             gs = gs + 2 // non-capturing (?:...)
         }
-        return re_match_alt(pat, gs, g_end, text, tpos, ci, depth + 1, 0)
+        return re_match_alt(pat, gs, g_end, text, tpos, ci, depth + 1, 0, mut bgt)
     }
     if tpos >= len(text) {
         return 0, tpos
@@ -204,8 +210,9 @@ func re_match_atom(pat str, astart i64, aend i64, text str, tpos i64, ci i64, de
 }
 
 // Matches sequence pat[ppos..pend) starting at text[tpos].
-func re_match_seq(pat str, ppos i64, pend i64, text str, tpos i64, ci i64, depth i64, require_end i64) (i64, i64) {
-    if depth > 64 { return 0, tpos }
+func re_match_seq(pat str, ppos i64, pend i64, text str, tpos i64, ci i64, depth i64, require_end i64, mut bgt Ref[ReBudget]) (i64, i64) {
+    if bgt.steps >= 50000 || depth > 64 { return 0, tpos }
+    bgt.steps = bgt.steps + 1
     if ppos >= pend {
         if require_end == 1 && tpos != len(text) {
             return 0, tpos
@@ -215,11 +222,11 @@ func re_match_seq(pat str, ppos i64, pend i64, text str, tpos i64, ci i64, depth
     b := str_byte(pat, ppos)
     if b == 94 { // '^'
         if tpos != 0 { return 0, tpos }
-        return re_match_seq(pat, ppos + 1, pend, text, tpos, ci, depth, require_end)
+        return re_match_seq(pat, ppos + 1, pend, text, tpos, ci, depth, require_end, mut bgt)
     }
     if b == 36 { // '$'
         if tpos != len(text) { return 0, tpos }
-        return re_match_seq(pat, ppos + 1, pend, text, tpos, ci, depth, require_end)
+        return re_match_seq(pat, ppos + 1, pend, text, tpos, ci, depth, require_end, mut bgt)
     }
     // Parse one atom [ppos, aend)
     var aend i64 = ppos + 1
@@ -239,8 +246,8 @@ func re_match_seq(pat str, ppos i64, pend i64, text str, tpos i64, ci i64, depth
     push(mut ends, tpos)
     var cur i64 = tpos
     var count i64 = 0
-    for max_r < 0 || count < max_r {
-        ok, nxt := re_match_atom(pat, ppos, aend, text, cur, ci, depth + 1)
+    for (max_r < 0 || count < max_r) && bgt.steps < 50000 {
+        ok, nxt := re_match_atom(pat, ppos, aend, text, cur, ci, depth + 1, mut bgt)
         if ok == 0 { break }
         if nxt == cur && count >= min_r { break } // guard zero-width infinite loop
         cur = nxt
@@ -249,8 +256,8 @@ func re_match_seq(pat str, ppos i64, pend i64, text str, tpos i64, ci i64, depth
     }
     // Backtrack from longest match down to min_r
     var k i64 = len(ends) - 1
-    for k >= min_r {
-        ok_rest, end_pos := re_match_seq(pat, next_p, pend, text, ends[k], ci, depth + 1, require_end)
+    for k >= min_r && bgt.steps < 50000 {
+        ok_rest, end_pos := re_match_seq(pat, next_p, pend, text, ends[k], ci, depth + 1, require_end, mut bgt)
         if ok_rest == 1 {
             return 1, end_pos
         }
@@ -260,13 +267,14 @@ func re_match_seq(pat str, ppos i64, pend i64, text str, tpos i64, ci i64, depth
 }
 
 // Splits top-level '|' branches in pat[pstart..pend) and tries each in order.
-func re_match_alt(pat str, pstart i64, pend i64, text str, tpos i64, ci i64, depth i64, require_end i64) (i64, i64) {
-    if depth > 64 { return 0, tpos }
+func re_match_alt(pat str, pstart i64, pend i64, text str, tpos i64, ci i64, depth i64, require_end i64, mut bgt Ref[ReBudget]) (i64, i64) {
+    if bgt.steps >= 50000 || depth > 64 { return 0, tpos }
+    bgt.steps = bgt.steps + 1
     var seg_start i64 = pstart
     var i i64 = pstart
     var paren i64 = 0
     var in_cls i64 = 0
-    for i <= pend {
+    for i <= pend && bgt.steps < 50000 {
         var is_sep i64 = 0
         if i == pend {
             is_sep = 1
@@ -285,7 +293,7 @@ func re_match_alt(pat str, pstart i64, pend i64, text str, tpos i64, ci i64, dep
             }
         }
         if is_sep == 1 {
-            ok, ep := re_match_seq(pat, seg_start, i, text, tpos, ci, depth + 1, require_end)
+            ok, ep := re_match_seq(pat, seg_start, i, text, tpos, ci, depth + 1, require_end, mut bgt)
             if ok == 1 { return 1, ep }
             seg_start = i + 1
         }
@@ -294,8 +302,9 @@ func re_match_alt(pat str, pstart i64, pend i64, text str, tpos i64, ci i64, dep
     return 0, tpos
 }
 
-// Returns (found, match_start, match_end) for Go-style regexp search.
+// Returns (found, match_start, match_end) for Go-style regexp search (step-bounded against ReDoS).
 func re_find_bounds(raw_pat str, text str) (i64, i64, i64) {
+    var bgt Ref[ReBudget] = new(ReBudget{steps: 0})
     var pat str = raw_pat
     var ci i64 = 0
     if len(pat) >= 4 && str_slice(pat, 0, 4) == "(?i)" {
@@ -307,13 +316,13 @@ func re_find_bounds(raw_pat str, text str) (i64, i64, i64) {
         anchored_start = 1
     }
     if anchored_start == 1 {
-        ok, ep := re_match_alt(pat, 0, len(pat), text, 0, ci, 0, 0)
+        ok, ep := re_match_alt(pat, 0, len(pat), text, 0, ci, 0, 0, mut bgt)
         if ok == 1 { return 1, 0, ep }
         return 0, 0, 0
     }
     var start i64 = 0
-    for start <= len(text) {
-        ok, ep := re_match_alt(pat, 0, len(pat), text, start, ci, 0, 0)
+    for start <= len(text) && bgt.steps < 50000 {
+        ok, ep := re_match_alt(pat, 0, len(pat), text, start, ci, 0, 0, mut bgt)
         if ok == 1 { return 1, start, ep }
         start++
     }
@@ -443,7 +452,7 @@ func stdlib_b64_encode(bz []u8, raw_no_pad i64, url_safe i64) str {
     }
     n := len(bz)
     if n == 0 { return "" }
-    var out str = ""
+    var out []u8 = make([]u8, 0)
     var i i64 = 0
     for i < n {
         b0 := i64(bz[i])
@@ -457,33 +466,45 @@ func stdlib_b64_encode(bz []u8, raw_no_pad i64, url_safe i64) str {
         c1 := ((b0 % 4) * 16 + (b1 / 16)) % 64
         c2 := ((b1 % 16) * 4 + (b2 / 64)) % 64
         c3 := b2 % 64
-        out = out + str_slice(alpha, c0, c0 + 1) + str_slice(alpha, c1, c1 + 1)
+        push(mut out, u8(str_byte(alpha, c0)))
+        push(mut out, u8(str_byte(alpha, c1)))
         if has1 {
-            out = out + str_slice(alpha, c2, c2 + 1)
+            push(mut out, u8(str_byte(alpha, c2)))
         } else if raw_no_pad == 0 {
-            out = out + "="
+            push(mut out, u8(61))
         }
         if has2 {
-            out = out + str_slice(alpha, c3, c3 + 1)
+            push(mut out, u8(str_byte(alpha, c3)))
         } else if raw_no_pad == 0 {
-            out = out + "="
+            push(mut out, u8(61))
         }
         i = i + 3
     }
-    return out
+    return bytes_to_str(out)
 }
 
 func stdlib_b64_decode(s str, url_safe i64) ([]u8, str) {
     var out []u8 = make([]u8, 0)
     var buf i64 = 0
     var bits i64 = 0
+    var pad_seen i64 = 0
     var i i64 = 0
     for i < len(s) {
         b := str_byte(s, i)
-        if b == 61 { break }
         if b == 10 || b == 13 {
             i++
             continue
+        }
+        if b == 61 {
+            pad_seen = pad_seen + 1
+            if pad_seen > 2 {
+                return make([]u8, 0), "illegal base64 data"
+            }
+            i++
+            continue
+        }
+        if pad_seen > 0 {
+            return make([]u8, 0), "illegal base64 data"
         }
         var v i64 = -1
         if b >= 65 && b <= 90 { v = b - 65 }
@@ -632,6 +653,10 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
         if fn_name == "EncodeRune" && len(args) >= 2 {
             rb := stdlib_encode_utf8_rune(args[1].ival)
             if args[0].kind == 5 && args[0].arr_cell >= 0 {
+                var dst_u Ref[GnoVal] = args[0]
+                if check_val_write_guard(mut m, mut dst_u, "utf8.EncodeRune") == 1 {
+                    return val_int(0, "int"), 1
+                }
                 arr := heap_get(m, args[0].arr_cell)
                 var j i64 = 0
                 for j < len(rb) && j < args[0].length {
@@ -655,23 +680,41 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
                 return mv, 1
             }
             b0 := str_byte(s, 0)
-            var cp i64 = b0
+            var cp i64 = 65533
             var sz i64 = 1
             if b0 < 128 {
                 cp = b0
                 sz = 1
             } else if (b0 & 224) == 192 && len(s) >= 2 {
-                cp = ((b0 & 31) << 6) | (str_byte(s, 1) & 63)
-                sz = 2
+                b1 := str_byte(s, 1)
+                if (b1 & 192) == 128 {
+                    c2 := ((b0 & 31) << 6) | (b1 & 63)
+                    if c2 >= 128 {
+                        cp = c2
+                        sz = 2
+                    }
+                }
             } else if (b0 & 240) == 224 && len(s) >= 3 {
-                cp = ((b0 & 15) << 12) | ((str_byte(s, 1) & 63) << 6) | (str_byte(s, 2) & 63)
-                sz = 3
+                b1 := str_byte(s, 1)
+                b2 := str_byte(s, 2)
+                if (b1 & 192) == 128 && (b2 & 192) == 128 {
+                    c3 := ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+                    if c3 >= 2048 && !(c3 >= 55296 && c3 <= 57343) {
+                        cp = c3
+                        sz = 3
+                    }
+                }
             } else if (b0 & 248) == 240 && len(s) >= 4 {
-                cp = ((b0 & 7) << 18) | ((str_byte(s, 1) & 63) << 12) | ((str_byte(s, 2) & 63) << 6) | (str_byte(s, 3) & 63)
-                sz = 4
-            } else {
-                cp = 65533
-                sz = 1
+                b1 := str_byte(s, 1)
+                b2 := str_byte(s, 2)
+                b3 := str_byte(s, 3)
+                if (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128 {
+                    c4 := ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+                    if c4 >= 65536 && c4 <= 1114111 {
+                        cp = c4
+                        sz = 4
+                    }
+                }
             }
             push(mut mv.elems, heap_alloc(mut m, val_int(cp, "int32")))
             push(mut mv.elems, heap_alloc(mut m, val_int(sz, "int")))
@@ -1108,7 +1151,11 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
             }
             raw := bytes_to_str(raw_bs)
             if args[1].kind == 7 && args[1].target_cell >= 0 {
-                pv, np, perr := stdlib_json_parse_val(mut m, raw, 0, heap_get(m, args[1].target_cell), 0)
+                if check_write_guard(mut m, args[1].target_cell, -1, "json.Unmarshal") == 1 {
+                    return val_nil(), 1
+                }
+                var dst_j Ref[GnoVal] = heap_get(m, args[1].target_cell)
+                pv, np, perr := stdlib_json_parse_val(mut m, raw, 0, mut dst_j, 0)
                 if m.oog == 1 || m.panicking == 1 {
                     return val_nil(), 1
                 }
@@ -1119,7 +1166,16 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
                 if tail != len(raw) {
                     return val_str("json: invalid character after top-level value"), 1
                 }
-                heap_set(mut m, args[1].target_cell, pv)
+                tgt_old := heap_get(m, args[1].target_cell)
+                var pvm Ref[GnoVal] = pv
+                if tgt_old.is_global == 1 {
+                    m.tmp_attach_val = pvm
+                    if attach_to_global_storage(mut m, 0) == 1 {
+                        return val_nil(), 1
+                    }
+                    pvm.owner_pkg = tgt_old.owner_pkg
+                }
+                heap_set(mut m, args[1].target_cell, pvm)
                 return val_nil(), 1
             }
             return val_str("json: Unmarshal(non-pointer)"), 1
@@ -1673,7 +1729,7 @@ func stdlib_json_find_struct_field(m Ref[GnoMachine], obj Ref[GnoVal], k str, pa
     return -1, val_nil(), 0
 }
 
-func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[GnoVal], depth i64) (Ref[GnoVal], i64, str) {
+func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, mut dst Ref[GnoVal], depth i64) (Ref[GnoVal], i64, str) {
     if depth > 64 { return val_nil(), pos_in, "json: exceeded max nesting depth" }
     pos := stdlib_json_skip_ws(s, pos_in)
     if pos >= len(s) { return val_nil(), pos, "json: unexpected EOF" }
@@ -1709,7 +1765,8 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
     // Dereference / allocate nested pointer destinations (`*T`)
     if !is_nil(dst) && dst.kind == 7 {
         if dst.target_cell >= 0 {
-            inner, np, err := stdlib_json_parse_val(mut m, s, pos, heap_get(m, dst.target_cell), depth + 1)
+            var tgt_v Ref[GnoVal] = heap_get(m, dst.target_cell)
+            inner, np, err := stdlib_json_parse_val(mut m, s, pos, mut tgt_v, depth + 1)
             if len(err) > 0 { return val_nil(), np, err }
             heap_set(mut m, dst.target_cell, inner)
             return dst, np, ""
@@ -1718,8 +1775,8 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
         if len(et) == 0 && len(dst.type_name) > 1 && str_byte(dst.type_name, 0) == 42 {
             et = str_slice(dst.type_name, 1, len(dst.type_name))
         }
-        tpl := stdlib_json_zero_val_from_type(mut m, et, dst.def_pkg)
-        inner, np, err := stdlib_json_parse_val(mut m, s, pos, tpl, depth + 1)
+        var tpl Ref[GnoVal] = stdlib_json_zero_val_from_type(mut m, et, dst.def_pkg)
+        inner, np, err := stdlib_json_parse_val(mut m, s, pos, mut tpl, depth + 1)
         if len(err) > 0 { return val_nil(), np, err }
         nc := heap_alloc(mut m, inner)
         var pv Ref[GnoVal] = val_ptr(nc, dst.type_name)
@@ -1852,8 +1909,8 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
             return sl, i + 1, ""
         }
         for i < len(s) {
-            elem_dst := stdlib_json_zero_val_from_type(mut m, et, dpkg)
-            ev, np, err := stdlib_json_parse_val(mut m, s, i, elem_dst, depth + 1)
+            var elem_dst Ref[GnoVal] = stdlib_json_zero_val_from_type(mut m, et, dpkg)
+            ev, np, err := stdlib_json_parse_val(mut m, s, i, mut elem_dst, depth + 1)
             if len(err) > 0 { return val_nil(), np, err }
             push(mut arr.elems, heap_alloc(mut m, ev))
             i = stdlib_json_skip_ws(s, np)
@@ -1917,14 +1974,14 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
             var target_as_str i64 = 0
             if use_struct == 1 {
                 // Pass 1: exact match against `json:"name"` (or default field name if untagged), skipping `json:"-"`
-                c1, f1, a1 := stdlib_json_find_struct_field(m, obj, k, 1)
+                c1, f1, a1 := stdlib_json_find_struct_field(m, dst, k, 1)
                 if c1 >= 0 {
                     target_cid = c1
                     fdst = f1
                     target_as_str = a1
                 } else {
                     // Pass 2: case-insensitive match ONLY against effective JSON name (never bypassed renamed Go field!)
-                    c2, f2, a2 := stdlib_json_find_struct_field(m, obj, k, 2)
+                    c2, f2, a2 := stdlib_json_find_struct_field(m, dst, k, 2)
                     if c2 >= 0 {
                         target_cid = c2
                         fdst = f2
@@ -1942,7 +1999,7 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
                 if ws_v < len(s) && str_byte(s, ws_v) == 34 {
                     inner_s, np_s, e_s := stdlib_json_parse_str(s, ws_v)
                     if len(e_s) > 0 { return val_nil(), np_s, e_s }
-                    v_in, np_in, e_in := stdlib_json_parse_val(mut m, inner_s, 0, fdst, depth + 1)
+                    v_in, np_in, e_in := stdlib_json_parse_val(mut m, inner_s, 0, mut fdst, depth + 1)
                     v = v_in
                     e2 = e_in
                     if len(e2) == 0 && stdlib_json_skip_ws(inner_s, np_in) != len(inner_s) {
@@ -1950,10 +2007,10 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
                     }
                     np2 = np_s
                 } else {
-                    v, np2, e2 = stdlib_json_parse_val(mut m, s, i + 1, fdst, depth + 1)
+                    v, np2, e2 = stdlib_json_parse_val(mut m, s, i + 1, mut fdst, depth + 1)
                 }
             } else {
-                v, np2, e2 = stdlib_json_parse_val(mut m, s, i + 1, fdst, depth + 1)
+                v, np2, e2 = stdlib_json_parse_val(mut m, s, i + 1, mut fdst, depth + 1)
             }
             if len(e2) > 0 { return val_nil(), np2, e2 }
             if use_struct == 1 {
@@ -2415,6 +2472,8 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
     if prefix == "binary_method:" {
         is_be := rv.ival == 1
         if mn == "PutUint64" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 8 {
+            var bdst Ref[GnoVal] = args[0]
+            if check_val_write_guard(mut m, mut bdst, "binary.PutUint64") == 1 { return val_nil() }
             arr := heap_get(m, args[0].arr_cell)
             v := u64(args[1].ival)
             var i i64 = 0
@@ -2440,6 +2499,8 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             return val_int(i64(acc), "uint64")
         }
         if mn == "PutUint32" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 4 {
+            var bdst32 Ref[GnoVal] = args[0]
+            if check_val_write_guard(mut m, mut bdst32, "binary.PutUint32") == 1 { return val_nil() }
             arr := heap_get(m, args[0].arr_cell)
             v := u64(args[1].ival)
             var i i64 = 0
@@ -2465,6 +2526,8 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             return val_int(i64(acc), "uint32")
         }
         if mn == "PutUint16" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 2 {
+            var bdst16 Ref[GnoVal] = args[0]
+            if check_val_write_guard(mut m, mut bdst16, "binary.PutUint16") == 1 { return val_nil() }
             arr := heap_get(m, args[0].arr_cell)
             v := u64(args[1].ival)
             var i i64 = 0
@@ -2508,7 +2571,12 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             return val_int((n / 4) * 3, "int")
         }
         if mn == "Encode" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 {
+            var b64_e Ref[GnoVal] = args[0]
+            if check_val_write_guard(mut m, mut b64_e, "base64.Encode") == 1 {
+                return val_nil()
+            }
             src_bs := stdlib_val_to_bytes(mut m, args[1])
+            if m_charge(mut m, len(src_bs) * 4) == 1 { return val_nil() }
             enc := stdlib_b64_encode(src_bs, raw_np, url_s)
             darr := heap_get(m, args[0].arr_cell)
             var k i64 = 0
@@ -2519,7 +2587,12 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             return val_nil()
         }
         if mn == "Decode" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 {
+            var b64_d Ref[GnoVal] = args[0]
+            if check_val_write_guard(mut m, mut b64_d, "base64.Decode") == 1 {
+                return val_nil()
+            }
             src_bs := stdlib_val_to_bytes(mut m, args[1])
+            if m_charge(mut m, len(src_bs) * 4) == 1 { return val_nil() }
             bz, err := stdlib_b64_decode(bytes_to_str(src_bs), url_s)
             darr := heap_get(m, args[0].arr_cell)
             var k i64 = 0
@@ -2538,9 +2611,11 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
         }
         if mn == "EncodeToString" && len(args) >= 1 {
             bs := stdlib_val_to_bytes(mut m, args[0])
+            if m_charge(mut m, len(bs) * 4) == 1 { return val_str("") }
             return val_str(stdlib_b64_encode(bs, raw_np, url_s))
         }
         if mn == "DecodeString" && len(args) >= 1 {
+            if m_charge(mut m, len(args[0].sval) * 4) == 1 { return val_nil() }
             bz, err := stdlib_b64_decode(args[0].sval, url_s)
             var arr Ref[GnoVal] = make_val(4, "[]uint8")
             var k i64 = 0
@@ -2580,6 +2655,7 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             return val_bool(0)
         }
         if mn == "Del" && len(args) >= 1 {
+            if check_val_write_guard(mut m, mut rv, "url.Values.Del") == 1 { return val_nil() }
             k := args[0].sval
             if map_has(rv.map_entries, k) == 1 {
                 map_del(mut rv.map_entries, k)
@@ -2588,6 +2664,7 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             return val_nil()
         }
         if mn == "Set" && len(args) >= 2 {
+            if check_val_write_guard(mut m, mut rv, "url.Values.Set") == 1 { return val_nil() }
             k := args[0].sval
             v := args[1].sval
             var arr Ref[GnoVal] = make_val(4, "[]string")
@@ -2604,6 +2681,7 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             return val_nil()
         }
         if mn == "Add" && len(args) >= 2 {
+            if check_val_write_guard(mut m, mut rv, "url.Values.Add") == 1 { return val_nil() }
             k := args[0].sval
             v := args[1].sval
             if map_has(rv.map_entries, k) == 1 {
@@ -2628,11 +2706,13 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             return val_nil()
         }
         if mn == "Encode" {
+            // Canonical Go/Gno ordering: sort keys lexicographically!
+            ks_sorted := bc_sort_strs(rv.map_keys)
             var out str = ""
             var first i64 = 1
             var i i64 = 0
-            for i < len(rv.map_keys) {
-                k := rv.map_keys[i]
+            for i < len(ks_sorted) {
+                k := ks_sorted[i]
                 if map_has(rv.map_entries, k) == 1 {
                     sl := heap_get(m, map_get(rv.map_entries, k))
                     if sl.kind == 5 && sl.arr_cell >= 0 {
@@ -2870,7 +2950,8 @@ func gno_make_time_val(mut m Ref[GnoMachine], y i64, mo i64, d i64, hh i64, mm i
     return tv
 }
 
-func eval_time_method(mut m Ref[GnoMachine], tv_in Ref[GnoVal], tmn str, args []Ref[GnoVal]) Ref[GnoVal] {
+func eval_time_method(mut m Ref[GnoMachine], bound_recv i64, tmn str, args []Ref[GnoVal]) Ref[GnoVal] {
+    var tv_in Ref[GnoVal] = heap_get(m, bound_recv)
     var tv Ref[GnoVal] = tv_in
     if !is_nil(tv) && tv.kind == 7 && tv.target_cell >= 0 {
         tv = heap_get(m, tv.target_cell)
@@ -2943,6 +3024,9 @@ func eval_time_method(mut m Ref[GnoMachine], tv_in Ref[GnoVal], tmn str, args []
     }
     if tmn == "Truncate" { return tv }
     if tmn == "UnmarshalText" && len(args) >= 1 {
+        if check_val_write_guard(mut m, mut tv_in, "time.Time.UnmarshalText") == 1 {
+            return val_nil()
+        }
         var txt str = ""
         if args[0].kind == 5 {
             txt = bytes_to_str(stdlib_val_to_bytes(mut m, args[0]))

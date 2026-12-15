@@ -64,22 +64,26 @@ def one_req(i):
         kind = i % 4
         if kind == 0:
             with urllib.request.urlopen(f"{base}/status", timeout=5) as r:
-                body = r.read()
-                ok = (r.status == 200 and b"latest_block_height" in body)
+                d = json.loads(r.read())
+                ok = (r.status == 200 and not d.get("error") and int(d["result"]["sync_info"]["latest_block_height"]) >= 1)
         elif kind == 1:
             req = urllib.request.Request(f"{base}/", data=payload_bal, headers={"Content-Type":"application/json"})
             with urllib.request.urlopen(req, timeout=5) as r:
-                body = r.read()
-                ok = (r.status == 200 and b"response" in body)
+                d = json.loads(r.read())
+                resp = (d.get("result") or {}).get("response") or {}
+                rb = resp.get("ResponseBase") or {}
+                ok = (r.status == 200 and not d.get("error") and rb.get("Error") is None and bool(rb.get("Data") or resp.get("Value")))
         elif kind == 2:
             req = urllib.request.Request(f"{base}/", data=payload_acc, headers={"Content-Type":"application/json"})
             with urllib.request.urlopen(req, timeout=5) as r:
-                body = r.read()
-                ok = (r.status == 200 and b"response" in body)
+                d = json.loads(r.read())
+                resp = (d.get("result") or {}).get("response") or {}
+                rb = resp.get("ResponseBase") or {}
+                ok = (r.status == 200 and not d.get("error") and rb.get("Error") is None and bool(rb.get("Data") or resp.get("Value")))
         else:
             with urllib.request.urlopen(f"{base}/block?height=1", timeout=5) as r:
-                body = r.read()
-                ok = (r.status == 200 and b"block" in body)
+                d = json.loads(r.read())
+                ok = (r.status == 200 and not d.get("error") and int(d["result"]["block"]["header"]["height"]) == 1)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return ok, dt_ms
     except Exception:
@@ -98,7 +102,8 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as ex:
         else:
             errs += 1
 elapsed = time.perf_counter() - t_start
-# Wait briefly if benchmark completed in < 0.7s so at least 1 block interval ticks
+h_end_load = get_height()
+# Wait briefly if benchmark completed in < 0.7s so at least 1 block interval ticks post-load
 if elapsed < 0.7:
     time.sleep(0.7 - elapsed)
 h_after = get_height()
@@ -108,9 +113,9 @@ p50 = lats[int(len(lats) * 0.50)] if lats else 0.0
 p95 = lats[int(len(lats) * 0.95)] if lats else 0.0
 p99 = lats[int(len(lats) * 0.99)] if lats else 0.0
 rps = total / elapsed if elapsed > 0 else 0.0
-print(f"  [{label}] reqs={total} conc={conc} ok={len(lats)} errs={errs} rps={rps:.1f}/s p50={p50:.2f}ms p95={p95:.2f}ms p99={p99:.2f}ms blocks={h_before}->{h_after} (+{h_after-h_before}) rss={rss_before:.1f}MB->{rss_after:.1f}MB")
-assert errs == 0, f"{label} had {errs} HTTP errors!"
-assert h_after > h_before, f"{label} stalled consensus during concurrent load ({h_before} -> {h_after})!"
+print(f"  [{label}] reqs={total} conc={conc} ok={len(lats)} errs={errs} rps={rps:.1f}/s p50={p50:.2f}ms p95={p95:.2f}ms p99={p99:.2f}ms blocks={h_before}->{h_end_load} (post-tick={h_after}, +{h_after-h_before}) rss={rss_before:.1f}MB->{rss_after:.1f}MB")
+assert errs == 0, f"{label} had {errs} HTTP/JSON errors!"
+assert h_after > h_before, f"{label} stalled consensus ({h_before} -> {h_after})!"
 PY
 }
 

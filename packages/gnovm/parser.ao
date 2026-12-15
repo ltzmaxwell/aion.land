@@ -9,6 +9,7 @@ type Parser struct {
     errs        []str
     no_comp_lit i64
     is_v3       i64
+    depth       i64
 }
 
 func p_peek(p Ref[Parser], off i64) GnoTok {
@@ -1046,7 +1047,15 @@ func parse_bin_prec(mut p Ref[Parser], min_prec i64) Ref[GnoExpr] {
 }
 
 func parse_expr(mut p Ref[Parser]) Ref[GnoExpr] {
-    return parse_bin_prec(mut p, 1)
+    if p.depth > 256 {
+        p_err(mut p, "nesting depth exceeds limit (256)")
+        p_advance(mut p)
+        return new_expr(1, p_cur(p).line)
+    }
+    p.depth = p.depth + 1
+    res := parse_bin_prec(mut p, 1)
+    p.depth = p.depth - 1
+    return res
 }
 
 func parse_expr_list(mut p Ref[Parser]) []Ref[GnoExpr] {
@@ -1108,6 +1117,12 @@ func parse_simple_stmt(mut p Ref[Parser], allow_range i64) Ref[GnoStmt] {
 
 func parse_block(mut p Ref[Parser]) []Ref[GnoStmt] {
     var stmts []Ref[GnoStmt] = make([]Ref[GnoStmt], 0)
+    if p.depth > 256 {
+        p_err(mut p, "block nesting depth exceeds limit (256)")
+        p_advance(mut p)
+        return stmts
+    }
+    p.depth = p.depth + 1
     open_ln := p_cur(p).line
     p_expect(mut p, 12, "'{'")
     for p_cur(p).kind != 0 && p_cur(p).kind != 13 {
@@ -1130,6 +1145,7 @@ func parse_block(mut p Ref[Parser]) []Ref[GnoStmt] {
     } else {
         p_expect(mut p, 13, "'}'")
     }
+    p.depth = p.depth - 1
     return stmts
 }
 
@@ -1646,7 +1662,7 @@ func parse_gno_file(src str) (Ref[GnoFile], []str) {
     toks, pkgpath, gno_ver := lex_gno(src)
     var v3_flag i64 = 0
     if gno_ver == "0.10" { v3_flag = 1 }
-    var p Ref[Parser] = new(Parser{toks: toks, pos: 0, errs: make([]str, 0), no_comp_lit: 0, is_v3: v3_flag})
+    var p Ref[Parser] = new(Parser{toks: toks, pos: 0, errs: make([]str, 0), no_comp_lit: 0, is_v3: v3_flag, depth: 0})
     var file Ref[GnoFile] = new(GnoFile{
         pkg_name: "", pkg_line: 1, pkgpath: pkgpath, gno_version: gno_ver,
         imports: make([]Ref[GnoImport], 0),

@@ -235,26 +235,65 @@ func hvs_precommits(mut hvs Ref[HeightVoteSet], round i64) Ref[VoteSet] {
     return hvs.rounds[idx].precommits
 }
 
+func hvs_find_round(hvs Ref[HeightVoteSet], round i64) i64 {
+    if is_nil(hvs) || round < 0 {
+        return -1
+    }
+    var i i64 = 0
+    for i < len(hvs.rounds) {
+        if hvs.rounds[i].round == round {
+            return i
+        }
+        i++
+    }
+    return -1
+}
+
 func hvs_add_vote(mut hvs Ref[HeightVoteSet], v Vote) (bool, bool, str) {
-    if is_nil(hvs) {
+    if is_nil(hvs) || is_nil(hvs.val_set) {
         return false, false, "nil HeightVoteSet"
     }
     if v.height != hvs.height {
         return false, false, "vote height mismatch"
     }
-    idx := hvs_ensure_round(mut hvs, v.round)
+    if v.round < 0 || v.round > 10000 {
+        return false, false, "vote round out of bounds"
+    }
+    if v.vote_type != types.PREVOTE_TYPE && v.vote_type != types.PRECOMMIT_TYPE {
+        return false, false, "unknown vote type"
+    }
+    // Pre-verify validator index, address, block_id, and Ed25519 signature BEFORE allocating a new round!
+    var idx i64 = hvs_find_round(hvs, v.round)
     if idx < 0 {
-        return false, false, "failed to allocate round vote sets"
+        n_vals := len(hvs.val_set.validators)
+        if v.validator_index < 0 || v.validator_index >= n_vals {
+            return false, false, "invalid validator index"
+        }
+        val := hvs.val_set.validators[v.validator_index]
+        if !crypto.address_equals(val.address, v.validator_address) {
+            return false, false, "validator address mismatch"
+        }
+        if !types.block_id_valid(v.block_id) {
+            return false, false, "invalid partial block_id in vote"
+        }
+        sb, sberr := types.vote_sign_bytes(hvs.chain_id, v)
+        if sberr != "" {
+            return false, false, sberr
+        }
+        if !crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
+            return false, false, "invalid vote Ed25519 signature"
+        }
+        idx = hvs_ensure_round(mut hvs, v.round)
+        if idx < 0 {
+            return false, false, "failed to allocate round vote sets"
+        }
     }
     if v.vote_type == types.PREVOTE_TYPE {
         var pv Ref[VoteSet] = hvs.rounds[idx].prevotes
         return types.vote_set_add_vote(mut pv, v)
     }
-    if v.vote_type == types.PRECOMMIT_TYPE {
-        var pc Ref[VoteSet] = hvs.rounds[idx].precommits
-        return types.vote_set_add_vote(mut pc, v)
-    }
-    return false, false, "unknown vote type"
+    var pc Ref[VoteSet] = hvs.rounds[idx].precommits
+    return types.vote_set_add_vote(mut pc, v)
 }
 
 // =========================================================================
@@ -435,6 +474,9 @@ func cs_receive_proposal(mut cs Ref[ConsensusState], prop Proposal, blk Block, p
     if prop.height != cs.height || prop.round != cs.round {
         return "proposal height/round mismatch"
     }
+    if cs.has_proposal {
+        return "already received proposal for this round"
+    }
     if prop.pol_round < -1 || prop.pol_round >= prop.round {
         return "invalid proposal pol_round (must be -1 or in [0, round))"
     }
@@ -465,6 +507,22 @@ func cs_receive_proposal(mut cs Ref[ConsensusState], prop Proposal, blk Block, p
     cs.has_proposal_block = true
     cs.proposal_block = blk
     cs.proposal_parts = ps
+    // If +2/3 prevotes for this block already arrived before the proposal, record valid_block now (Tendermint Alg 1 L36).
+    var hvs Ref[HeightVoteSet] = cs.votes
+    if !is_nil(hvs) {
+        pv := hvs_prevotes(mut hvs, cs.round)
+        maj, has_maj := types.vote_set_two_thirds_majority(pv)
+        if has_maj && !types.block_id_is_zero(maj) && types.block_id_equals(maj, bid) {
+            vr := cs.valid_round
+            nr := cs.round
+            if vr >= -1 && nr >= 0 && bft_valid_round_monotonic(vr, nr) {
+                cs.valid_round = nr
+                cs.has_valid_block = true
+                cs.valid_block = blk
+                cs.valid_parts = ps
+            }
+        }
+    }
     return ""
 }
 
@@ -623,6 +681,13 @@ func cs_enter_precommit(mut cs Ref[ConsensusState], round i64, time_sec i64) (Vo
                             cs.has_locked_block = true
                             cs.locked_block = cs.proposal_block
                             cs.locked_parts = cs.proposal_parts
+                        }
+                        vr2 := cs.valid_round
+                        if vr2 >= -1 && round >= 0 && bft_valid_round_monotonic(vr2, round) {
+                            cs.valid_round = round
+                            cs.has_valid_block = true
+                            cs.valid_block = cs.proposal_block
+                            cs.valid_parts = cs.proposal_parts
                         }
                         target_bid = maj
                         matched_prop = true

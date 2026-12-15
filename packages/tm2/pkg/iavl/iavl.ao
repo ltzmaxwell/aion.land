@@ -225,6 +225,15 @@ func inner_node_hash(height i64, size i64, version i64, left_hash []u8, right_ha
 }
 
 func proof_inner_step_hash(pin ProofInnerNode, child_hash []u8) ([]u8, str) {
+    if pin.height < 1 || pin.height > IAVL_MAX_HEIGHT + 1 {
+        return make([]u8, 0), "invalid ProofInnerNode: height must be >= 1"
+    }
+    if pin.size < 2 {
+        return make([]u8, 0), "invalid ProofInnerNode: size must be >= 2"
+    }
+    if pin.version < 0 {
+        return make([]u8, 0), "invalid ProofInnerNode: negative version"
+    }
     if !proof_inner_exclusive(len(pin.left), len(pin.right)) {
         return make([]u8, 0), "invalid ProofInnerNode: must set exactly one of Left or Right (32B)"
     }
@@ -540,13 +549,33 @@ func build_existence_proof(n Ref[Node], key []u8) (ExistenceProof, i64, bool) {
 }
 
 func existence_proof_compute_root(ep ExistenceProof) ([]u8, str) {
+    if ep.leaf.version < 0 {
+        return make([]u8, 0), "invalid proof leaf version"
+    }
+    if len(ep.leaf.value_hash) != 32 {
+        return make([]u8, 0), "invalid proof leaf value hash length"
+    }
+    if len(ep.path) > IAVL_MAX_HEIGHT + 1 {
+        return make([]u8, 0), "proof path exceeds max height"
+    }
     var h []u8 = proof_leaf_hash(ep.leaf.key, ep.leaf.value_hash, ep.leaf.version)
+    var prev_height i64 = 0
+    var prev_size i64 = 1
     var i i64 = len(ep.path) - 1
     for i >= 0 {
-        nh, err := proof_inner_step_hash(ep.path[i], h)
+        pin := ep.path[i]
+        if pin.height <= prev_height {
+            return make([]u8, 0), "invalid proof path: non-ascending inner node height"
+        }
+        if pin.size <= prev_size {
+            return make([]u8, 0), "invalid proof path: non-increasing inner node size"
+        }
+        nh, err := proof_inner_step_hash(pin, h)
         if err != "" {
             return make([]u8, 0), err
         }
+        prev_height = pin.height
+        prev_size = pin.size
         h = nh
         i--
     }
@@ -620,6 +649,83 @@ func build_absence_proof(n Ref[Node], key []u8) (AbsenceProof, str) {
     }, ""
 }
 
+// Cryptographically verifies that `ep` descends strictly along the leftmost spine
+// (every ancestor turns left -> right sibling hash is populated, left is empty).
+func path_is_leftmost(path []ProofInnerNode) bool {
+    var i i64 = 0
+    for i < len(path) {
+        if len(path[i].left) != 0 {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+// Cryptographically verifies that `ep` descends strictly along the rightmost spine
+// (every ancestor turns right -> left sibling hash is populated, right is empty).
+func path_is_rightmost(path []ProofInnerNode) bool {
+    var i i64 = 0
+    for i < len(path) {
+        if len(path[i].right) != 0 {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+// Cryptographically verifies that two verified existence proofs against the same root
+// are strictly adjacent in-order leaves (left_proof is rightmost leaf of LCA.left,
+// right_proof is leftmost leaf of LCA.right) — never trusting caller-supplied indices.
+func paths_are_adjacent(lp []ProofInnerNode, rp []ProofInnerNode) bool {
+    var min_len i64 = len(lp)
+    if len(rp) < min_len {
+        min_len = len(rp)
+    }
+    var lca i64 = 0
+    for lca < min_len {
+        l_went_left := len(lp[lca].left) == 0
+        r_went_left := len(rp[lca].left) == 0
+        if l_went_left != r_went_left {
+            break
+        }
+        if lp[lca].height != rp[lca].height || lp[lca].size != rp[lca].size || lp[lca].version != rp[lca].version {
+            return false
+        }
+        if !crypto.bytes_eq_ct(lp[lca].left, rp[lca].left) || !crypto.bytes_eq_ct(lp[lca].right, rp[lca].right) {
+            return false
+        }
+        lca++
+    }
+    if lca >= min_len {
+        return false
+    }
+    // At LCA: left_proof MUST branch left (left empty) and right_proof MUST branch right (right empty).
+    if len(lp[lca].left) != 0 || len(rp[lca].right) != 0 {
+        return false
+    }
+    if lp[lca].height != rp[lca].height || lp[lca].size != rp[lca].size || lp[lca].version != rp[lca].version {
+        return false
+    }
+    // Below LCA: left_proof must turn strictly RIGHT; right_proof must turn strictly LEFT.
+    var i i64 = lca + 1
+    for i < len(lp) {
+        if len(lp[i].right) != 0 {
+            return false
+        }
+        i++
+    }
+    var j i64 = lca + 1
+    for j < len(rp) {
+        if len(rp[j].left) != 0 {
+            return false
+        }
+        j++
+    }
+    return true
+}
+
 // Verifies an absence proof against `root_hash` and `key`.
 func verify_absence_proof(ap AbsenceProof, root_hash []u8, key []u8) str {
     if !ap.has_left && !ap.has_right {
@@ -628,6 +734,9 @@ func verify_absence_proof(ap AbsenceProof, root_hash []u8, key []u8) str {
             return ""
         }
         return "empty absence proof against non-empty root"
+    }
+    if len(root_hash) != 32 {
+        return "invalid root hash length"
     }
     if ap.has_left {
         if crypto.bytes_cmp(ap.left_proof.leaf.key, key) >= 0 {
@@ -647,9 +756,20 @@ func verify_absence_proof(ap AbsenceProof, root_hash []u8, key []u8) str {
             return "absence right proof invalid"
         }
     }
-    if ap.has_left && ap.has_right {
+    if ap.has_left && !ap.has_right {
+        if !path_is_rightmost(ap.left_proof.path) {
+            return "absence left proof is not rightmost leaf in tree"
+        }
+    } else if !ap.has_left && ap.has_right {
+        if !path_is_leftmost(ap.right_proof.path) {
+            return "absence right proof is not leftmost leaf in tree"
+        }
+    } else {
+        if !paths_are_adjacent(ap.left_proof.path, ap.right_proof.path) {
+            return "absence bounding leaves are not cryptographically adjacent"
+        }
         if ap.left_idx < 0 || !absence_adjacent_ok(ap.left_idx, ap.right_idx) {
-            return "absence bounding leaves are not adjacent"
+            return "absence bounding leaf indices are not adjacent"
         }
     }
     return ""
@@ -740,6 +860,15 @@ func tree_get(t Ref[Tree], key []u8) ([]u8, bool) {
 func tree_has(t Ref[Tree], key []u8) bool {
     _, found := tree_get(t, key)
     return found
+}
+
+func tree_rollback(mut t Ref[Tree]) {
+    if is_nil(t) {
+        return
+    }
+    if t.version >= 0 && t.version < len(t.versions) {
+        t.root = t.versions[t.version].root
+    }
 }
 
 func tree_save_version(mut t Ref[Tree]) ([]u8, i64, str) {

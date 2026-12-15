@@ -153,7 +153,11 @@ func is_safe_url_path(p str) bool {
     var depth i64 = 0
     var i i64 = 0
     for i < len(p) {
-        if str_byte(p, i) == 47 {
+        b := str_byte(p, i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        if b == 47 {
             depth++
         }
         i++

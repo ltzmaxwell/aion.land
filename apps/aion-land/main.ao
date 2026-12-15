@@ -243,8 +243,12 @@ func main() i64 {
                             resp = http.response(400, "application/json", "{\"ok\":false,\"error\":\"tx_rejected\"}")
                         }
                     } else if method == "POST" && path == "/shutdown" {
-                        resp = http.response(200, "application/json", "{\"status\":\"bye\"}")
-                        running = 0
+                        if pipe_mode == 1 {
+                            resp = http.response(200, "application/json", "{\"status\":\"bye\"}")
+                            running = 0
+                        } else {
+                            resp = http.response(403, "application/json", "{\"error\":\"shutdown_disabled\"}")
+                        }
                     } else {
                         resp = http.response(404, "application/json", "{\"error\":\"not_found\"}")
                     }

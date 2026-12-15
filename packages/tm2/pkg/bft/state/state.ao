@@ -168,8 +168,25 @@ func validate_block(st State, blk Block) str {
     if !state_time_monotonic(st.last_block_time_sec, h.time_sec, hh) {
         return "block timestamp is not strictly monotonic"
     }
+    if h.time_sec < 0 || h.time_sec >= amino.MAX_TIME_SECONDS - 3600 {
+        return "block timestamp out of valid canonical range"
+    }
     if h.num_txs != len(blk.txs) {
         return "header num_txs mismatch"
+    }
+    // Enforce ConsensusParams block tx/data byte limits
+    var tot_tx_bytes i64 = 0
+    var ti i64 = 0
+    for ti < len(blk.txs) {
+        tlen := len(blk.txs[ti].data)
+        if st.consensus_params.block.max_tx_bytes > 0 && tlen > st.consensus_params.block.max_tx_bytes {
+            return "tx exceeds ConsensusParams.Block.MaxTxBytes"
+        }
+        tot_tx_bytes = tot_tx_bytes + tlen
+        if st.consensus_params.block.max_data_bytes > 0 && tot_tx_bytes > st.consensus_params.block.max_data_bytes {
+            return "block txs exceed ConsensusParams.Block.MaxDataBytes"
+        }
+        ti++
     }
     lt := st.last_block_total_txs
     if lt < 0 {
@@ -201,7 +218,7 @@ func validate_block(st State, blk Block) str {
     if !crypto.bytes_eq_ct(h.next_validators_hash, types.valset_hash(st.next_validators)) {
         return "wrong next_validators_hash"
     }
-    if len(h.consensus_hash) > 0 && !crypto.bytes_eq_ct(h.consensus_hash, types.consensus_params_hash(st.consensus_params)) {
+    if !crypto.bytes_eq_ct(h.consensus_hash, types.consensus_params_hash(st.consensus_params)) {
         return "wrong consensus_hash"
     }
     if !crypto.bytes_eq_ct(h.app_hash, st.app_hash) {
@@ -243,7 +260,7 @@ func state_make_block(st State, height i64, txs []Bytes, last_commit Commit, pro
         data_hash: types.txs_hash(txs),
         validators_hash: types.valset_hash(st.validators),
         next_validators_hash: types.valset_hash(st.next_validators),
-        consensus_hash: make([]u8, 0),
+        consensus_hash: types.consensus_params_hash(st.consensus_params),
         app_hash: st.app_hash,
         last_results_hash: st.last_results_hash,
         proposer_address: proposer,
@@ -268,7 +285,7 @@ func update_state(
             return st, err
         }
         next_vals = nv
-        val_changed_h = hdr.height + 1
+        val_changed_h = hdr.height + 2
     }
     types.valset_increment_proposer_priority(mut next_vals, 1)
 

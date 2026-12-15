@@ -1625,7 +1625,7 @@ func bp_create_existence_proof(root Ref[BPNode], key []u8) (BPExistenceProof, st
 }
 
 func bp_compute_existence_root(proof BPExistenceProof, sent []u8) ([]u8, bool) {
-    if len(proof.key) == 0 || len(proof.value) == 0 {
+    if len(proof.key) == 0 {
         return make([]u8, 0), false
     }
     if len(proof.ops) < BPTREE_MINI_DEPTH || len(proof.ops) > BPTREE_MAX_PROOF_OPS || (len(proof.ops) % BPTREE_MINI_DEPTH) != 0 {

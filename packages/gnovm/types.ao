@@ -3514,8 +3514,6 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
     if tc_charge(mut tc, 100) == 1 {
         return 1
     }
-    var me_rt Ref[GnoExpr] = e
-    me_rt.resolved_ty = tc_expr_type(tc, e, locals)
     switch e.kind {
     case 1:
         if e.name == "_" {

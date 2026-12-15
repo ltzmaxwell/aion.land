@@ -335,6 +335,16 @@ if [[ "$TX_OK" -ne 1 ]]; then
     echo "ERROR: post-tx state mismatch across 4 mixed validators! ($B0 | $B1 | $B2 | $B3)" >&2
     exit 1
 fi
+SEQS=()
+for p in "$GO0_RPC" "$GO1_RPC" "$AO2_RPC" "$AO3_RPC"; do
+    SQ="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); ba=d.get("BaseAccount",d); print(int(ba.get("sequence","0")))' "$("$AION_GNOKEY" query account "$TEST1_ADDR" --remote "127.0.0.1:${p}" --jsonrpc)")"
+    SEQS+=("$SQ")
+done
+echo "  [OK] 4/4 sender sequence check: go0=${SEQS[0]} go1=${SEQS[1]} aion2=${SEQS[2]} aion3=${SEQS[3]}"
+if [[ "${SEQS[0]}" -lt 1 || "${SEQS[0]}" != "${SEQS[1]}" || "${SEQS[1]}" != "${SEQS[2]}" || "${SEQS[2]}" != "${SEQS[3]}" ]]; then
+    echo "ERROR: sender sequence mismatch across 4 mixed validators: ${SEQS[*]}" >&2
+    exit 1
+fi
 
 echo "[4/6] 3/4 Mixed Liveness: killing Pure-Aion val3 -> verifying 2 Go + 1 Pure-Aion (30/40 > 2/3) keeps advancing..."
 kill "$AO3_PID" 2>/dev/null || true
@@ -366,8 +376,8 @@ H_FROZEN_A="$(get_height "$GO0_RPC")"
 sleep 3.0
 H_FROZEN_B="$(get_height "$GO0_RPC")"
 echo "  2/4 Go-only height check: before=${H_FROZEN_A}, after_3s=${H_FROZEN_B}"
-if [[ "$H_FROZEN_A" != "$H_FROZEN_B" ]]; then
-    echo "ERROR: Go validators illegally advanced with only 20/40 (<= 2/3) power!" >&2
+if [[ "$H_FROZEN_A" -le 0 || "$H_FROZEN_A" != "$H_FROZEN_B" ]]; then
+    echo "ERROR: Go validators illegally advanced or RPC unreachable during 2/4 halt (${H_FROZEN_A} -> ${H_FROZEN_B})!" >&2
     exit 1
 fi
 echo "  [OK] 2/4 BFT2 safety halt verified!"

@@ -67,7 +67,11 @@ func tcp_read_exact(fd i64, want i64) ([]u8, str) {
     }
     var out []u8 = make([]u8, want)
     var got i64 = 0
+    deadline := time_ms() + 10000
     for got < want {
+        if time_ms() > deadline {
+            return make([]u8, 0), "tcp read deadline exceeded"
+        }
         rem := want - got
         chunk_s := tcp_read(fd, rem)
         chunk := str_to_bytes(chunk_s)
@@ -272,9 +276,16 @@ func tcp_exchange_node_info_stream(fd i64, mut sc Ref[SecretConnection], local_n
     if rerr != "" {
         return empty, "recv NodeInfo failed: " + rerr
     }
+    if len(rem_wire) > 10240 {
+        return empty, "remote NodeInfo exceeds 10 KiB limit"
+    }
     rem_ni, derr := p2p.decode_node_info_sized(rem_wire)
     if derr != "" {
         return empty, "decode NodeInfo failed: " + derr
+    }
+    verr := p2p.node_info_validate(rem_ni)
+    if verr != "" {
+        return empty, "invalid remote NodeInfo: " + verr
     }
     return rem_ni, ""
 }
@@ -334,6 +345,8 @@ func tcp_mconn_read_raw_packet(fd i64, mut sc Ref[SecretConnection], mut rx_buf 
     // 1. Ensure a complete leading uvarint length prefix is buffered
     var pkt_len i64 = 0
     var hdr_n i64 = 0
+    var empty_chunks i64 = 0
+    deadline := time_ms() + 10000
     for true {
         if len(rx_buf) > 0 {
             u, n, err := amino.decode_uvarint_at(rx_buf, 0)
@@ -346,9 +359,20 @@ func tcp_mconn_read_raw_packet(fd i64, mut sc Ref[SecretConnection], mut rx_buf 
                 return make([]u8, 0), "invalid MConnection packet length prefix: " + err
             }
         }
+        if time_ms() > deadline {
+            return make([]u8, 0), "MConnection header read deadline exceeded"
+        }
         plain, rerr := tcp_secret_read_chunk(fd, mut sc)
         if rerr != "" {
             return make([]u8, 0), rerr
+        }
+        if len(plain) == 0 {
+            empty_chunks++
+            if empty_chunks > 4 {
+                return make([]u8, 0), "too many empty SecretConnection chunks"
+            }
+        } else {
+            empty_chunks = 0
         }
         var i i64 = 0
         for i < len(plain) {
@@ -361,10 +385,22 @@ func tcp_mconn_read_raw_packet(fd i64, mut sc Ref[SecretConnection], mut rx_buf 
     }
     total := hdr_n + pkt_len
     // 2. Pull additional SecretConnection chunks until the full packet is buffered
+    empty_chunks = 0
     for len(rx_buf) < total {
+        if time_ms() > deadline {
+            return make([]u8, 0), "MConnection body read deadline exceeded"
+        }
         plain, rerr := tcp_secret_read_chunk(fd, mut sc)
         if rerr != "" {
             return make([]u8, 0), rerr
+        }
+        if len(plain) == 0 {
+            empty_chunks++
+            if empty_chunks > 4 {
+                return make([]u8, 0), "too many empty SecretConnection chunks"
+            }
+        } else {
+            empty_chunks = 0
         }
         var i i64 = 0
         for i < len(plain) {
@@ -394,6 +430,8 @@ func tcp_mconn_read_raw_packet_stateful(fd i64, mut sc Ref[SecretConnection], mu
     var hdr_n i64 = 0
     var rx_buf []u8 = st.rx_buf
     var raw_buf []u8 = st.raw_buf
+    var empty_chunks i64 = 0
+    deadline := time_ms() + 10000
     for true {
         if len(rx_buf) > 0 {
             u, n, err := amino.decode_uvarint_at(rx_buf, 0)
@@ -408,11 +446,26 @@ func tcp_mconn_read_raw_packet_stateful(fd i64, mut sc Ref[SecretConnection], mu
                 return make([]u8, 0), "invalid MConnection packet length prefix: " + err
             }
         }
+        if time_ms() > deadline {
+            st.rx_buf = rx_buf
+            st.raw_buf = raw_buf
+            return make([]u8, 0), "MConnection header read deadline exceeded"
+        }
         plain, rerr := tcp_secret_read_chunk_buffered(fd, mut sc, mut raw_buf)
         if rerr != "" {
             st.rx_buf = rx_buf
             st.raw_buf = raw_buf
             return make([]u8, 0), rerr
+        }
+        if len(plain) == 0 {
+            empty_chunks++
+            if empty_chunks > 4 {
+                st.rx_buf = rx_buf
+                st.raw_buf = raw_buf
+                return make([]u8, 0), "too many empty SecretConnection chunks"
+            }
+        } else {
+            empty_chunks = 0
         }
         var i i64 = 0
         for i < len(plain) {
@@ -426,12 +479,28 @@ func tcp_mconn_read_raw_packet_stateful(fd i64, mut sc Ref[SecretConnection], mu
         return make([]u8, 0), "MConnection packet exceeds max limit"
     }
     total := hdr_n + pkt_len
+    empty_chunks = 0
     for len(rx_buf) < total {
+        if time_ms() > deadline {
+            st.rx_buf = rx_buf
+            st.raw_buf = raw_buf
+            return make([]u8, 0), "MConnection body read deadline exceeded"
+        }
         plain, rerr := tcp_secret_read_chunk_buffered(fd, mut sc, mut raw_buf)
         if rerr != "" {
             st.rx_buf = rx_buf
             st.raw_buf = raw_buf
             return make([]u8, 0), rerr
+        }
+        if len(plain) == 0 {
+            empty_chunks++
+            if empty_chunks > 4 {
+                st.rx_buf = rx_buf
+                st.raw_buf = raw_buf
+                return make([]u8, 0), "too many empty SecretConnection chunks"
+            }
+        } else {
+            empty_chunks = 0
         }
         var i i64 = 0
         for i < len(plain) {
@@ -487,6 +556,18 @@ func tcp_mconn_recv_packet_stateful(fd i64, mut sc Ref[SecretConnection], mut st
         if len(acc) + len(pm.bytes) > MAX_P2P_MSG_BYTES {
             map_del(mut st.ch_bufs, ch_key)
             return 0, 0, make([]u8, 0), "incoming P2P message exceeds 4 MiB limit"
+        }
+        // Bound total in-flight buffered bytes across ALL channels for this peer to 2 * MAX_P2P_MSG_BYTES (8 MiB)
+        var total_peer_buf i64 = len(pm.bytes)
+        ckeys := map_keys(st.ch_bufs)
+        var cki i64 = 0
+        for cki < len(ckeys) {
+            total_peer_buf = total_peer_buf + len(map_get(st.ch_bufs, ckeys[cki]))
+            cki++
+        }
+        if total_peer_buf > MAX_P2P_MSG_BYTES * 2 {
+            map_del(mut st.ch_bufs, ch_key)
+            return 0, 0, make([]u8, 0), "peer total MConnection buffer exceeds 8 MiB limit"
         }
         var i i64 = 0
         for i < len(pm.bytes) {

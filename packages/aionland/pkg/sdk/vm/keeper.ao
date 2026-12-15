@@ -133,6 +133,7 @@ func empty_bc_stats() Ref[BcRunStats] {
 
 func new_vm_keeper(params VMParams) Ref[VMKeeper] {
     var m Ref[GnoMachine] = gnovm.new_machine(params.query_max_gas)
+    gnovm.m_set_onchain_mode(mut m, 33554432)
     return new(VMKeeper{
         params: params,
         machine: m,
@@ -254,6 +255,7 @@ func vm_seed_addr_balances(mut m Ref[GnoMachine], ctx Ref[Context], addr Address
 
 func vm_sync_exec_context(mut vmk Ref[VMKeeper], ctx Ref[Context], caller Address, pkg_path str, send []Coin) {
     var m Ref[GnoMachine] = vmk.machine
+    gnovm.m_clear_bank_coins(mut m)
     caller_b32 := crypto.address_to_bech32(caller)
     gnovm.set_exec_context(mut m, ctx.chain_id, vmk.params.chain_domain, ctx.block_height, ctx.block_time_sec, caller_b32, std.coins_to_string(send))
     vm_seed_addr_balances(mut m, ctx, caller)
@@ -262,34 +264,87 @@ func vm_sync_exec_context(mut vmk Ref[VMKeeper], ctx Ref[Context], caller Addres
     }
 }
 
+func vm_is_known_pkg_addr(vmk Ref[VMKeeper], addr Address) bool {
+    var i i64 = 0
+    for i < len(vmk.pkg_metas) {
+        if vmk.pkg_metas[i].status == PKG_STATUS_ACTIVE {
+            if crypto.address_equals(derive_pkg_address(vmk.pkg_metas[i].pkg_path), addr) {
+                return true
+            }
+        }
+        i++
+    }
+    return false
+}
+
 // Reconciles GnoVM banker.Banker mutations back into sdk.BankKeeper & forwards chain.Emit -> ABCI Events!
-func vm_reconcile_post_tx(mut vmk Ref[VMKeeper], mut ctx Ref[Context]) str {
+func vm_reconcile_post_tx(mut vmk Ref[VMKeeper], mut ctx Ref[Context], caller Address, exec_pkg_path str) str {
     var m Ref[GnoMachine] = vmk.machine
+    exec_pkg_addr := derive_pkg_address(exec_pkg_path)
     var bi i64 = 0
     for bi < len(m.bank_ops) {
         parts := vm_split_pipe(m.bank_ops[bi])
         if len(parts) == 5 && parts[0] == "send" {
             fa, fe := crypto.address_from_bech32(parts[1])
             ta, te := crypto.address_from_bech32(parts[2])
-            if fe != "" || te != "" { return "invalid address in banker.SendCoins" }
+            amt := str_to_i64(parts[4])
+            if fe != "" || te != "" {
+                m.bank_ops = make([]str, 0)
+                m.emitted_events = make([]str, 0)
+                return "invalid address in banker.SendCoins"
+            }
+            if amt <= 0 {
+                m.bank_ops = make([]str, 0)
+                m.emitted_events = make([]str, 0)
+                return "non-positive amount in banker.SendCoins"
+            }
+            if !crypto.address_equals(fa, caller) && !crypto.address_equals(fa, exec_pkg_addr) && !vm_is_known_pkg_addr(vmk, fa) {
+                m.bank_ops = make([]str, 0)
+                m.emitted_events = make([]str, 0)
+                return "unauthorized banker.SendCoins source address"
+            }
             var cs []Coin = make([]Coin, 0)
-            push(mut cs, Coin{denom: parts[3], amount: str_to_i64(parts[4])})
+            push(mut cs, Coin{denom: parts[3], amount: amt})
             serr := sdk.bank_send_coins(mut ctx, fa, ta, cs)
-            if serr != "" { return "banker.SendCoins reconcile failed: " + serr }
+            if serr != "" {
+                m.bank_ops = make([]str, 0)
+                m.emitted_events = make([]str, 0)
+                return "banker.SendCoins reconcile failed: " + serr
+            }
         } else if len(parts) == 4 && parts[0] == "issue" {
             ta, te := crypto.address_from_bech32(parts[1])
-            if te != "" { return "invalid address in banker.IssueCoin" }
+            denom := parts[2]
+            amt := str_to_i64(parts[3])
+            if te != "" || amt <= 0 || denom == vmk.params.chain_denom || !has_prefix_str(denom, "/") || str_find(denom, ":") <= 1 {
+                m.bank_ops = make([]str, 0)
+                m.emitted_events = make([]str, 0)
+                return "unauthorized banker.IssueCoin denom or amount: " + denom
+            }
             var cs []Coin = make([]Coin, 0)
-            push(mut cs, Coin{denom: parts[2], amount: str_to_i64(parts[3])})
+            push(mut cs, Coin{denom: denom, amount: amt})
             aerr := sdk.bank_add_coins(mut ctx, ta, cs)
-            if aerr != "" { return "banker.IssueCoin reconcile failed: " + aerr }
+            if aerr != "" {
+                m.bank_ops = make([]str, 0)
+                m.emitted_events = make([]str, 0)
+                return "banker.IssueCoin reconcile failed: " + aerr
+            }
         } else if len(parts) == 4 && parts[0] == "remove" {
             fa, fe := crypto.address_from_bech32(parts[1])
-            if fe != "" { return "invalid address in banker.RemoveCoin" }
+            denom := parts[2]
+            amt := str_to_i64(parts[3])
+            if fe != "" || amt <= 0 || denom == vmk.params.chain_denom || !has_prefix_str(denom, "/") || str_find(denom, ":") <= 1 {
+                m.bank_ops = make([]str, 0)
+                m.emitted_events = make([]str, 0)
+                return "unauthorized banker.RemoveCoin denom or amount: " + denom
+            }
             var cs []Coin = make([]Coin, 0)
-            push(mut cs, Coin{denom: parts[2], amount: str_to_i64(parts[3])})
+            push(mut cs, Coin{denom: denom, amount: amt})
             serr := sdk.bank_subtract_coins(mut ctx, fa, cs)
-            if serr != "" { return "banker.RemoveCoin reconcile failed: " + serr }
+            if serr != "" {
+                m.bank_ops = make([]str, 0)
+                m.emitted_events = make([]str, 0)
+                return "banker.RemoveCoin reconcile failed: " + serr
+            }
         }
         bi++
     }
@@ -318,6 +373,71 @@ func vm_reconcile_post_tx(mut vmk Ref[VMKeeper], mut ctx Ref[Context]) str {
     return ""
 }
 
+func vm_extract_namespace(pkg_path str, chain_domain str) str {
+    var rest str = pkg_path
+    if has_prefix_str(rest, chain_domain + "/r/") {
+        rest = str_slice(rest, len(chain_domain) + 3, len(rest))
+    } else if has_prefix_str(rest, chain_domain + "/p/") {
+        rest = str_slice(rest, len(chain_domain) + 3, len(rest))
+    } else {
+        return ""
+    }
+    sl := str_find(rest, "/")
+    if sl <= 0 {
+        return ""
+    }
+    return str_slice(rest, 0, sl)
+}
+
+// Enforces creator/namespace authorization on MsgAddPackage (post-genesis):
+// - Blocks reserved system/governance namespaces (sys, gov, gnoland, aion)
+// - Enforces bech32 address namespace equality (g1... == creator)
+// - Enforces r/sys/users username ownership when sysnames realm is active
+// - Prevents namespace squatting once a namespace has an existing owner
+func vm_authorize_pkg_creator(mut vmk Ref[VMKeeper], ctx Ref[Context], pkg_path str, creator Address) str {
+    if ctx.block_height <= 0 {
+        return ""
+    }
+    ns := vm_extract_namespace(pkg_path, vmk.params.chain_domain)
+    if ns == "" {
+        return "invalid package namespace: " + pkg_path
+    }
+    if ns == "sys" || ns == "gov" || ns == "gnoland" || ns == "aion" {
+        return "unauthorized: reserved system namespace " + ns
+    }
+    creator_b32 := crypto.address_to_bech32(creator)
+    if has_prefix_str(ns, "g1") {
+        if ns != creator_b32 {
+            return "unauthorized: address namespace " + ns + " does not match creator " + creator_b32
+        }
+        return ""
+    }
+    sysnames_pp := vmk.params.sysnames_pkgpath
+    if vm_has_meta(vmk, sysnames_pp) {
+        var rargs []str = make([]str, 0)
+        push(mut rargs, ns)
+        resolved, rerr := vm_readonly_call(mut vmk, sysnames_pp, "Resolve", rargs)
+        if rerr == "" && has_prefix_str(resolved, "g1") && resolved != creator_b32 {
+            return "unauthorized: namespace @" + ns + " is owned by " + resolved
+        }
+    }
+    r_pre := vmk.params.chain_domain + "/r/" + ns + "/"
+    p_pre := vmk.params.chain_domain + "/p/" + ns + "/"
+    var i i64 = 0
+    for i < len(vmk.pkg_metas) {
+        em := vmk.pkg_metas[i]
+        if (em.status == PKG_STATUS_ACTIVE || em.status == PKG_STATUS_INERT) &&
+           (has_prefix_str(em.pkg_path, r_pre) || has_prefix_str(em.pkg_path, p_pre)) {
+            if !crypto.address_equals(em.creator, creator) {
+                return "unauthorized: namespace " + ns + " already owned by another creator"
+            }
+            break
+        }
+        i++
+    }
+    return ""
+}
+
 func vm_check_and_prove_sources(srcs []str, gas_limit i64) (str, i64, i64, str) {
     var cert_hash str = ""
     var proven_cnt i64 = 0
@@ -327,6 +447,13 @@ func vm_check_and_prove_sources(srcs []str, gas_limit i64) (str, i64, i64, str) 
         f, perrs := gnovm.parse_gno_file(srcs[i])
         if len(perrs) > 0 {
             return "", 0, check_gas, "parse error: " + perrs[0]
+        }
+        var ii i64 = 0
+        for ii < len(f.imports) {
+            if f.imports[ii].path == "testing" {
+                return "", 0, check_gas, "import of \"testing\" is forbidden in on-chain packages"
+            }
+            ii++
         }
         if f.gno_version == "0.10" {
             rem_g := gas_limit - check_gas
@@ -420,6 +547,10 @@ func vm_add_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgAddPac
     }
     if !vm_path_allowed(vmk, msg.pkg.path) {
         return "", "package path not permitted by allow_paths: " + msg.pkg.path
+    }
+    auth_err := vm_authorize_pkg_creator(mut vmk, ctx, msg.pkg.path, msg.creator)
+    if auth_err != "" {
+        return "", auth_err
     }
     if vm_has_meta(vmk, msg.pkg.path) {
         existing := vm_get_meta(vmk, msg.pkg.path)
@@ -521,7 +652,7 @@ func vm_add_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgAddPac
             return "", cg_err
         }
     }
-    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx)
+    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx, msg.creator, msg.pkg.path)
     if rec_err != "" {
         var rstats Ref[BcRunStats] = empty_bc_stats()
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
@@ -591,7 +722,7 @@ func vm_enable_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgEnabl
     }
     mp := MemPackage{name: meta.pkg_name, path: meta.pkg_path, files: meta.files}
     srcs := vm_collect_gno_sources(mp)
-    vm_sync_exec_context(mut vmk, ctx, msg.caller, meta.pkg_path, make([]Coin, 0))
+    vm_sync_exec_context(mut vmk, ctx, meta.creator, meta.pkg_path, make([]Coin, 0))
     var m Ref[GnoMachine] = vmk.machine
     m.gas_used = 0
     m.gas_limit = gas_budget
@@ -613,7 +744,7 @@ func vm_enable_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgEnabl
             return "", cg_err
         }
     }
-    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx)
+    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx, meta.creator, meta.pkg_path)
     if rec_err != "" {
         var rstats Ref[BcRunStats] = empty_bc_stats()
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
@@ -734,7 +865,7 @@ func vm_call(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgCall) (str, s
             return "", cg_err
         }
     }
-    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx)
+    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx, msg.caller, msg.pkg_path)
     if rec_err != "" {
         var rstats Ref[BcRunStats] = empty_bc_stats()
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
@@ -761,6 +892,21 @@ func vm_run(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgRun) (str, str
     srcs := vm_collect_gno_sources(msg.pkg)
     if len(srcs) == 0 {
         return "", "MsgRun has no .gno source files"
+    }
+    var sri i64 = 0
+    for sri < len(srcs) {
+        rf, rerrs := gnovm.parse_gno_file(srcs[sri])
+        if len(rerrs) > 0 {
+            return "", "MsgRun parse error: " + rerrs[0]
+        }
+        var rii i64 = 0
+        for rii < len(rf.imports) {
+            if rf.imports[rii].path == "testing" {
+                return "", "import of \"testing\" is forbidden in MsgRun"
+            }
+            rii++
+        }
+        sri++
     }
     eph_path := vmk.params.chain_domain + "/e/" + crypto.address_to_bech32(msg.caller) + "/run"
     if len(msg.send) > 0 {
@@ -818,7 +964,7 @@ func vm_run(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgRun) (str, str
             return "", cg_err
         }
     }
-    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx)
+    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx, msg.caller, eph_path)
     if rec_err != "" {
         var rstats Ref[BcRunStats] = empty_bc_stats()
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)

@@ -19,7 +19,8 @@ func test_valset_weighted_proposer_fairness_and_updates() {
     push(mut vals, v2)
     push(mut vals, v3)
 
-    vs, err := new_validator_set(vals)
+    vs0, err := new_validator_set(vals)
+    var vs Ref[ValidatorSet] = vs0
     assert(err == "" && valset_size(vs) == 3 && vs.total_voting_power == 60, "valset total power 60")
 
     // Run 60 rounds -> weighted proposer counts MUST match exact weights 10:20:30!
@@ -130,7 +131,8 @@ func test_voteset_quorum_equivocation_and_commit_verify() {
     ps := new_part_set_from_data(bh, 65536)
     bid := BlockID{hash: bh, parts_header: part_set_header(ps)}
 
-    vset, verr := new_vote_set(chain_id, 1, 0, PRECOMMIT_TYPE, vs)
+    vset0, verr := new_vote_set(chain_id, 1, 0, PRECOMMIT_TYPE, vs)
+    var vset Ref[VoteSet] = vset0
     assert(verr == "", "new vote_set")
 
     // Sign votes by 3 of 4 validators (power 30 > 26.67 -> +2/3 quorum!)

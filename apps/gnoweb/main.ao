@@ -49,18 +49,35 @@ func parse_content_length_web(hdr str) i64 {
     return str_to_i64(str_slice(hdr, p, end))
 }
 
+const MAX_WEB_BODY_BYTES i64 = 4194304 // 4 MiB
+
 func read_http_request(cfd i64) str {
     _ = tcp_set_timeout(cfd, 3000)
-    var raw str = tcp_read(cfd, 1048576)
-    sep := str_find(raw, "\r\n\r\n")
+    deadline := time_ms() + 5000
+    var raw str = ""
+    var sep i64 = -1
+    var hdr_tries i64 = 0
+    for sep < 0 && len(raw) < 65536 && hdr_tries < 32 && time_ms() < deadline {
+        chunk := tcp_read(cfd, 65536)
+        if len(chunk) == 0 { break }
+        raw = raw + chunk
+        sep = str_find(raw, "\r\n\r\n")
+        hdr_tries = hdr_tries + 1
+    }
     if sep < 0 { return raw }
     clen := parse_content_length_web(str_slice(raw, 0, sep))
+    if clen < 0 || clen > MAX_WEB_BODY_BYTES {
+        return ""
+    }
     var got i64 = len(raw) - (sep + 4)
     if clen > 0 && got < clen {
         _ = tcp_set_timeout(cfd, 2000)
         var tries i64 = 0
-        for got < clen && tries < 64 {
-            more := tcp_read(cfd, clen - got)
+        for got < clen && tries < 256 && time_ms() < deadline {
+            rem := clen - got
+            var want i64 = rem
+            if want > 65536 { want = 65536 }
+            more := tcp_read(cfd, want)
             if len(more) == 0 { break }
             raw = raw + more
             got = got + len(more)
@@ -177,23 +194,97 @@ func gen_csp_nonce() str {
     return gnoland.bytes_to_hex(csprng_bytes(12))
 }
 
-// CSRF guard for local dev-mode custodial POSTs: if a browser sends an Origin header,
-// require it to be strictly localhost / 127.0.0.1!
+func ascii_lower_str(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        if b >= 65 && b <= 90 {
+            push(mut out, u8(b + 32))
+        } else {
+            push(mut out, u8(b))
+        }
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+// Case-insensitive HTTP header lookup (matches header name at line start after \r\n).
+func find_http_header_ci(hdr str, lower_name str) (str, bool) {
+    low := ascii_lower_str(hdr)
+    needle := "\r\n" + lower_name + ":"
+    pos := str_find(low, needle)
+    if pos < 0 { return "", false }
+    var p i64 = pos + len(needle)
+    for p < len(hdr) && (str_byte(hdr, p) == 32 || str_byte(hdr, p) == 9) { p++ }
+    var end i64 = p
+    for end < len(hdr) && str_byte(hdr, end) != 13 && str_byte(hdr, end) != 10 { end++ }
+    return str_slice(hdr, p, end), true
+}
+
+func is_strict_local_origin_val(orig str, allow_path bool) bool {
+    low := ascii_lower_str(orig)
+    var rest str = ""
+    if vm.has_prefix_str(low, "http://127.0.0.1") {
+        rest = str_slice(low, 16, len(low))
+    } else if vm.has_prefix_str(low, "http://localhost") {
+        rest = str_slice(low, 16, len(low))
+    } else {
+        return false
+    }
+    if rest == "" { return true }
+    if allow_path && str_byte(rest, 0) == 47 { return true }
+    if str_byte(rest, 0) != 58 { return false } // must be ':port' (rejects localhost.evil.com!)
+    var i i64 = 1
+    var digits i64 = 0
+    for i < len(rest) {
+        b := str_byte(rest, i)
+        if b >= 48 && b <= 57 {
+            digits++
+            i++
+        } else if allow_path && b == 47 {
+            break
+        } else {
+            return false
+        }
+    }
+    return digits >= 1 && digits <= 5
+}
+
+// Strict CSRF guard for local dev-mode custodial POSTs:
+// - Case-insensitive Origin, Referer, Sec-Fetch-Site, and User-Agent checks
+// - Rejects prefix spoofs (http://localhost.evil.com), Origin: null, cross-site Sec-Fetch-Site,
+//   and browser (Mozilla/*) requests that omit Origin!
 func is_safe_local_origin(raw str) bool {
     var hdr str = raw
     sep := str_find(raw, "\r\n\r\n")
     if sep >= 0 { hdr = str_slice(raw, 0, sep) }
-    var pos i64 = str_find(hdr, "\r\nOrigin:")
-    if pos < 0 { pos = str_find(hdr, "\r\norigin:") }
-    if pos < 0 { return true }
-    var p i64 = pos + 9
-    for p < len(hdr) && (str_byte(hdr, p) == 32 || str_byte(hdr, p) == 9) { p++ }
-    var end i64 = p
-    for end < len(hdr) && str_byte(hdr, end) != 13 && str_byte(hdr, end) != 10 { end++ }
-    orig := str_slice(hdr, p, end)
-    if vm.has_prefix_str(orig, "http://127.0.0.1") { return true }
-    if vm.has_prefix_str(orig, "http://localhost") { return true }
-    return false
+    sfs, has_sfs := find_http_header_ci(hdr, "sec-fetch-site")
+    if has_sfs {
+        sl := ascii_lower_str(sfs)
+        if sl != "same-origin" && sl != "none" {
+            return false
+        }
+    }
+    orig, has_orig := find_http_header_ci(hdr, "origin")
+    if has_orig {
+        if !is_strict_local_origin_val(orig, false) {
+            return false
+        }
+    }
+    refr, has_ref := find_http_header_ci(hdr, "referer")
+    if has_ref {
+        if !is_strict_local_origin_val(refr, true) {
+            return false
+        }
+    }
+    if !has_orig {
+        ua, has_ua := find_http_header_ci(hdr, "user-agent")
+        if has_ua && str_find(ascii_lower_str(ua), "mozilla/") >= 0 {
+            return false
+        }
+    }
+    return true
 }
 
 func parse_host_port(remote str) (str, i64) {
@@ -270,15 +361,36 @@ func form_get(body str, key str) str {
     return form_decode(weburl.url_query_get(body, key))
 }
 
-func rpc_req_once(host str, port i64, method str, target str, body str) (i64, str) {
+func tcp_write_all_web(fd i64, data str) bool {
+    var off i64 = 0
+    n := len(data)
+    for off < n {
+        nw := tcp_write(fd, str_slice(data, off, n))
+        if nw <= 0 { return false }
+        off = off + nw
+    }
+    return true
+}
+
+func rpc_req_timeout(host str, port i64, method str, target str, body str, timeout_ms i64) (i64, str) {
     fd := tcp_connect(host, port)
     if fd < 0 { return 0, "cannot connect to RPC node" }
-    _ = tcp_set_timeout(fd, 45000)
+    _ = tcp_set_timeout(fd, timeout_ms)
     req := method + " " + target + " HTTP/1.1\r\nHost: " + host + ":" + i64_to_str(port) +
         "\r\nContent-Type: text/plain\r\nContent-Length: " + i64_to_str(len(body)) +
         "\r\nConnection: close\r\n\r\n" + body
-    _ = tcp_write(fd, req)
-    raw := tcp_read(fd, 2097152)
+    if !tcp_write_all_web(fd, req) {
+        _ = tcp_close(fd)
+        return 0, "RPC write failed"
+    }
+    var raw str = ""
+    var tries i64 = 0
+    for len(raw) < MAX_WEB_BODY_BYTES && tries < 256 {
+        chunk := tcp_read(fd, 65536)
+        if len(chunk) == 0 { break }
+        raw = raw + chunk
+        tries = tries + 1
+    }
     _ = tcp_close(fd)
     if len(raw) < 12 { return 0, "empty RPC response" }
     code := str_to_i64(str_slice(raw, 9, 12))
@@ -286,6 +398,10 @@ func rpc_req_once(host str, port i64, method str, target str, body str) (i64, st
     var rbody str = ""
     if sep >= 0 { rbody = str_slice(raw, sep + 4, len(raw)) }
     return code, rbody
+}
+
+func rpc_req_once(host str, port i64, method str, target str, body str) (i64, str) {
+    return rpc_req_timeout(host, port, method, target, body, 45000)
 }
 
 func probe_judge_worker(whost str, wport i64) (bool, str, str) {
@@ -360,7 +476,7 @@ func render_explorer_page(rhost str, rport i64, chain_id str, domain str, dev_mo
     var vi i64 = 0
     for vi < 4 {
         p := ports[vi]
-        c, st := rpc_get(rhost, p, "/status")
+        c, st := rpc_req_timeout(rhost, p, "GET", "/status", "", 1500)
         if c == 200 {
             online_cnt = online_cnt + 1
             h := gnoclient.parse_json_i64_field(st, "latest_block_height")
@@ -368,7 +484,7 @@ func render_explorer_page(rhost str, rport i64, chain_id str, domain str, dev_mo
             var bh str = gnoclient.parse_json_str_field(st, "latest_block_hash")
             if len(ah) > 16 { ah = str_slice(ah, 0, 16) + "..." }
             if len(bh) > 16 { bh = str_slice(bh, 0, 16) + "..." }
-            val_rows = val_rows + "<tr><td>val" + i64_to_str(vi) + " (:" + i64_to_str(p) + ")</td><td><span class=\"badge-proven\">ONLINE</span></td><td>" + i64_to_str(h) + "</td><td><code>" + ah + "</code></td><td><code>" + bh + "</code></td></tr>"
+            val_rows = val_rows + "<tr><td>val" + i64_to_str(vi) + " (:" + i64_to_str(p) + ")</td><td><span class=\"badge-proven\">ONLINE</span></td><td>" + i64_to_str(h) + "</td><td><code>" + markdown.html_escape(ah) + "</code></td><td><code>" + markdown.html_escape(bh) + "</code></td></tr>"
         } else {
             val_rows = val_rows + "<tr><td>val" + i64_to_str(vi) + " (:" + i64_to_str(p) + ")</td><td><strong>OFFLINE</strong></td><td>-</td><td>-</td><td>-</td></tr>"
         }
@@ -467,8 +583,10 @@ func render_position_row(user str, pos_str str, m_status str, m_outcome str, yes
     side := field_at(ps, 0)
     stake := str_to_i64(field_at(ps, 1))
     claimed := str_to_i64(field_at(ps, 2))
+    eu := markdown.html_escape(user)
+    eside := markdown.html_escape(side)
     if stake <= 0 {
-        return "<tr><td><strong>" + user + "</strong></td><td><span class=\"badge-slate\">No bet</span></td><td>0 AION</td><td class=\"muted\">—</td><td class=\"muted\">—</td></tr>"
+        return "<tr><td><strong>" + eu + "</strong></td><td><span class=\"badge-slate\">No bet</span></td><td>0 AION</td><td class=\"muted\">—</td><td class=\"muted\">—</td></tr>"
     }
     var side_badge str = "<span class=\"badge-proven\">YES</span>"
     if side == "NO" { side_badge = "<span class=\"badge-red\">NO</span>" }
@@ -492,7 +610,7 @@ func render_position_row(user str, pos_str str, m_status str, m_outcome str, yes
 
     var pay_txt str = i64_to_str(est_pay) + " AION"
     if m_status != "SETTLED" {
-        pay_txt = "<span class=\"muted\">~" + i64_to_str(est_pay) + " AION if " + side + " wins</span>"
+        pay_txt = "<span class=\"muted\">~" + i64_to_str(est_pay) + " AION if " + eside + " wins</span>"
     } else if m_outcome == "INVALID" {
         pay_txt = "<strong>" + i64_to_str(est_pay) + " AION</strong> <span class=\"muted\">(100% refund)</span>"
     } else if est_pay > 0 {
@@ -508,12 +626,12 @@ func render_position_row(user str, pos_str str, m_status str, m_outcome str, yes
         if claimed == 1 {
             act_cell = "<span class=\"badge-proven\">Claimed &#10003;</span>"
         } else if est_pay > 0 {
-            act_cell = "<form method=\"POST\" action=\"/predict/claim\" style=\"margin:0\"><input type=\"hidden\" name=\"user\" value=\"" + user + "\" /><button type=\"submit\" class=\"btn btn-blue btn-sm\">Claim " + i64_to_str(est_pay) + " AION</button></form>"
+            act_cell = "<form method=\"POST\" action=\"/predict/claim\" style=\"margin:0\"><input type=\"hidden\" name=\"user\" value=\"" + eu + "\" /><button type=\"submit\" class=\"btn btn-blue btn-sm\">Claim " + i64_to_str(est_pay) + " AION</button></form>"
         } else {
             act_cell = "<span class=\"muted\">Lost</span>"
         }
     }
-    return "<tr><td><strong>" + user + "</strong></td><td>" + side_badge + "</td><td>" + i64_to_str(stake) + " AION</td><td>" + pay_txt + "</td><td>" + act_cell + "</td></tr>"
+    return "<tr><td><strong>" + eu + "</strong></td><td>" + side_badge + "</td><td>" + i64_to_str(stake) + " AION</td><td>" + pay_txt + "</td><td>" + act_cell + "</td></tr>"
 }
 
 // Signs an Ed25519 MsgCall, broadcasts to the live cluster, and waits up to ~2s for BFT2 commit!
@@ -890,8 +1008,11 @@ func handle_remote_request_inner(
                 }
             }
             var rel_link str = "/"
-            if vm.has_prefix_str(pkg_path, domain) && len(pkg_path) > len(domain) {
-                rel_link = str_slice(pkg_path, len(domain), len(pkg_path))
+            if vm.has_prefix_str(pkg_path, domain + "/") && len(pkg_path) > len(domain) + 1 {
+                cand := str_slice(pkg_path, len(domain), len(pkg_path))
+                if weburl.is_safe_url_path(cand) && markdown.is_safe_href(cand) {
+                    rel_link = cand
+                }
             }
             pm := PageMeta{title: "Action Result", description: "", chain_id: chain_id, domain: domain, path: rel_link, cert_hash: "", has_static: false}
             html := components.render_layout(pm, "<div class=\"card\"><h1>Tx Broadcasted: " + markdown.html_escape(fn_name) + "</h1><pre>" + markdown.html_escape(msg) + "</pre><p><a href=\"" + markdown.html_escape(rel_link) + "\">View Realm</a> &middot; <a href=\"/explorer\">Explorer</a></p></div>")
@@ -930,8 +1051,11 @@ func handle_remote_request_inner(
                 } else {
                     _, bresp := rpc_post(rhost, rport, "/broadcast_tx_commit", gnoland.bytes_to_hex(raw_tx))
                     var rel str = "/"
-                    if vm.has_prefix_str(pkg_path, domain) && len(pkg_path) > len(domain) {
-                        rel = str_slice(pkg_path, len(domain), len(pkg_path))
+                    if vm.has_prefix_str(pkg_path, domain + "/") && len(pkg_path) > len(domain) + 1 {
+                        cand := str_slice(pkg_path, len(domain), len(pkg_path))
+                        if weburl.is_safe_url_path(cand) && markdown.is_safe_href(cand) {
+                            rel = cand
+                        }
                     }
                     banner = "<div class=\"gno-alert\"><strong>Deploy Broadcasted:</strong> <code>" + markdown.html_escape(bresp) + "</code> &middot; <a href=\"" + markdown.html_escape(rel) + "\">Open Deployed Realm</a></div>"
                 }
@@ -1228,6 +1352,10 @@ func handle_remote_request_inner(
     }
     if u.kind == weburl.KIND_USER {
         raw_u := str_slice(u.path, 3, len(u.path))
+        if !gnoweb.is_safe_username_ident(raw_u) {
+            em := PageMeta{title: "Bad Request", description: "", chain_id: chain_id, domain: domain, path: u.path, cert_hash: "", has_static: false}
+            return gnoweb.make_web_response(400, "text/html; charset=utf-8", csp, "", components.render_view_error(em, 400, "Invalid User Identifier", "Username or address contains invalid characters"), false)
+        }
         var addr_s str = raw_u
         if !weburl.url_has_prefix(raw_u, "g1") && len(raw_u) > 0 {
             rc1, res1 := rpc_abci_raw(rhost, rport, "vm/qeval", domain + "/r/sys/users.Resolve(\"" + raw_u + "\")")

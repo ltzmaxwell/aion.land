@@ -9,6 +9,9 @@ package gnovm
 // - Built-in LIFO defer, cross-boundary panic/recover, and exact line-accurate stacktraces
 
 func bc_charge_step(mut m Ref[GnoMachine], mut stats Ref[BcRunStats], op i64) i64 {
+    if m.oog == 1 {
+        return 1
+    }
     var opc i64 = op
     if opc < 0 || opc >= BC_OP_COUNT {
         opc = 0
@@ -17,7 +20,11 @@ func bc_charge_step(mut m Ref[GnoMachine], mut stats Ref[BcRunStats], op i64) i6
     if cost < 1 { cost = 1 }
     var lim i64 = m.gas_limit
     if lim < 0 { lim = 0 }
+    // Sync stats.cpu_gas with m.gas_used so native m_charge() costs (sha256/keccak/modexp/json) are NEVER erased!
     var cur_g i64 = stats.cpu_gas
+    if m.gas_used > cur_g {
+        cur_g = m.gas_used
+    }
     if cur_g < 0 { cur_g = 0 }
     next_g, is_oog := bc_gas_charge(cur_g, cost, lim)
     stats.cpu_gas = next_g
@@ -335,9 +342,9 @@ func bc_eval_binop(mut m Ref[GnoMachine], pkg Ref[GnoPkg], op i64, lv_in Ref[Gno
 
     if lv.kind == 11 || rv.kind == 11 {
         var lf f64 = lv.fval
-        if lv.kind == 1 { lf = f64(lv.ival) }
+        if lv.kind == 1 { lf = val_int_to_f64(lv) }
         var rf f64 = rv.fval
-        if rv.kind == 1 { rf = f64(rv.ival) }
+        if rv.kind == 1 { rf = val_int_to_f64(rv) }
         var ft str = "float64"
         if lv.type_name == "float32" || rv.type_name == "float32" { ft = "float32" }
         var fv Ref[GnoVal] = nil
@@ -482,7 +489,9 @@ func bc_eval_binop(mut m Ref[GnoMachine], pkg Ref[GnoPkg], op i64, lv_in Ref[Gno
     return iv
 }
 
-func bc_store_into_cell(mut m Ref[GnoMachine], pkg Ref[GnoPkg], lc i64, cont_cid i64, val_in Ref[GnoVal], tname str) i64 {
+func bc_store_into_cell(mut m Ref[GnoMachine], pkg Ref[GnoPkg], lc i64, cont_cid i64, tname str) i64 {
+    var val_in Ref[GnoVal] = m.tmp_store_val
+    m.tmp_store_val = nil
     if lc < 0 {
         return 0
     }
@@ -584,7 +593,7 @@ func bc_store_into_cell(mut m Ref[GnoMachine], pkg Ref[GnoPkg], lc i64, cont_cid
             vv.def_pkg = old.def_pkg
         }
         if old.kind == 11 && vv.kind == 1 {
-            var fv f64 = f64(vv.ival)
+            var fv f64 = val_int_to_f64(vv)
             if old.type_name == "float32" { fv = f64(f32(fv)) }
             vv = val_float(fv, old.type_name)
             vv.def_pkg = old.def_pkg
@@ -601,7 +610,8 @@ func bc_store_into_cell(mut m Ref[GnoMachine], pkg Ref[GnoPkg], lc i64, cont_cid
             if vv.fn_id > 0 { drop_lend(mut m, vv.fn_id) }
             if len(vv.bc_upvals) > 0 { _ = bc_drop_captured_lends(mut m, vv.bc_upvals, 0) }
         }
-        if attach_to_global_storage(mut m, vv, 0) == 1 {
+        m.tmp_attach_val = vv
+        if attach_to_global_storage(mut m, 0) == 1 {
             return 1
         }
     }
@@ -609,7 +619,13 @@ func bc_store_into_cell(mut m Ref[GnoMachine], pkg Ref[GnoPkg], lc i64, cont_cid
     if old.ro_tainted == 1 || m.frame_ro_mode != 0 {
         vv.ro_tainted = 1
     }
-    if len(old.owner_pkg) > 0 {
+    // Maps are reference objects whose realm ownership is stamped at construction (Gno Interrealm spec):
+    // storing a realm's map into another realm's global/interface slot MUST NOT hijack its owner_pkg.
+    if vv.kind == 8 {
+        if len(vv.owner_pkg) == 0 && len(old.owner_pkg) > 0 {
+            vv.owner_pkg = old.owner_pkg
+        }
+    } else if len(old.owner_pkg) > 0 {
         vv.owner_pkg = old.owner_pkg
     } else if old.is_global == 0 && cont_cid < 0 {
         vv.owner_pkg = ""
@@ -637,7 +653,7 @@ func bc_resolve_key_idx(m Ref[GnoMachine], pkg Ref[GnoPkg], key str) i64 {
 }
 
 func bc_drop_captured_lends(mut m Ref[GnoMachine], upvals []i64, depth i64) i64 {
-    if depth > 8 {
+    if depth > 32 {
         return 0
     }
     var ui i64 = 0
@@ -971,7 +987,7 @@ func bc_prepare_frame(
                         pv = val_int(apply_int_clamp(pv.ival, tcn), tcn)
                     } else if (tcn == "float32" || tcn == "float64") && (pv.kind == 1 || pv.kind == 11) {
                         var fv0 f64 = pv.fval
-                        if pv.kind == 1 { fv0 = f64(pv.ival) }
+                        if pv.kind == 1 { fv0 = val_int_to_f64(pv) }
                         if tcn == "float32" { fv0 = f64(f32(fv0)) }
                         pv = val_float(fv0, tcn)
                     } else if len(tcn) > 0 && tcn != "any" && tcn != "nil" && gno_is_iface_tn(pkg, tcn) == 0 && (pv.kind == 1 || pv.kind == 2 || pv.kind == 3 || pv.kind == 4 || pv.kind == 5 || pv.kind == 6 || pv.kind == 8 || pv.kind == 9 || pv.kind == 11) {
@@ -1435,16 +1451,15 @@ func bc_exec_loop(
                 continue
             }
             if len(stack) >= 1 {
-                raw_v := stack[len(stack) - 1]
+                var raw_v Ref[GnoVal] = stack[len(stack) - 1]
                 stack = stack[0 : len(stack) - 1]
                 if ins.a >= 0 && ins.a < len(fr.locals) {
                     cid := fr.locals[ins.a]
                     if ins.b == 5 || ins.b == 6 {
-                        // b=5: synthetic switch tag; b=6: zero-init var decl (fresh local slot in this frame!)
+                        // b=5: synthetic switch tag (read-only alias, must NOT copy realm structs or wipe owner_pkg/is_global);
+                        // b=6: zero-init var decl (fresh local slot in this frame).
                         var zv_loc Ref[GnoVal] = raw_v
-                        if !is_nil(zv_loc) {
-                            zv_loc.owner_pkg = ""
-                            zv_loc.is_global = 0
+                        if !is_nil(zv_loc) && ins.b == 6 && zv_loc.is_global == 0 && len(zv_loc.owner_pkg) == 0 {
                             zv_loc.alloc_gen = m.frame_alloc_gen
                         }
                         nc := heap_alloc(mut m, zv_loc)
@@ -1457,7 +1472,8 @@ func bc_exec_loop(
                         if old_lv.kind == 1 && old_lv.type_name == "int" && old_lv.is_global == 0 && len(old_lv.owner_pkg) == 0 && old_lv.iface_slot == 0 && m.frame_ro_mode == 0 && !is_nil(raw_v) && raw_v.kind == 1 && raw_v.type_name == "int" {
                             old_lv.ival = raw_v.ival
                         } else {
-                            _ = bc_store_into_cell(mut m, pkg, cid, -1, raw_v, ins.sval)
+                            m.tmp_store_val = raw_v
+                            _ = bc_store_into_cell(mut m, pkg, cid, -1, ins.sval)
                         }
                     } else {
                         // Declaration `var x T = val` or `x := val` or `const x = val`
@@ -1470,7 +1486,7 @@ func bc_exec_loop(
                             if ins.ty.kind == 0 && vv.kind == 1 {
                                 tcn := gno_resolve_alias_tn(pkg, canonical_type_str(m, pkg, ins.ty))
                                 if tcn == "float32" || tcn == "float64" {
-                                    var fv_i f64 = f64(vv.ival)
+                                    var fv_i f64 = val_int_to_f64(vv)
                                     if tcn == "float32" { fv_i = f64(f32(fv_i)) }
                                     vv = val_float(fv_i, tcn)
                                 } else {
@@ -1520,10 +1536,49 @@ func bc_exec_loop(
                             vv.is_const = ins.b
                         }
                         if ins.b == 0 {
-                            if !is_nil(vv) && (vv.kind == 0 || vv.kind == 1 || vv.kind == 2 || vv.kind == 3 || vv.kind == 7 || vv.kind == 9 || vv.kind == 11) {
-                                vv.owner_pkg = ""
-                                vv.is_global = 0
-                                vv.alloc_gen = m.frame_alloc_gen
+                            // Never wipe owner_pkg/is_global in-place on pointer (7) or func (9) values returned by reference from val_copy;
+                            // allocate a fresh local wrapper cell so the local var is mutable while the original global/owned Ref stays intact.
+                            if !is_nil(vv) {
+                                if vv.kind == 7 {
+                                    var pv_loc Ref[GnoVal] = val_ptr(vv.target_cell, vv.type_name)
+                                    pv_loc.def_pkg = vv.def_pkg
+                                    pv_loc.elem_type = vv.elem_type
+                                    pv_loc.iface_slot = vv.iface_slot
+                                    pv_loc.ro_tainted = vv.ro_tainted
+                                    pv_loc.owner_pkg = ""
+                                    pv_loc.is_global = 0
+                                    pv_loc.alloc_gen = m.frame_alloc_gen
+                                    vv = pv_loc
+                                } else if vv.kind == 9 {
+                                    var fv_loc Ref[GnoVal] = make_val(9, vv.type_name)
+                                    fv_loc.def_pkg = vv.def_pkg
+                                    fv_loc.sval = vv.sval
+                                    fv_loc.elem_type = vv.elem_type
+                                    fv_loc.key_type = vv.key_type
+                                    fv_loc.pkg_name = vv.pkg_name
+                                    fv_loc.fn_decl = vv.fn_decl
+                                    fv_loc.fn_lit = vv.fn_lit
+                                    fv_loc.env_id = vv.env_id
+                                    fv_loc.bound_recv = vv.bound_recv
+                                    fv_loc.fn_id = vv.fn_id
+                                    fv_loc.is_method_val = vv.is_method_val
+                                    fv_loc.is_method_expr = vv.is_method_expr
+                                    fv_loc.bind_pkg = vv.bind_pkg
+                                    fv_loc.maker_pkg = vv.maker_pkg
+                                    fv_loc.maker_ro = vv.maker_ro
+                                    fv_loc.bc_fn_id = vv.bc_fn_id
+                                    fv_loc.bc_upvals = vv.bc_upvals
+                                    fv_loc.iface_slot = vv.iface_slot
+                                    fv_loc.ro_tainted = vv.ro_tainted
+                                    fv_loc.owner_pkg = ""
+                                    fv_loc.is_global = 0
+                                    fv_loc.alloc_gen = m.frame_alloc_gen
+                                    vv = fv_loc
+                                } else if vv.kind == 0 || vv.kind == 1 || vv.kind == 2 || vv.kind == 3 || vv.kind == 11 {
+                                    vv.owner_pkg = ""
+                                    vv.is_global = 0
+                                    vv.alloc_gen = m.frame_alloc_gen
+                                }
                             }
                             nc := heap_alloc(mut m, vv)
                             with mut locs := fr.locals {
@@ -1543,10 +1598,11 @@ func bc_exec_loop(
             }
         case BC_STORE_UPVAL:
             if len(stack) >= 1 {
-                raw_v := stack[len(stack) - 1]
+                var raw_v Ref[GnoVal] = stack[len(stack) - 1]
                 stack = stack[0 : len(stack) - 1]
                 if ins.a >= 0 && ins.a < len(fr.upvals) {
-                    _ = bc_store_into_cell(mut m, pkg, fr.upvals[ins.a], -1, raw_v, ins.sval)
+                    m.tmp_store_val = raw_v
+                    _ = bc_store_into_cell(mut m, pkg, fr.upvals[ins.a], -1, ins.sval)
                 }
             }
         case BC_LOAD_GLOBAL:
@@ -1575,13 +1631,14 @@ func bc_exec_loop(
             }
         case BC_STORE_GLOBAL:
             if len(stack) >= 1 {
-                raw_v := stack[len(stack) - 1]
+                var raw_v Ref[GnoVal] = stack[len(stack) - 1]
                 stack = stack[0 : len(stack) - 1]
                 gpkg := m_get_pkg(m, ins.sval2)
                 if !is_nil(gpkg) {
                     cid := env_lookup(m, gpkg.env_id, ins.sval)
                     if cid >= 0 {
-                        _ = bc_store_into_cell(mut m, pkg, cid, -1, raw_v, ins.sval)
+                        m.tmp_store_val = raw_v
+                        _ = bc_store_into_cell(mut m, pkg, cid, -1, ins.sval)
                     }
                 }
             }
@@ -1673,11 +1730,12 @@ func bc_exec_loop(
             }
         case BC_STORE_DEREF:
             if len(stack) >= 2 {
-                rv := stack[len(stack) - 1]
+                var rv Ref[GnoVal] = stack[len(stack) - 1]
                 pv := stack[len(stack) - 2]
                 stack = stack[0 : len(stack) - 2]
                 if pv.kind == 7 && pv.target_cell >= 0 {
-                    _ = bc_store_into_cell(mut m, pkg, pv.target_cell, pv.arr_cell, rv, ins.sval)
+                    m.tmp_store_val = rv
+                    _ = bc_store_into_cell(mut m, pkg, pv.target_cell, pv.arr_cell, ins.sval)
                 } else {
                     m_panic(mut m, val_str("runtime error: nil pointer dereference"))
                 }
@@ -1700,7 +1758,7 @@ func bc_exec_loop(
                 var si i64 = 0
                 for si < n {
                     pv := ptrs_snap[si]
-                    vv := vals_snap[si]
+                    var vv Ref[GnoVal] = vals_snap[si]
                     var tnm str = "target"
                     if si < len(ins.keys) && len(ins.keys[si]) > 0 { tnm = ins.keys[si] }
                     if !is_nil(pv) && pv.kind == 7 && pv.target_cell == -2 {
@@ -1712,7 +1770,8 @@ func bc_exec_loop(
                         break
                     }
                     if !is_nil(pv) && pv.kind == 7 && pv.target_cell >= 0 {
-                        if bc_store_into_cell(mut m, pkg, pv.target_cell, pv.arr_cell, vv, tnm) == 1 {
+                        m.tmp_store_val = vv
+                        if bc_store_into_cell(mut m, pkg, pv.target_cell, pv.arr_cell, tnm) == 1 {
                             break
                         }
                     }
@@ -2580,6 +2639,9 @@ func bc_exec_loop(
                         continue
                     }
                     var dm Ref[GnoVal] = args[0]
+                    if check_val_write_guard(mut m, mut dm, "delete") == 1 {
+                        continue
+                    }
                     dk := val_map_key(m, args[1], 0)
                     if map_has(dm.map_entries, dk) == 1 {
                         map_del(mut dm.map_entries, dk)
@@ -2591,13 +2653,21 @@ func bc_exec_loop(
                 push(mut stack, val_nil())
             case "clear":
                 if len(args) >= 1 {
-                    a0 := args[0]
+                    var a0 Ref[GnoVal] = args[0]
                     if a0.kind == 8 {
                         var dm Ref[GnoVal] = a0
+                        if check_val_write_guard(mut m, mut dm, "clear") == 1 {
+                            continue
+                        }
+                        if m_charge(mut m, len(dm.map_keys) * 2) == 1 { continue }
                         dm.map_entries = make(Map[str, i64])
                         dm.map_key_cells = make(Map[str, i64])
                         dm.map_keys = make([]str, 0)
                     } else if a0.kind == 5 && a0.arr_cell >= 0 {
+                        if check_val_write_guard(mut m, mut a0, "clear") == 1 {
+                            continue
+                        }
+                        if m_charge(mut m, a0.length * 2) == 1 { continue }
                         darr := heap_get(m, a0.arr_cell)
                         var j i64 = 0
                         for j < a0.length {
@@ -2802,7 +2872,8 @@ func bc_exec_loop(
                         if len(fr.ret_types) == 1 {
                             rval = bc_coerce_ret_val(mut m, pkg, fr.ret_types[0], rval)
                         }
-                        _ = bc_store_into_cell(mut m, pkg, fr.locals[fr.ret_slots[0]], -1, rval, "return")
+                        m.tmp_store_val = rval
+                        _ = bc_store_into_cell(mut m, pkg, fr.locals[fr.ret_slots[0]], -1, "return")
                     } else if rval.kind == 10 {
                         var rk i64 = 0
                         for rk < len(fr.ret_slots) && rk < len(rval.elems) {
@@ -2811,7 +2882,8 @@ func bc_exec_loop(
                                 ev_nr = bc_coerce_ret_val(mut m, pkg, fr.ret_types[rk], ev_nr)
                                 heap_set(mut m, rval.elems[rk], ev_nr)
                             }
-                            _ = bc_store_into_cell(mut m, pkg, fr.locals[fr.ret_slots[rk]], -1, ev_nr, "return")
+                            m.tmp_store_val = ev_nr
+                            _ = bc_store_into_cell(mut m, pkg, fr.locals[fr.ret_slots[rk]], -1, "return")
                             rk++
                         }
                     }
@@ -3155,7 +3227,7 @@ func bc_exec_loop(
                                 av.iface_slot = 1
                                 if av.kind == 7 { av.elem_type = "iface" }
                             } else if oldf.kind == 11 && av.kind == 1 {
-                                av = val_float(f64(av.ival), oldf.type_name)
+                                av = val_float(val_int_to_f64(av), oldf.type_name)
                             } else if av.kind == oldf.kind && (oldf.kind == 1 || oldf.kind == 2 || oldf.kind == 3 || oldf.kind == 4 || oldf.kind == 5 || oldf.kind == 6 || oldf.kind == 8 || oldf.kind == 9 || oldf.kind == 11) && len(oldf.type_name) > 0 {
                                 if av.kind == 1 { av.ival = apply_int_clamp(av.ival, oldf.type_name) }
                                 av.type_name = oldf.type_name
@@ -3214,7 +3286,7 @@ func bc_exec_loop(
                             av.iface_slot = 1
                             if av.kind == 7 { av.elem_type = "iface" }
                         } else if oldf.kind == 11 && av.kind == 1 {
-                            av = val_float(f64(av.ival), oldf.type_name)
+                            av = val_float(val_int_to_f64(av), oldf.type_name)
                         } else if av.kind == oldf.kind && (oldf.kind == 1 || oldf.kind == 2 || oldf.kind == 3 || oldf.kind == 4 || oldf.kind == 5 || oldf.kind == 6 || oldf.kind == 8 || oldf.kind == 9 || oldf.kind == 11) && len(oldf.type_name) > 0 {
                             if av.kind == 1 { av.ival = apply_int_clamp(av.ival, oldf.type_name) }
                             av.type_name = oldf.type_name
@@ -3381,7 +3453,15 @@ func bc_exec_loop(
                     }
                 } else if bv.kind == 8 {
                     if bv.arr_cell < 0 {
-                        if ins.b == 1 {
+                        if ins.b == 2 {
+                            // Read-only selector on nil map (e.g. m["k"].N): return fresh zero cell without mutating map.
+                            var mpkg0 Ref[GnoPkg] = pkg
+                            var mdp0 str = bv.def_pkg
+                            if len(mdp0) == 0 { mdp0 = bv.owner_pkg }
+                            if len(mdp0) > 0 && map_has(m.pkgs, mdp0) == 1 { mpkg0 = map_get(m.pkgs, mdp0) }
+                            var zv0 Ref[GnoVal] = zero_val_for_name(mut m, mpkg0, bv.elem_type)
+                            push(mut stack, val_ptr(heap_alloc(mut m, zv0), "*" + bv.elem_type))
+                        } else if ins.b == 1 {
                             var ep Ref[GnoVal] = val_ptr(-2, "")
                             ep.sval = "assignment to entry in nil map"
                             push(mut stack, ep)
@@ -3397,25 +3477,44 @@ func bc_exec_loop(
                             m.next_fn_id = m.next_fn_id + 1
                         }
                         var mref Ref[GnoVal] = bv
-                        var ecid i64 = -1
-                        if map_has(mref.map_entries, ks) == 1 {
-                            ecid = map_get(mref.map_entries, ks)
-                        } else {
-                            var mpkg Ref[GnoPkg] = pkg
-                            var mdp str = mref.def_pkg
-                            if len(mdp) == 0 { mdp = mref.owner_pkg }
-                            if len(mdp) > 0 && map_has(m.pkgs, mdp) == 1 { mpkg = map_get(m.pkgs, mdp) }
-                            var zv Ref[GnoVal] = zero_val_for_name(mut m, mpkg, mref.elem_type)
-                            if mref.is_global == 1 && (len(mref.owner_pkg) == 0 || mref.owner_pkg == m.cur_pkg) {
-                                zv.is_global = 1
-                                zv.owner_pkg = mref.owner_pkg
+                        if ins.b == 2 {
+                            // Read-only map element address (for BC_FIELD_GET, e.g. m["x"].N): never mutate mref or trigger write guard.
+                            var rec_id i64 = -1
+                            if map_has(mref.map_entries, ks) == 1 {
+                                rec_id = map_get(mref.map_entries, ks)
+                            } else {
+                                var mpkg_r Ref[GnoPkg] = pkg
+                                var mdp_r str = mref.def_pkg
+                                if len(mdp_r) == 0 { mdp_r = mref.owner_pkg }
+                                if len(mdp_r) > 0 && map_has(m.pkgs, mdp_r) == 1 { mpkg_r = map_get(m.pkgs, mdp_r) }
+                                var zv_r Ref[GnoVal] = zero_val_for_name(mut m, mpkg_r, mref.elem_type)
+                                rec_id = heap_alloc(mut m, zv_r)
                             }
-                            ecid = heap_alloc(mut m, zv)
-                            map_set(mut mref.map_entries, ks, ecid)
-                            map_set(mut mref.map_key_cells, ks, heap_alloc(mut m, val_copy(mut m, iv)))
-                            push(mut mref.map_keys, ks)
+                            push(mut stack, val_ptr(rec_id, "*" + mref.elem_type))
+                        } else {
+                            if check_val_write_guard(mut m, mut mref, "") == 1 {
+                                continue
+                            }
+                            var ecid i64 = -1
+                            if map_has(mref.map_entries, ks) == 1 {
+                                ecid = map_get(mref.map_entries, ks)
+                            } else {
+                                var mpkg Ref[GnoPkg] = pkg
+                                var mdp str = mref.def_pkg
+                                if len(mdp) == 0 { mdp = mref.owner_pkg }
+                                if len(mdp) > 0 && map_has(m.pkgs, mdp) == 1 { mpkg = map_get(m.pkgs, mdp) }
+                                var zv Ref[GnoVal] = zero_val_for_name(mut m, mpkg, mref.elem_type)
+                                if mref.is_global == 1 && (len(mref.owner_pkg) == 0 || mref.owner_pkg == m.cur_pkg) {
+                                    zv.is_global = 1
+                                    zv.owner_pkg = mref.owner_pkg
+                                }
+                                ecid = heap_alloc(mut m, zv)
+                                map_set(mut mref.map_entries, ks, ecid)
+                                map_set(mut mref.map_key_cells, ks, heap_alloc(mut m, val_copy(mut m, iv)))
+                                push(mut mref.map_keys, ks)
+                            }
+                            push(mut stack, val_ptr(ecid, "*" + mref.elem_type))
                         }
-                        push(mut stack, val_ptr(ecid, "*" + mref.elem_type))
                     }
                 } else {
                     push(mut stack, val_nil())

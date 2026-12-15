@@ -38,7 +38,8 @@ func test_gnoland_node_full_lifecycle_addpkg_call_send_query_rollback() {
     push(mut gs.balances, GenesisBalance{address: alice, amount: vm.ugnot_coins(50000000), lock_until_height: 0})
     push(mut gs.balances, GenesisBalance{address: bob, amount: vm.ugnot_coins(1000000), lock_until_height: 0})
 
-    nd, rep, err := new_inmemory_node("gnoland-local", gs, default_app_options("local-1"))
+    nd0, rep, err := new_inmemory_node("gnoland-local", gs, default_app_options("local-1"))
+    var nd Ref[GnoLandNode] = nd0
     assert(err == "" && rep.txs_total == 0)
 
     // 1. Query Alice's initial balance via ABCI bank/balances/<addr> (upstream quoted Amino JSON)
@@ -391,7 +392,7 @@ func test_wave1_ante_checkpoint_pipelining_and_vm_rollback() {
     // seq STILL bumps 2 -> 3 (replay rejected with code 4!), AND pkg is NOT left poisoned in GnoMachine or pkg_metas!
     var pf []MemFile = make([]MemFile, 0)
     push(mut pf, MemFile{name: "bad.gno", body: "package badinit\nfunc init() { panic(\"boom\") }\nfunc Ping() int { return 1 }\n"})
-    mpkg := MemPackage{name: "badinit", path: "gno.land/r/demo/badinit", files: pf}
+    mpkg := MemPackage{name: "badinit", path: "gno.land/r/bob/badinit", files: pf}
     m_add := VMMsgAddPackage{creator: bob, pkg: mpkg, send: make([]Coin, 0), max_deposit: vm.ugnot_coins(5000000)}
     var ma []MsgData = make([]MsgData, 0)
     push(mut ma, vm.make_msg_add_package_data(m_add))
@@ -403,15 +404,23 @@ func test_wave1_ante_checkpoint_pipelining_and_vm_rollback() {
     chk_replay := gnoland_check_tx(mut app, RequestCheckTx{tx: tx_bad, check_typ: abci.CHECK_TX_NEW})
     assert(chk_replay.base.code == 4, "failed tx cannot be replayed (seq bumped to 3)")
     // Aborted package MUST NOT exist in VMKeeper.pkg_metas!
-    assert(!vm.vm_has_meta(app.vmk, "gno.land/r/demo/badinit"), "aborted package evicted from VMKeeper.pkg_metas")
-    // Subsequent healthy package deploy by Bob (seq=3) MUST succeed cleanly (GnoMachine not poisoned!)
+    assert(!vm.vm_has_meta(app.vmk, "gno.land/r/bob/badinit"), "aborted package evicted from VMKeeper.pkg_metas")
+    // Subsequent healthy package deploy by Bob (seq=3) in Bob's own namespace MUST succeed cleanly (GnoMachine not poisoned!)
     var gf []MemFile = make([]MemFile, 0)
     push(mut gf, MemFile{name: "ok.gno", body: "package okpkg\nfunc Ping() int { return 42 }\n"})
-    mpkg_ok := MemPackage{name: "okpkg", path: "gno.land/r/demo/okpkg", files: gf}
+    mpkg_ok := MemPackage{name: "okpkg", path: "gno.land/r/bob/okpkg", files: gf}
     m_add_ok := VMMsgAddPackage{creator: bob, pkg: mpkg_ok, send: make([]Coin, 0), max_deposit: vm.ugnot_coins(5000000)}
     var ma_ok []MsgData = make([]MsgData, 0)
     push(mut ma_ok, vm.make_msg_add_package_data(m_add_ok))
     tx_ok := build_signed_tx(pv_bob, "wave1-test", 1, 3, ma_ok, fee, "okpkg")
     res_ok := gnoland_broadcast_tx_commit(mut nd, tx_ok, 1700000022)
     assert(res_ok.err == "" && res_ok.deliver_tx.base.code == 0, "subsequent deploy after panicking init succeeds cleanly")
+    // Namespace squatting check: Bob MUST be blocked from deploying into Alice's r/demo/* namespace!
+    mpkg_sq := MemPackage{name: "squat", path: "gno.land/r/demo/squat", files: gf}
+    m_add_sq := VMMsgAddPackage{creator: bob, pkg: mpkg_sq, send: make([]Coin, 0), max_deposit: vm.ugnot_coins(5000000)}
+    var ma_sq []MsgData = make([]MsgData, 0)
+    push(mut ma_sq, vm.make_msg_add_package_data(m_add_sq))
+    tx_sq := build_signed_tx(pv_bob, "wave1-test", 1, 4, ma_sq, fee, "squat")
+    res_sq := gnoland_broadcast_tx_commit(mut nd, tx_sq, 1700000023)
+    assert(res_sq.err == "" && res_sq.deliver_tx.base.code != 0 && str_find(res_sq.deliver_tx.base.log, "unauthorized") >= 0, "bob cannot squat alice r/demo namespace")
 }

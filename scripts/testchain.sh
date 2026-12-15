@@ -285,16 +285,28 @@ EOF
     VERIFY_BUGGY="$(curl -sf -X POST "http://127.0.0.1:26657/vm/verify" --data-binary @"$BUGGY_GNO")"
     echo "    $VERIFY_BUGGY"
     echo "$VERIFY_BUGGY" | grep -q '"status":"failed"' || { echo "FAIL: /vm/verify did not reject buggy_vault.gno!" >&2; exit 1; }
-    echo "  Attempting MsgAddPackage of buggy contract (MUST fail in DeliverTx!):"
-    BUGGY_RES="$(./bin/gnokey maketx addpkg --remote 127.0.0.1:26657 --broadcast aion-dev-charlie "$CHAIN_ID" gno.land/r/demo/buggy "$BUGGY_GNO")"
+    echo "  Attempting MsgAddPackage of buggy contract into Charlie's namespace (MUST fail gnoprove in DeliverTx!):"
+    BUGGY_RES="$(./bin/gnokey maketx addpkg --remote 127.0.0.1:26657 --broadcast aion-dev-charlie "$CHAIN_ID" gno.land/r/charlie/buggy "$BUGGY_GNO")"
     echo "    broadcast: $BUGGY_RES"
     BUGGY_HASH="$(echo "$BUGGY_RES" | sed -n 's/.*"hash":"\([^"]*\)".*/\1/p')"
+    if [ -z "$BUGGY_HASH" ]; then
+        echo "FAIL: buggy_vault.gno broadcast did not return tx hash!" >&2
+        exit 1
+    fi
     wait_next_block
     wait_next_block
     BUGGY_DELIVER="$(curl -sf "http://127.0.0.1:26657/tx?hash=${BUGGY_HASH}")"
     echo "    deliver_tx: $BUGGY_DELIVER"
     if echo "$BUGGY_DELIVER" | grep -q '"code":0'; then
         echo "FAIL: buggy_vault.gno unexpectedly passed DeliverTx!" >&2
+        exit 1
+    fi
+    if ! echo "$BUGGY_DELIVER" | grep -qiE "gnoprove|postcondition|ensures|counterexample|failed"; then
+        echo "FAIL: buggy_vault.gno failed for unexpected reason (not gnoprove): $BUGGY_DELIVER" >&2
+        exit 1
+    fi
+    if echo "$BUGGY_DELIVER" | grep -qi "unauthorized"; then
+        echo "FAIL: buggy_vault.gno hit namespace auth instead of gnoprove: $BUGGY_DELIVER" >&2
         exit 1
     fi
 
@@ -304,7 +316,7 @@ EOF
     ./bin/gnokey maketx call --remote 127.0.0.1:26657 --broadcast aion-dev-charlie "$CHAIN_ID" gno.land/r/demo/vault Deposit "250"
     ./bin/gnokey maketx call --remote 127.0.0.1:26657 --broadcast aion-dev-bob     "$CHAIN_ID" gno.land/r/gov/dao Propose "2,Enable_FastSync_V2"
     echo "  Triggering interactive gnoweb POST /action/call (boards.Post):"
-    CALL_HTML="$(curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/action/call" \
+    CALL_HTML="$(curl -sf -X POST -H "Origin: http://127.0.0.1:${GNOWEB_PORT}" "http://127.0.0.1:${GNOWEB_PORT}/action/call" \
         -d "signer=faucet&pkg_path=gno.land/r/demo/boards&func_name=Post&args=gnoweb,Sent_from_Interactive_Browser_Form")"
     echo "$CALL_HTML" | grep -o "Tx Broadcasted:[^<]*" || { echo "FAIL: gnoweb /action/call did not broadcast tx!" >&2; exit 1; }
     wait_next_block
@@ -313,11 +325,11 @@ EOF
     echo ""
     echo "=== 4. Track 2 Interactive gnoweb (Faucet + Playground Verify/Deploy) & Track 4 Base64 JSON-RPC 2.0 ==="
     echo "  gnoweb POST /action/faucet -> bob:"
-    FAUCET_HTML="$(curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/action/faucet" -d "to=${BOB_ADDR}")"
+    FAUCET_HTML="$(curl -sf -X POST -H "Origin: http://127.0.0.1:${GNOWEB_PORT}" "http://127.0.0.1:${GNOWEB_PORT}/action/faucet" -d "to=${BOB_ADDR}")"
     echo "$FAUCET_HTML" | grep -o "Faucet Result[^<]*" || { echo "FAIL: gnoweb /action/faucet failed!" >&2; exit 1; }
     wait_next_block
     echo "  gnoweb POST /playground/verify (valid proven contract):"
-    PVER_HTML="$(curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/playground/verify" \
+    PVER_HTML="$(curl -sf -X POST -H "Origin: http://127.0.0.1:${GNOWEB_PORT}" "http://127.0.0.1:${GNOWEB_PORT}/playground/verify" \
         --data-urlencode "pkg_path=gno.land/r/demo/play_demo" \
         --data-urlencode "code=package play_demo
 // @requires x >= 0
@@ -326,7 +338,8 @@ func Next(x int) int { return x + 1 }
 func Render(p string) string { return \"# Deployed from Playground!\" }")"
     echo "$PVER_HTML" | grep -o "gnoprove result (proven)[^<]*" || { echo "FAIL: gnoweb /playground/verify did not return proven!" >&2; exit 1; }
     echo "  gnoweb POST /playground/deploy (live MsgAddPackage from Playground):"
-    PDEP_HTML="$(curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/playground/deploy" \
+    PDEP_HTML="$(curl -sf -X POST -H "Origin: http://127.0.0.1:${GNOWEB_PORT}" "http://127.0.0.1:${GNOWEB_PORT}/playground/deploy" \
+        --data-urlencode "signer=alice" \
         --data-urlencode "pkg_path=gno.land/r/demo/play_demo" \
         --data-urlencode "code=package play_demo
 // @requires x >= 0
@@ -345,18 +358,31 @@ func Render(p string) string { return \"# Deployed from Playground!\" }")"
     B64_RESP="$(curl -sf -X POST "http://127.0.0.1:26657/" -H "Content-Type: application/json" \
         -d "{\"jsonrpc\":\"2.0\",\"id\":\"b64-1\",\"method\":\"broadcast_tx_sync\",\"params\":{\"tx\":\"${TX_B64}\"}}")"
     echo "    rpc_b64_resp: $B64_RESP"
+    echo "$B64_RESP" | grep -q '"error":null' && echo "$B64_RESP" | grep -q '"hash":"' || { echo "FAIL: Track 4 base64 broadcast_tx_sync failed ($B64_RESP)" >&2; exit 1; }
     wait_next_block
 
     echo ""
     echo "=== 5. Verify 4-Node State Replication ==="
     cmd_status
-    echo "  GRC20 BalanceOf(bob)  (val3): $(./bin/gnokey query qeval --remote 127.0.0.1:26687 gno.land/r/demo/grc20 'BalanceOf("bob")')"
-    echo "  Vault Balance()       (val3): $(./bin/gnokey query qeval --remote 127.0.0.1:26687 gno.land/r/demo/vault 'Balance()')"
-    echo "  Playground Realm      (val3): $(./bin/gnokey query render --remote 127.0.0.1:26687 gno.land/r/demo/play_demo)"
+    GRC20_BOB="$(./bin/gnokey query qeval --remote 127.0.0.1:26687 gno.land/r/demo/grc20 'BalanceOf("bob")')"
+    VAULT_BAL="$(./bin/gnokey query qeval --remote 127.0.0.1:26687 gno.land/r/demo/vault 'Balance()')"
+    PLAY_RENDER="$(./bin/gnokey query render --remote 127.0.0.1:26687 gno.land/r/demo/play_demo)"
+    echo "  GRC20 BalanceOf(bob)  (val3): $GRC20_BOB"
+    echo "  Vault Balance()       (val3): $VAULT_BAL"
+    echo "  Playground Realm      (val3): $PLAY_RENDER"
+    echo "$GRC20_BOB" | grep -q "50000" || { echo "FAIL: GRC20 transfer did not replicate to val3 ($GRC20_BOB)" >&2; exit 1; }
+    echo "$VAULT_BAL" | grep -q "1250" || { echo "FAIL: Vault deposit did not replicate to val3 ($VAULT_BAL)" >&2; exit 1; }
+    echo "$PLAY_RENDER" | grep -q "Deployed from Playground!" || { echo "FAIL: Playground realm did not replicate to val3 ($PLAY_RENDER)" >&2; exit 1; }
     echo "  gnoweb /r/demo/boards:"
-    curl -sf "http://127.0.0.1:${GNOWEB_PORT}/r/demo/boards" -H "Accept: text/markdown" | sed 's/^/    /'
-    echo "  gnoweb /explorer HTTP status: $(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${GNOWEB_PORT}/explorer")"
-    echo "  gnoweb /playground HTTP status: $(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${GNOWEB_PORT}/playground")"
+    BOARDS_MD="$(curl -sf "http://127.0.0.1:${GNOWEB_PORT}/r/demo/boards" -H "Accept: text/markdown")"
+    echo "$BOARDS_MD" | sed 's/^/    /'
+    echo "$BOARDS_MD" | grep -q "Sent_from_Interactive_Browser_Form" || { echo "FAIL: boards.Post from gnoweb missing on /r/demo/boards!" >&2; exit 1; }
+    EXP_CODE="$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${GNOWEB_PORT}/explorer")"
+    PLAY_CODE="$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${GNOWEB_PORT}/playground")"
+    echo "  gnoweb /explorer HTTP status: $EXP_CODE"
+    echo "  gnoweb /playground HTTP status: $PLAY_CODE"
+    [ "$EXP_CODE" = "200" ] || { echo "FAIL: /explorer returned HTTP $EXP_CODE" >&2; exit 1; }
+    [ "$PLAY_CODE" = "200" ] || { echo "FAIL: /playground returned HTTP $PLAY_CODE" >&2; exit 1; }
 }
 
 cmd_chaos() {
@@ -365,6 +391,10 @@ cmd_chaos() {
     echo "========================================================================"
 
     h0="$(get_height 26657)"
+    if [ -z "$h0" ] || [ "$h0" -le 0 ]; then
+        echo "FAIL: baseline height invalid (h0=$h0)" >&2
+        exit 1
+    fi
     echo "[Step 1] Baseline height across 4/4 validators: h=$h0"
     cmd_status
 
@@ -382,7 +412,7 @@ cmd_chaos() {
     done
     h_after_1kill="$(get_height 26657)"
     echo " reached h=$h_after_1kill!"
-    if [ "$h_after_1kill" -lt "$target_h" ]; then
+    if [ -z "$h_after_1kill" ] || [ "$h_after_1kill" -lt "$target_h" ]; then
         echo "FAIL: 3/4 cluster stalled instead of failing over to Round 1!" >&2
         exit 1
     fi
@@ -390,8 +420,8 @@ cmd_chaos() {
     ah1="$(get_apphash 26667)"
     ah2="$(get_apphash 26677)"
     echo "  3/4 PASS: val0/val1/val2 all alive at h=$h_after_1kill (app_hash=${ah0:0:16}...)"
-    if [ "$ah0" != "$ah1" ] || [ "$ah1" != "$ah2" ]; then
-        echo "FAIL: AppHash diverged across 3/4 live validators!" >&2
+    if [ -z "$ah0" ] || [ "$ah0" != "$ah1" ] || [ "$ah1" != "$ah2" ]; then
+        echo "FAIL: AppHash empty or diverged across 3/4 live validators! ($ah0 | $ah1 | $ah2)" >&2
         exit 1
     fi
 
@@ -403,8 +433,8 @@ cmd_chaos() {
     sleep 3.5
     h_frozen_b="$(get_height 26657)"
     echo "  2/4 height check: before=$h_frozen_a after_3.5s=$h_frozen_b"
-    if [ "$h_frozen_a" != "$h_frozen_b" ]; then
-        echo "FAIL: Consensus advanced with only 2/4 validators (safety violation!)" >&2
+    if [ -z "$h_frozen_a" ] || [ "$h_frozen_a" -le 0 ] || [ "$h_frozen_a" != "$h_frozen_b" ]; then
+        echo "FAIL: Consensus advanced or node unreachable during 2/4 halt check ($h_frozen_a -> $h_frozen_b)!" >&2
         exit 1
     fi
     echo "  2/4 SAFE HALT PASS: zero illegal blocks produced without >2/3 quorum!"
@@ -415,16 +445,24 @@ cmd_chaos() {
     start_one_val 3
     echo -n "  Waiting for val2 & val3 to replay WAL, fast-sync, and resume 4/4 finality..."
     resume_target=$((h_frozen_b + 3))
+    RECOVERED=0
     for _ in $(seq 1 100); do
         h0c="$(get_height 26657)"
         h2c="$(get_height 26677)"
         h3c="$(get_height 26687)"
         if [ -n "$h0c" ] && [ -n "$h2c" ] && [ -n "$h3c" ] && [ "$h0c" -ge "$resume_target" ] && [ "$h2c" -ge "$resume_target" ] && [ "$h3c" -ge "$resume_target" ]; then
+            RECOVERED=1
             break
         fi
         sleep 0.4
         echo -n "."
     done
+    if [ "$RECOVERED" -ne 1 ]; then
+        echo " TIMEOUT!" >&2
+        echo "FAIL: 4/4 validators did not converge to height >= $resume_target (val0=$h0c val2=$h2c val3=$h3c)!" >&2
+        for i in 0 1 2 3; do echo "--- val${i}.log ---" >&2; tail -n 20 "$LOG_DIR/val${i}.log" >&2 || true; done
+        exit 1
+    fi
     echo " converged!"
     echo ""
     cmd_status
@@ -433,8 +471,8 @@ cmd_chaos() {
     ah1f="$(get_apphash 26667)"
     ah2f="$(get_apphash 26677)"
     ah3f="$(get_apphash 26687)"
-    if [ "$ah0f" != "$ah1f" ] || [ "$ah1f" != "$ah2f" ] || [ "$ah2f" != "$ah3f" ]; then
-        echo "FAIL: AppHash mismatch after recovery!" >&2
+    if [ -z "$ah0f" ] || [ "$ah0f" != "$ah1f" ] || [ "$ah1f" != "$ah2f" ] || [ "$ah2f" != "$ah3f" ]; then
+        echo "FAIL: AppHash empty or mismatch after recovery! ($ah0f | $ah1f | $ah2f | $ah3f)" >&2
         exit 1
     fi
     echo "CHAOS TEST PASSED: Round-1 Failover + Safe 2/4 Halt + Disk WAL Replay + 4/4 Fast-Sync Convergence!"
@@ -452,13 +490,17 @@ cmd_bench() {
     FAUCET_ADDR="$(./bin/gnokey addr faucet aion-dev-faucet | sed -n 's/.*g1=\([^ ]*\).*/\1/p')"
 
     get_seq() {
-        ./bin/gnokey query account --remote 127.0.0.1:26657 "$1" | sed -n 's/.*"sequence":\([0-9]*\).*/\1/p'
+        ./bin/gnokey query account --remote 127.0.0.1:26657 "$1" | sed -En 's/.*"sequence": *"?([0-9]+)"?.*/\1/p' | head -n 1
     }
 
     S0_A="$(get_seq "$ALICE_ADDR")"
     S0_B="$(get_seq "$BOB_ADDR")"
     S0_C="$(get_seq "$CHARLIE_ADDR")"
     S0_F="$(get_seq "$FAUCET_ADDR")"
+    if [ -z "$S0_A" ] || [ -z "$S0_B" ] || [ -z "$S0_C" ] || [ -z "$S0_F" ]; then
+        echo "FAIL: could not parse initial account sequences (alice='$S0_A' bob='$S0_B' charlie='$S0_C' faucet='$S0_F')" >&2
+        exit 1
+    fi
     START_H="$(get_height 26657)"
 
     echo "  Start height=$START_H | seqs: alice=$S0_A bob=$S0_B charlie=$S0_C faucet=$S0_F"
@@ -501,6 +543,7 @@ blocks = max(h1 - h0, 1)
 print(f"  Committed Txs:    {n}/{target} across {blocks} BFT2 blocks (heights {h0} -> {h1})")
 print(f"  Elapsed:          {dt:.2f}s  |  Effective TPS: {n/dt:.2f} tx/s  |  Avg Txs/Block: {n/blocks:.2f}")
 print(f"  Avg Finality:     {dt/blocks*1000:.0f} ms/block (end-to-end 4-validator 3-phase BFT2 commit)")
+assert n == target, f"FAIL: expected {target} committed txs, got {n}"
 PY
     cmd_status
 }

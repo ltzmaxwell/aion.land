@@ -435,7 +435,7 @@ func daemon_notify_commit_waiters(mut d Ref[LiveDaemon], height i64, txs []Bytes
         var j i64 = 0
         for j < len(txs) && j < len(dres) {
             if tmhash.sum_hex(txs[j].data) == w.tx_hash {
-                js := "{\"height\":" + i64_to_str(height) + ",\"hash\":\"" + w.tx_hash + "\",\"deliver_tx\":{\"code\":" + i64_to_str(dres[j].base.code) + ",\"log\":\"" + dres[j].base.log + "\"}}"
+                js := "{\"height\":" + i64_to_str(height) + ",\"hash\":\"" + w.tx_hash + "\",\"deliver_tx\":{\"code\":" + i64_to_str(dres[j].base.code) + ",\"log\":\"" + rpc.rpc_json_escape(dres[j].base.log) + "\"}}"
                 _ = chan_try_send(w.reply_ch, rpc.rpc_response_to_json(rpc.rpc_ok(w.req_id, js)))
                 matched = true
                 break
@@ -479,14 +479,14 @@ func daemon_publish_ws_events(mut d Ref[LiveDaemon], blk Block, app_hash []u8, d
             is_nb := http_find_substr(sub.query, "NewBlock") >= 0 || len(sub.query) == 0
             is_tx := http_find_substr(sub.query, "Tx") >= 0
             if is_nb {
-                nb_js := "{\"query\":\"" + sub.query + "\",\"data\":{\"type\":\"tendermint/event/NewBlock\",\"value\":{\"block\":{\"header\":{\"chain_id\":\"" + blk.header.chain_id + "\",\"height\":" + h_s + ",\"num_txs\":" + i64_to_str(len(blk.txs)) + ",\"hash\":\"" + bh_hex + "\",\"app_hash\":\"" + ah_hex + "\"}}}}}"
+                nb_js := "{\"query\":\"" + rpc.rpc_json_escape(sub.query) + "\",\"data\":{\"type\":\"tendermint/event/NewBlock\",\"value\":{\"block\":{\"header\":{\"chain_id\":\"" + rpc.rpc_json_escape(blk.header.chain_id) + "\",\"height\":" + h_s + ",\"num_txs\":" + i64_to_str(len(blk.txs)) + ",\"hash\":\"" + bh_hex + "\",\"app_hash\":\"" + ah_hex + "\"}}}}}"
                 _ = chan_try_send(sub.out_ch, rpc.rpc_response_to_json(rpc.rpc_ok(sub.sub_id, nb_js)))
             }
             if is_tx {
                 var j i64 = 0
                 for j < len(blk.txs) && j < len(dres) {
                     th := tmhash.sum_hex(blk.txs[j].data)
-                    tx_js := "{\"query\":\"" + sub.query + "\",\"data\":{\"type\":\"tendermint/event/Tx\",\"value\":{\"TxResult\":{\"height\":" + h_s + ",\"index\":" + i64_to_str(j) + ",\"hash\":\"" + th + "\",\"result\":{\"code\":" + i64_to_str(dres[j].base.code) + "}}}}}"
+                    tx_js := "{\"query\":\"" + rpc.rpc_json_escape(sub.query) + "\",\"data\":{\"type\":\"tendermint/event/Tx\",\"value\":{\"TxResult\":{\"height\":" + h_s + ",\"index\":" + i64_to_str(j) + ",\"hash\":\"" + th + "\",\"result\":{\"code\":" + i64_to_str(dres[j].base.code) + "}}}}}"
                     _ = chan_try_send(sub.out_ch, rpc.rpc_response_to_json(rpc.rpc_ok(sub.sub_id, tx_js)))
                     j++
                 }
@@ -552,15 +552,10 @@ func daemon_commit_consensus_block(mut d Ref[LiveDaemon], blk Block, round i64, 
     if cmerr != "" {
         return cmerr
     }
-    // Persist block + commit to DiskBlockStore BEFORE finalizing memory state!
+    // Persist block + commit + .idx to DiskBlockStore with fsync BEFORE finalizing memory state!
     var dbs Ref[DiskBlockStore] = d.dbs
-    // Save directly to disk file (cs_finalize_commit saves into dbs.bs in-memory!)
-    frame, ferr := storage.encode_bs_record(blk, cm)
-    if ferr != "" { return ferr }
-    w := file_pwrite(dbs.fd, dbs.write_off, frame)
-    if w != len(frame) { return "short write to DiskBlockStore" }
-    _ = file_fsync(dbs.fd)
-    dbs.write_off = dbs.write_off + w
+    berr := storage.disk_bs_save_block_indexed_only(mut dbs, blk, cm, true)
+    if berr != "" { return berr }
 
     // Persist EndHeight marker to DiskWAL!
     var dwal Ref[DiskWAL] = d.dwal
@@ -959,8 +954,12 @@ func daemon_step_consensus_and_sync(mut d Ref[LiveDaemon], now i64) i64 {
         txs := mempool.mp_reap_max_bytes_max_gas(d.mp, 1048576, 10000000)
         prop, _, parts, is_p, perr := consensus.cs_enter_propose(mut cs, round, txs, ts_sec)
         if perr == "" && is_p {
-            // Atomically persist FilePV state to disk!
-            _ = storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+            // Atomically persist FilePV state to disk BEFORE broadcasting! Fail closed on I/O error.
+            pverr := storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+            if pverr != "" {
+                print_str("FATAL: failed to persist priv_validator_state.json before proposal broadcast: " + pverr + "\n")
+                return -1
+            }
             pw := types.encode_proposal_msg_any(prop)
             var pws []Bytes = make([]Bytes, 0)
             var pi i64 = 0
@@ -987,7 +986,11 @@ func daemon_step_consensus_and_sync(mut d Ref[LiveDaemon], now i64) i64 {
         if cs.has_proposal_block || (now - d.step_start_ms >= d.cfg.timeout_propose_ms) {
             v, did_sign, verr := consensus.cs_enter_prevote(mut cs, round, ts_sec)
             if verr == "" && did_sign {
-                _ = storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+                pverr := storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+                if pverr != "" {
+                    print_str("FATAL: failed to persist priv_validator_state.json before prevote broadcast: " + pverr + "\n")
+                    return -1
+                }
                 _, _, _ = consensus.cs_add_vote(mut cs, v)
                 vw := types.encode_vote_msg_any(v)
                 var vws []Bytes = d.vote_wires
@@ -1009,7 +1012,11 @@ func daemon_step_consensus_and_sync(mut d Ref[LiveDaemon], now i64) i64 {
         if has_pv_maj23 || (has_pv_any && now - d.step_start_ms >= d.cfg.timeout_propose_ms + d.cfg.timeout_prevote_ms) || (now - d.step_start_ms >= d.cfg.timeout_propose_ms + d.cfg.timeout_prevote_ms) {
             v, did_sign, pcerr := consensus.cs_enter_precommit(mut cs, round, ts_sec)
             if pcerr == "" && did_sign {
-                _ = storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+                pverr := storage.save_priv_validator_state(d.pv_state_path, d.fpv)
+                if pverr != "" {
+                    print_str("FATAL: failed to persist priv_validator_state.json before precommit broadcast: " + pverr + "\n")
+                    return -1
+                }
                 _, _, _ = consensus.cs_add_vote(mut cs, v)
                 vw := types.encode_vote_msg_any(v)
                 var vws []Bytes = d.vote_wires

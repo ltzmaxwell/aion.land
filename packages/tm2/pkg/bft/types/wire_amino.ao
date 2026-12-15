@@ -162,11 +162,16 @@ func decode_simple_proof_amino(buf []u8) (SimpleProof, str) {
         } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
             bs, n, e := amino.decode_byte_slice_at(buf, off)
             if e != "" { return empty, e }
+            if len(bs) != 32 { return empty, "invalid LeafHash size in SimpleProof" }
             p.leaf_hash = bs
             off = off + n
         } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            if len(aunts) >= merkle.MAX_AUNTS {
+                return empty, "too many aunts in SimpleProof"
+            }
             bs, n, e := amino.decode_byte_slice_at(buf, off)
             if e != "" { return empty, e }
+            if len(bs) != 32 { return empty, "invalid Aunt hash size in SimpleProof" }
             push(mut aunts, merkle.bytes_of(bs))
             off = off + n
         } else {

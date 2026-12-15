@@ -56,7 +56,13 @@ jobs:
         run: |
           make gnovm
           ./bin/gnovm run   packages/gnovm/tests/gnoprove/verified_vault.gno
-          ./bin/gnovm prove packages/gnovm/tests/gnoprove/verified_vault.gno
+          ./bin/gnovm prove packages/gnovm/tests/gnoprove/verified_vault.gno | grep -q "status:      proven"
+          if ./bin/gnovm prove packages/gnovm/tests/gnoprove/buggy_vault.gno >/tmp/buggy_prove.out 2>&1; then
+            echo "FAIL: buggy_vault.gno unexpectedly passed gnoprove!" >&2
+            cat /tmp/buggy_prove.out >&2
+            exit 1
+          fi
+          grep -q "status:      failed" /tmp/buggy_prove.out
           python3 scripts/gnovm_test.py interrealm
           python3 scripts/gnovm_test.py core_
           python3 - <<'PY'
@@ -111,13 +117,15 @@ jobs:
           name: aionland-gnosight-certs
           path: /tmp/aionland-gnosight-certs/
 
-      - name: "[4/5] Deterministic BFT2 Chaos Sim + Indexed Compacting Storage Scale Gate (10k accs + 500 blks)"
+      - name: "[4/5] Deterministic BFT2 Chaos Sim (tm2-sim + tm2-chaos) + Storage Scale Gate (10k accs + 500 blks)"
         working-directory: aion.land
         run: |
           ../aion/bin/aionc sim --seeds 1..50 --drop-bps 1500 --delay-ms 5..40 --partition --crash-wal apps/tm2-sim/main.ao
+          ../aion/bin/aionc sim --seeds 1..20 --drop-bps 1500 --delay-ms 5..30 apps/tm2-chaos/main.ao -- --heights 4 --max-ms 30000
+          ../aion/bin/aionc sim --seeds 1..20 --drop-bps 1000 --delay-ms 5..25 apps/tm2-chaos/main.ao -- --byz 1 --heights 4 --max-ms 45000
           bash scripts/bench_storage_scale.sh
 
-      - name: "[5/5] 4-Node Live BFT2 Testchain Lifecycle + Demo + Round-1 Failover Chaos"
+      - name: "[5/5] 4-Node Live BFT2 Testchain Lifecycle + Demo + Chaos + Verifiable AI Predict E2E"
         working-directory: aion.land
         run: |
           trap 'bash scripts/testchain.sh down >/dev/null 2>&1 || true' EXIT
@@ -126,6 +134,7 @@ jobs:
           bash scripts/testchain.sh chaos
           bash scripts/testchain.sh down
           trap - EXIT
+          bash scripts/verify_predict.sh
 
   upstream-go-interop:
     name: Live Upstream gnolang/gno Interop & Mixed Consensus Gate

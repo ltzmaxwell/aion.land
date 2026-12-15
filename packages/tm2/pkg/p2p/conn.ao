@@ -339,8 +339,8 @@ func decode_mconn_packet_at(buf []u8, off i64) (i64, PacketMsg, i64, str) {
         return 0, empty, 0, err
     }
     plen := i64(plen_u)
-    if plen < 0 || off + n_len + plen > len(buf) {
-        return 0, empty, 0, "truncated MConnection packet"
+    if plen < 0 || plen > 4194304 || plen > len(buf) - off - n_len {
+        return 0, empty, 0, "truncated or oversized MConnection packet"
     }
     var body []u8 = make([]u8, plen)
     var i i64 = 0

@@ -200,4 +200,16 @@ func test_hardening_bptree_committed_proofs_and_key_bounds() {
     bp_rollback(mut t)
     assert(!bp_has(t, str_to_bytes("b")), "rollback discards uncommitted writes")
     assert(bp_has(t, str_to_bytes("a")), "rollback preserves committed state")
+
+    // Red-Team H-8: empty-value key MUST prove membership AND support adjacent non-existence proofs!
+    _, ev_err := bp_set_checked(mut t, str_to_bytes("empty_val_key"), make([]u8, 0))
+    assert(ev_err == "", "empty value write allowed")
+    h2, _, se2 := bp_save_version_checked(mut t)
+    assert(se2 == "" && len(h2) == 32)
+    pe, epe := bp_get_membership_proof(t, str_to_bytes("empty_val_key"))
+    assert(epe == "", "empty-value membership proof generation ok")
+    assert(bp_verify_membership(h2, pe, str_to_bytes("empty_val_key"), make([]u8, 0)), "empty-value membership proof MUST verify")
+    pne, epne := bp_get_non_membership_proof(t, str_to_bytes("empty_val_key_neighbor"))
+    assert(epne == "", "non-membership proof adjacent to empty-value key ok")
+    assert(bp_verify_non_membership(h2, pne, str_to_bytes("empty_val_key_neighbor")), "non-membership proof adjacent to empty-value key MUST verify")
 }

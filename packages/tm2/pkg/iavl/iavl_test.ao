@@ -114,4 +114,53 @@ func test_iavl_existence_and_absence_proofs() {
         assert(verify_absence_proof(ap, root, str_to_bytes("d")) != "", "absence proof rejects existing key")
         i++
     }
+
+    // Red-Team C-2(a): Forged two-sided absence proof for existing key "f" using non-adjacent "b" and "j" with spoofed indices 0,1 MUST FAIL!
+    _, ep_b, ok_b := tree_get_with_proof(t, str_to_bytes("b"), 1)
+    _, ep_j, ok_j := tree_get_with_proof(t, str_to_bytes("j"), 1)
+    assert(ok_b && ok_j, "valid endpoints for forgery test")
+    forged_ap_2 := AbsenceProof{
+        has_left: true, left_proof: ep_b, left_idx: 0,
+        has_right: true, right_proof: ep_j, right_idx: 1,
+    }
+    assert(verify_absence_proof(forged_ap_2, root, str_to_bytes("f")) != "", "forged non-adjacent absence proof MUST be rejected")
+
+    // Red-Team C-2(b): Forged one-sided absence proof using non-rightmost leaf "b" to prove existing "f" absent MUST FAIL!
+    empty_ep := ExistenceProof{leaf: ProofLeafNode{key: make([]u8, 0), value_hash: make([]u8, 0), version: 0}, path: make([]ProofInnerNode, 0)}
+    forged_ap_1l := AbsenceProof{
+        has_left: true, left_proof: ep_b, left_idx: 0,
+        has_right: false, right_proof: empty_ep, right_idx: 0,
+    }
+    assert(verify_absence_proof(forged_ap_1l, root, str_to_bytes("f")) != "", "forged left-only absence proof on non-rightmost leaf MUST be rejected")
+    forged_ap_1r := AbsenceProof{
+        has_left: false, left_proof: empty_ep, left_idx: 0,
+        has_right: true, right_proof: ep_j, right_idx: 0,
+    }
+    assert(verify_absence_proof(forged_ap_1r, root, str_to_bytes("f")) != "", "forged right-only absence proof on non-leftmost leaf MUST be rejected")
+
+    // Red-Team C-2(c): Forged leaf/inner second-preimage existence proof using {height:0, size:1} inner step MUST FAIL!
+    fake_k := str_to_bytes("forged_key")
+    fake_v := str_to_bytes("forged_val")
+    fake_vh := tmhash.sum(fake_v)
+    fake_leaf_h := proof_leaf_hash(fake_k, fake_vh, 1)
+    _ = tree_set(mut t, fake_leaf_h, str_to_bytes("anchor"))
+    r2, v2, e2 := tree_save_version(mut t)
+    assert(e2 == "" && v2 == 2)
+    _, ep_anchor, ok_a := tree_get_with_proof(t, fake_leaf_h, 2)
+    assert(ok_a)
+    var forged_path []ProofInnerNode = make([]ProofInnerNode, 0)
+    var pi i64 = 0
+    for pi < len(ep_anchor.path) {
+        push(mut forged_path, ep_anchor.path[pi])
+        pi++
+    }
+    push(mut forged_path, ProofInnerNode{
+        height: 0, size: 1, version: ep_anchor.leaf.version,
+        left: make([]u8, 0), right: ep_anchor.leaf.value_hash,
+    })
+    forged_ep := ExistenceProof{
+        leaf: ProofLeafNode{key: fake_k, value_hash: fake_vh, version: 1},
+        path: forged_path,
+    }
+    assert(verify_existence_proof(forged_ep, r2, fake_k, fake_v) != "", "leaf/inner second-preimage forgery MUST be rejected")
 }

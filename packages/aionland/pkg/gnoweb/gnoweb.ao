@@ -324,6 +324,48 @@ func http_status_reason(code i64) str {
     return "Internal Server Error"
 }
 
+// Strips CR, LF, NUL and ASCII control chars from HTTP response header values (prevents CRLF response splitting).
+func sanitize_http_header_val(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        if b >= 32 && b != 127 {
+            push(mut out, u8(b))
+        }
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func has_http_ctl(s str) bool {
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+func is_safe_username_ident(s str) bool {
+    if len(s) < 1 || len(s) > 64 {
+        return false
+    }
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        ok := (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        if !ok {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
 // Formats a GnoWebResponse into a complete HTTP/1.1 wire response string.
 func format_http_response(r GnoWebResponse) str {
     var code i64 = r.status
@@ -331,16 +373,16 @@ func format_http_response(r GnoWebResponse) str {
         code = 500
     }
     var out str = "HTTP/1.1 " + i64_to_str(code) + " " + http_status_reason(code) + "\r\n"
-    out = out + "Content-Type: " + r.content_type + "\r\n"
+    out = out + "Content-Type: " + sanitize_http_header_val(r.content_type) + "\r\n"
     out = out + "Content-Length: " + i64_to_str(len(r.body)) + "\r\n"
     if r.csp != "" {
-        out = out + "Content-Security-Policy: " + r.csp + "\r\n"
+        out = out + "Content-Security-Policy: " + sanitize_http_header_val(r.csp) + "\r\n"
     }
     if r.location != "" {
-        out = out + "Location: " + r.location + "\r\n"
+        out = out + "Location: " + sanitize_http_header_val(r.location) + "\r\n"
     }
     if r.etag != "" {
-        out = out + "ETag: " + r.etag + "\r\n"
+        out = out + "ETag: " + sanitize_http_header_val(r.etag) + "\r\n"
         out = out + "Cache-Control: public, max-age=0, must-revalidate\r\n"
     }
     out = out + "X-Content-Type-Options: nosniff\r\n"
@@ -353,9 +395,15 @@ func format_http_response(r GnoWebResponse) str {
 // Handles <gno-form> POST-to-GET redirect (303 See Other) matching upstream gnoweb!
 // Converts POST form body (`__gno_path=balances&address=g1...`) into `/r/<realm>:balances?address=g1...`.
 func gnoweb_handle_post_form(realm_path str, req_body str, csp str) GnoWebResponse {
+    if !weburl.is_safe_url_path(realm_path) || has_http_ctl(realm_path) {
+        return make_web_response(400, "text/plain; charset=utf-8", csp, "", "unsafe realm_path", false)
+    }
     var gno_path str = ""
     var q_out str = ""
     if req_body != "" {
+        if has_http_ctl(req_body) {
+            return make_web_response(400, "text/plain; charset=utf-8", csp, "", "unsafe control characters in form body", false)
+        }
         n := len(req_body)
         var pos i64 = 0
         for pos <= n {
@@ -369,6 +417,9 @@ func gnoweb_handle_post_form(realm_path str, req_body str, csp str) GnoWebRespon
                 if k == "__gno_path" {
                     gno_path = weburl.url_decode_basic(v)
                 } else if len(v) > 0 {
+                    if has_http_ctl(weburl.url_decode_basic(k)) || has_http_ctl(weburl.url_decode_basic(v)) {
+                        return make_web_response(400, "text/plain; charset=utf-8", csp, "", "unsafe encoded control character in form parameter", false)
+                    }
                     if q_out != "" { q_out = q_out + "&" }
                     q_out = q_out + k + "=" + v
                 }
@@ -379,7 +430,7 @@ func gnoweb_handle_post_form(realm_path str, req_body str, csp str) GnoWebRespon
     }
     var loc str = realm_path
     if gno_path != "" {
-        if !weburl.is_safe_url_path(gno_path) {
+        if !weburl.is_safe_url_path(gno_path) || has_http_ctl(gno_path) {
             return make_web_response(400, "text/plain; charset=utf-8", csp, "", "unsafe __gno_path", false)
         }
         loc = loc + ":" + gno_path
@@ -548,9 +599,13 @@ func gnoweb_handle_ex(mut app Ref[GnoWebApp], method str, raw_target str, accept
         return gnoweb_apply_conditional_etag(make_web_response(200, "text/html; charset=utf-8", csp, "", html, false), if_none_match)
     }
 
-    // User profile: "/u/<bech32|username>" (resolves @username via r/sys/users!)
+    // User profile: "/u/<bech32|username>" (resolves @username via r/sys/users with strict allowlist!)
     if u.kind == weburl.KIND_USER {
         raw_u := str_slice(u.path, 3, len(u.path))
+        if !is_safe_username_ident(raw_u) {
+            em := PageMeta{title: "Bad Request", description: "", chain_id: app.cfg.chain_id, domain: app.cfg.domain, path: u.path, cert_hash: "", has_static: app.cfg.static_enabled}
+            return make_web_response(400, "text/html; charset=utf-8", csp, "", components.render_view_error(em, 400, "Invalid User Identifier", "Username or address contains invalid characters"), false)
+        }
         var addr_s str = raw_u
         if !weburl.url_has_prefix(raw_u, "g1") && len(raw_u) > 0 {
             resolved, rerr := gnoclient.client_qeval(mut cli, app.cfg.domain + "/r/sys/users", "Resolve(\"" + raw_u + "\")")

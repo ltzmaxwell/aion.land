@@ -55,9 +55,36 @@ func new_machine(gas_limit i64) Ref[GnoMachine] {
         block_height: 1,
         block_time_sec: 1234567890,
         origin_send_str: "",
+        origin_send_rem: make(Map[str, i64]),
+        allow_testing: 1,
         emitted_events: make([]str, 0),
         bank_ops: make([]str, 0),
     })
+}
+
+func m_parse_origin_send(s str) Map[str, i64] {
+    var out Map[str, i64] = make(Map[str, i64])
+    if len(s) == 0 { return out }
+    var pos i64 = 0
+    n := len(s)
+    for pos < n {
+        var end i64 = pos
+        for end < n && str_byte(s, end) != 44 { end++ }
+        tok := str_slice(s, pos, end)
+        var di i64 = 0
+        for di < len(tok) && str_byte(tok, di) >= 48 && str_byte(tok, di) <= 57 { di++ }
+        if di > 0 && di < len(tok) {
+            amt := str_to_i64(str_slice(tok, 0, di))
+            den := str_slice(tok, di, len(tok))
+            if amt > 0 {
+                var prev i64 = 0
+                if map_has(out, den) == 1 { prev = map_get(out, den) }
+                map_set(mut out, den, prev + amt)
+            }
+        }
+        pos = end + 1
+    }
+    return out
 }
 
 func set_exec_context(
@@ -76,8 +103,24 @@ func set_exec_context(
         if block_time_sec > 0 { m.block_time_sec = block_time_sec }
         m.origin_addr = origin_addr
         m.origin_send_str = origin_send_str
+        m.origin_send_rem = m_parse_origin_send(origin_send_str)
         m.emitted_events = make([]str, 0)
         m.bank_ops = make([]str, 0)
+    }
+}
+
+func m_clear_bank_coins(mut m Ref[GnoMachine]) {
+    if !is_nil(m) {
+        m.bank_coins = make(Map[str, i64])
+    }
+}
+
+func m_set_onchain_mode(mut m Ref[GnoMachine], max_alloc_bytes i64) {
+    if !is_nil(m) {
+        m.allow_testing = 0
+        if max_alloc_bytes > 0 {
+            m.max_alloc = max_alloc_bytes
+        }
     }
 }
 
@@ -744,16 +787,21 @@ func binary_int_type(lt str, rt str) str {
 }
 
 func pad_str(s str, width i64, pad_ch str, left_align i64) str {
-    if width <= len(s) {
+    var w i64 = width
+    if w > 65536 { w = 65536 }
+    if w <= len(s) {
         return s
     }
-    var diff i64 = width - len(s)
-    var p str = ""
+    var diff i64 = w - len(s)
+    var buf []u8 = make([]u8, 0)
+    var pch u8 = u8(32)
+    if len(pad_ch) > 0 { pch = u8(str_byte(pad_ch, 0)) }
     var k i64 = 0
     for k < diff {
-        p = p + pad_ch
+        push(mut buf, pch)
         k++
     }
+    p := bytes_to_str(buf)
     if left_align == 1 {
         return s + p
     }
@@ -817,8 +865,14 @@ func fmt_format_str(mut m Ref[GnoMachine], format str, args []Ref[GnoVal]) str {
             }
             var width i64 = 0
             for j < n && str_byte(format, j) >= 48 && str_byte(format, j) <= 57 {
-                width = width * 10 + (str_byte(format, j) - 48)
+                if width < 65536 {
+                    width = width * 10 + (str_byte(format, j) - 48)
+                }
                 j++
+            }
+            if width > 65536 { width = 65536 }
+            if width > 0 {
+                if m_charge(mut m, width) == 1 { return "" }
             }
             var has_prec i64 = 0
             var prec i64 = 0
@@ -826,9 +880,12 @@ func fmt_format_str(mut m Ref[GnoMachine], format str, args []Ref[GnoVal]) str {
                 has_prec = 1
                 j++
                 for j < n && str_byte(format, j) >= 48 && str_byte(format, j) <= 57 {
-                    prec = prec * 10 + (str_byte(format, j) - 48)
+                    if prec < 1024 {
+                        prec = prec * 10 + (str_byte(format, j) - 48)
+                    }
                     j++
                 }
+                if prec > 1024 { prec = 1024 }
             }
             if j >= n {
                 out = out + str_slice(format, i, n)
@@ -1253,7 +1310,7 @@ func eval_type_conv(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType], arg
             }
             var fv f64 = arg.fval
             if arg.kind == 1 {
-                fv = f64(arg.ival)
+                fv = val_int_to_f64(arg)
             }
             if ty.name == "float32" {
                 if arg.is_const > 0 && f64_is_inf(fv) == 0 && f64_is_nan(fv) == 0 && f64_is_inf(f64(f32(fv))) == 1 {
@@ -1404,16 +1461,14 @@ func eval_type_conv(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType], arg
                     if ut.kind == 2 || ut.kind == 4 || (ut.kind == 0 && (ut.name == "string" || is_builtin_type_name(ut.name) == 1 || map_has(pkg.types, ut.name) == 1)) {
                         var res Ref[GnoVal] = eval_type_conv(mut m, pkg, ut, arg)
                         if map_has(pkg.aliases, ty.name) == 0 {
-                            res.type_name = ty.name
-                            res.def_pkg = pkg.pkgpath
+                            res = val_retype_header(res, ty.name, pkg.pkgpath)
                         }
                         return res
                     }
                 }
             }
             var cp Ref[GnoVal] = val_copy(mut m, arg)
-            cp.type_name = ty.name
-            return cp
+            return val_retype_header(cp, ty.name, cp.def_pkg)
         }
     }
     return arg
@@ -2243,21 +2298,41 @@ func eval_call_fnval_ex(
                     m_panic(mut m, val_str("banker cannot issue coins"))
                     return val_nil()
                 }
+                if bv.is_subrealm == 1 {
+                    m_panic(mut m, val_str("BankerTypeRealmIssue not supported for sub-realm tokens"))
+                    return val_nil()
+                }
                 if len(args) >= 3 {
                     addr_s := args[0].sval
                     denom_s := args[1].sval
                     amt := args[2].ival
+                    if amt <= 0 {
+                        m_panic(mut m, val_str("issue amount must be positive"))
+                        return val_nil()
+                    }
                     if banker_valid_denom(denom_s) == 0 {
                         m_panic(mut m, val_str("invalid denom: " + denom_s))
+                        return val_nil()
+                    }
+                    if banker_denom_owned_by_realm(denom_s, bv.sval) == 0 {
+                        m_panic(mut m, val_str("banker cannot issue denom not owned by realm: " + denom_s))
                         return val_nil()
                     }
                     bk := addr_s + ":" + denom_s
                     var cur_b i64 = 0
                     if map_has(m.bank_coins, bk) == 1 { cur_b = map_get(m.bank_coins, bk) }
-                    map_set(mut m.bank_coins, bk, cur_b + amt)
+                    if cur_b > 9223372036854775807 - amt {
+                        m_panic(mut m, val_str("banker balance overflow"))
+                        return val_nil()
+                    }
                     tk := "__total__:" + denom_s
                     var cur_t i64 = 0
                     if map_has(m.bank_coins, tk) == 1 { cur_t = map_get(m.bank_coins, tk) }
+                    if cur_t > 9223372036854775807 - amt {
+                        m_panic(mut m, val_str("banker total supply overflow"))
+                        return val_nil()
+                    }
+                    map_set(mut m.bank_coins, bk, cur_b + amt)
                     map_set(mut m.bank_coins, tk, cur_t + amt)
                     push(mut m.bank_ops, "issue|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt))
                 }
@@ -2271,8 +2346,20 @@ func eval_call_fnval_ex(
                     addr_s := args[0].sval
                     denom_s := args[1].sval
                     amt := args[2].ival
+                    if amt <= 0 {
+                        m_panic(mut m, val_str("remove amount must be positive"))
+                        return val_nil()
+                    }
                     if banker_valid_denom(denom_s) == 0 {
                         m_panic(mut m, val_str("invalid denom: " + denom_s))
+                        return val_nil()
+                    }
+                    if banker_denom_owned_by_realm(denom_s, bv.sval) == 0 {
+                        m_panic(mut m, val_str("banker cannot remove denom not owned by realm: " + denom_s))
+                        return val_nil()
+                    }
+                    if len(bv.realm_addr) > 0 && addr_s != bv.realm_addr {
+                        m_panic(mut m, val_str("banker can only remove coins from realm address"))
                         return val_nil()
                     }
                     bk := addr_s + ":" + denom_s
@@ -2282,10 +2369,11 @@ func eval_call_fnval_ex(
                         m_panic(mut m, val_str("insufficient balance to remove coin"))
                         return val_nil()
                     }
-                    map_set(mut m.bank_coins, bk, cur_b - amt)
                     tk := "__total__:" + denom_s
                     var cur_t i64 = 0
                     if map_has(m.bank_coins, tk) == 1 { cur_t = map_get(m.bank_coins, tk) }
+                    if cur_t < amt { cur_t = amt }
+                    map_set(mut m.bank_coins, bk, cur_b - amt)
                     map_set(mut m.bank_coins, tk, cur_t - amt)
                     push(mut m.bank_ops, "remove|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt))
                 }
@@ -2298,6 +2386,18 @@ func eval_call_fnval_ex(
                 if len(args) >= 3 {
                     from_s := args[0].sval
                     to_s := args[1].sval
+                    // Strictly bind `from_s` to the banker's authority (prevents cross-account theft!)
+                    if bv.ival == 1 {
+                        if len(m.origin_addr) > 0 && from_s != m.origin_addr {
+                            m_panic(mut m, val_str("OriginSend banker can only spend from origin caller"))
+                            return val_nil()
+                        }
+                    } else if bv.ival == 2 || bv.ival == 3 {
+                        if len(bv.realm_addr) > 0 && from_s != bv.realm_addr {
+                            m_panic(mut m, val_str("RealmSend banker cannot spend from unauthorized address: " + from_s))
+                            return val_nil()
+                        }
+                    }
                     cv := args[2]
                     if cv.kind == 5 && cv.arr_cell >= 0 {
                         arr := heap_get(m, cv.arr_cell)
@@ -2319,6 +2419,15 @@ func eval_call_fnval_ex(
                                 return val_nil()
                             }
                             if a_v > 0 {
+                                if bv.ival == 1 && m.allow_testing == 0 {
+                                    var orem i64 = 0
+                                    if map_has(m.origin_send_rem, d_s) == 1 { orem = map_get(m.origin_send_rem, d_s) }
+                                    if orem < a_v {
+                                        m_panic(mut m, val_str("OriginSend exceeds coins sent with transaction"))
+                                        return val_nil()
+                                    }
+                                    map_set(mut m.origin_send_rem, d_s, orem - a_v)
+                                }
                                 fk := from_s + ":" + d_s
                                 var fb i64 = 0
                                 if map_has(m.bank_coins, fk) == 1 { fb = map_get(m.bank_coins, fk) }
@@ -2326,10 +2435,14 @@ func eval_call_fnval_ex(
                                     m_panic(mut m, val_str("insufficient coins in banker.SendCoins"))
                                     return val_nil()
                                 }
-                                map_set(mut m.bank_coins, fk, fb - a_v)
                                 tk := to_s + ":" + d_s
                                 var tb i64 = 0
                                 if map_has(m.bank_coins, tk) == 1 { tb = map_get(m.bank_coins, tk) }
+                                if tb > 9223372036854775807 - a_v {
+                                    m_panic(mut m, val_str("recipient balance overflow in banker.SendCoins"))
+                                    return val_nil()
+                                }
+                                map_set(mut m.bank_coins, fk, fb - a_v)
                                 map_set(mut m.bank_coins, tk, tb + a_v)
                                 push(mut m.bank_ops, "send|" + from_s + "|" + to_s + "|" + d_s + "|" + i64_to_str(a_v))
                             }
@@ -2467,8 +2580,7 @@ func eval_call_fnval_ex(
     if len(fv.type_name) > 12 && str_slice(fv.type_name, 0, 12) == "time_method:" {
         tmn := str_slice(fv.type_name, 12, len(fv.type_name))
         if fv.bound_recv >= 0 {
-            tv := heap_get(m, fv.bound_recv)
-            return eval_time_method(mut m, tv, tmn, args)
+            return eval_time_method(mut m, fv.bound_recv, tmn, args)
         }
         return val_nil()
     }
@@ -3171,6 +3283,10 @@ func eval_call_fnval_ex(
 
 func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, args []Ref[GnoVal]) (Ref[GnoVal], i64) {
     if pkg_alias == "testing" {
+        if m.allow_testing == 0 {
+            m_panic(mut m, val_str("testing package is disabled on-chain"))
+            return val_nil(), 1
+        }
         if fn_name == "AllocsPerRun2" && len(args) >= 2 && args[1].kind == 9 {
             var runs i64 = args[0].ival
             if runs < 1 { runs = 1 }
@@ -3274,13 +3390,32 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                     m_panic(mut m, val_str("banker can only be instantiated for the current realm"))
                     return val_nil(), 1
                 }
+                if args[1].is_subrealm == 1 {
+                    if bt == 3 {
+                        m_panic(mut m, val_str("BankerTypeRealmIssue not supported for sub-realm tokens"))
+                        return val_nil(), 1
+                    }
+                    if bt == 1 {
+                        m_panic(mut m, val_str("BankerTypeOriginSend not supported for sub-realm tokens"))
+                        return val_nil(), 1
+                    }
+                }
             }
             var bv Ref[GnoVal] = make_val(6, "banker.Banker")
             bv.ival = bt
             if len(args) >= 2 && args[1].kind == 12 {
                 bv.sval = args[1].sval
+                bv.is_subrealm = args[1].is_subrealm
+                if len(args[1].realm_addr) > 0 {
+                    bv.realm_addr = args[1].realm_addr
+                } else if len(args[1].sval) > 0 {
+                    bv.realm_addr = derive_pkg_bech32_addr(args[1].sval)
+                }
             } else {
                 bv.sval = m.cur_realm
+                if len(m.cur_realm) > 0 {
+                    bv.realm_addr = derive_pkg_bech32_addr(m.cur_realm)
+                }
             }
             if bt == 1 {
                 bv.is_pinned = 1
@@ -3856,14 +3991,34 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             return val_str(trim_ws(args[0].sval)), 1
         }
         if fn_name == "Repeat" && len(args) >= 2 {
-            var out str = ""
+            s_in := args[0].sval
             var cnt i64 = args[1].ival
+            if cnt < 0 {
+                m_panic(mut m, val_str("strings: negative Repeat count"))
+                return val_nil(), 1
+            }
+            if cnt == 0 || len(s_in) == 0 {
+                return val_str(""), 1
+            }
+            if cnt > 1048576 || (len(s_in) > 0 && cnt > 1048576 / len(s_in)) {
+                m_panic(mut m, val_str("strings: Repeat output exceeds 1 MiB limit"))
+                return val_nil(), 1
+            }
+            total_b := cnt * len(s_in)
+            if m_charge(mut m, total_b) == 1 {
+                return val_nil(), 1
+            }
+            var rbuf []u8 = make([]u8, 0)
             var k i64 = 0
             for k < cnt {
-                out = out + args[0].sval
+                var si i64 = 0
+                for si < len(s_in) {
+                    push(mut rbuf, u8(str_byte(s_in, si)))
+                    si++
+                }
                 k++
             }
-            return val_str(out), 1
+            return val_str(bytes_to_str(rbuf)), 1
         }
         if (fn_name == "Split" || fn_name == "SplitN") && len(args) >= 2 {
             s := args[0].sval
@@ -4154,11 +4309,18 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             var ov i64 = 0
             var prod i64 = 0
             if a != 0 && b != 0 {
-                if (a == -1 && b == (-9223372036854775807 - 1)) || (b == -1 && a == (-9223372036854775807 - 1)) {
+                max_i64 := 9223372036854775807
+                min_i64 := -9223372036854775807 - 1
+                if (a == -1 && b == min_i64) || (b == -1 && a == min_i64) {
                     ov = 1
+                } else if a > 0 && b > 0 {
+                    if a > max_i64 / b { ov = 1 } else { prod = a * b }
+                } else if a < 0 && b < 0 {
+                    if a < max_i64 / b { ov = 1 } else { prod = a * b }
+                } else if a > 0 && b < 0 {
+                    if b < min_i64 / a { ov = 1 } else { prod = a * b }
                 } else {
-                    prod = a * b
-                    if prod / b != a { ov = 1 }
+                    if a < min_i64 / b { ov = 1 } else { prod = a * b }
                 }
             }
             var rty str = "int"
@@ -4198,7 +4360,70 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             return val_int(cnt, "int"), 1
         }
         if fn_name == "ValidString" && len(args) >= 1 {
-            return val_bool(1), 1
+            sv := args[0].sval
+            var ui i64 = 0
+            var ok_u i64 = 1
+            for ui < len(sv) {
+                b0 := str_byte(sv, ui)
+                if b0 < 128 {
+                    ui = ui + 1
+                } else if (b0 & 224) == 192 {
+                    if ui + 1 >= len(sv) {
+                        ok_u = 0
+                        break
+                    }
+                    b1 := str_byte(sv, ui + 1)
+                    if (b1 & 192) != 128 {
+                        ok_u = 0
+                        break
+                    }
+                    cp := ((b0 & 31) << 6) | (b1 & 63)
+                    if cp < 128 {
+                        ok_u = 0
+                        break
+                    }
+                    ui = ui + 2
+                } else if (b0 & 240) == 224 {
+                    if ui + 2 >= len(sv) {
+                        ok_u = 0
+                        break
+                    }
+                    b1 := str_byte(sv, ui + 1)
+                    b2 := str_byte(sv, ui + 2)
+                    if (b1 & 192) != 128 || (b2 & 192) != 128 {
+                        ok_u = 0
+                        break
+                    }
+                    cp := ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+                    if cp < 2048 || (cp >= 55296 && cp <= 57343) {
+                        ok_u = 0
+                        break
+                    }
+                    ui = ui + 3
+                } else if (b0 & 248) == 240 {
+                    if ui + 3 >= len(sv) {
+                        ok_u = 0
+                        break
+                    }
+                    b1 := str_byte(sv, ui + 1)
+                    b2 := str_byte(sv, ui + 2)
+                    b3 := str_byte(sv, ui + 3)
+                    if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128 {
+                        ok_u = 0
+                        break
+                    }
+                    cp := ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+                    if cp < 65536 || cp > 1114111 {
+                        ok_u = 0
+                        break
+                    }
+                    ui = ui + 4
+                } else {
+                    ok_u = 0
+                    break
+                }
+            }
+            return val_bool(ok_u), 1
         }
     }
     if pkg_alias == "hex" {
@@ -4659,18 +4884,23 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
     }
     if pkg_alias == "sort" {
         if fn_name == "Strings" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 {
-            sv := args[0]
+            var sv Ref[GnoVal] = args[0]
             arr := heap_get(m, sv.arr_cell)
+            if check_val_write_guard(mut m, mut sv, "sort.Strings") == 1 {
+                return val_nil(), 1
+            }
             var i i64 = 1
             for i < sv.length {
                 key_c := arr.elems[sv.offset + i]
                 key_s := heap_get(m, key_c).sval
                 var j i64 = i - 1
                 for j >= 0 {
+                    if m_charge(mut m, 5) == 1 { return val_nil(), 1 }
                     cur_c := arr.elems[sv.offset + j]
                     cur_s := heap_get(m, cur_c).sval
                     if str_cmp(cur_s, key_s) > 0 {
                         var dst_c i64 = arr.elems[sv.offset + j + 1]
+                        if check_write_guard(mut m, dst_c, sv.arr_cell, "sort.Strings") == 1 { return val_nil(), 1 }
                         var dv Ref[GnoVal] = heap_get(m, dst_c)
                         dv.sval = cur_s
                         j--
@@ -4679,6 +4909,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                     }
                 }
                 var ins_c i64 = arr.elems[sv.offset + j + 1]
+                if check_write_guard(mut m, ins_c, sv.arr_cell, "sort.Strings") == 1 { return val_nil(), 1 }
                 var iv Ref[GnoVal] = heap_get(m, ins_c)
                 iv.sval = key_s
                 i++
@@ -4686,18 +4917,23 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             return val_nil(), 1
         }
         if fn_name == "Ints" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 {
-            sv := args[0]
+            var sv Ref[GnoVal] = args[0]
             arr := heap_get(m, sv.arr_cell)
+            if check_val_write_guard(mut m, mut sv, "sort.Ints") == 1 {
+                return val_nil(), 1
+            }
             var i i64 = 1
             for i < sv.length {
                 key_c := arr.elems[sv.offset + i]
                 key_v := heap_get(m, key_c).ival
                 var j i64 = i - 1
                 for j >= 0 {
+                    if m_charge(mut m, 5) == 1 { return val_nil(), 1 }
                     cur_c := arr.elems[sv.offset + j]
                     cur_v := heap_get(m, cur_c).ival
                     if cur_v > key_v {
                         var dst_c i64 = arr.elems[sv.offset + j + 1]
+                        if check_write_guard(mut m, dst_c, sv.arr_cell, "sort.Ints") == 1 { return val_nil(), 1 }
                         var dv Ref[GnoVal] = heap_get(m, dst_c)
                         dv.ival = cur_v
                         j--
@@ -4706,6 +4942,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                     }
                 }
                 var ins_c i64 = arr.elems[sv.offset + j + 1]
+                if check_write_guard(mut m, ins_c, sv.arr_cell, "sort.Ints") == 1 { return val_nil(), 1 }
                 var iv Ref[GnoVal] = heap_get(m, ins_c)
                 iv.ival = key_v
                 i++
@@ -5093,7 +5330,7 @@ func eval_comp_lit(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVal
                             av.iface_slot = 1
                             if av.kind == 7 { av.elem_type = "iface" }
                         } else if oldf.kind == 11 && av.kind == 1 {
-                            av = val_float(f64(av.ival), oldf.type_name)
+                            av = val_float(val_int_to_f64(av), oldf.type_name)
                             if len(oldf.def_pkg) > 0 { av.def_pkg = oldf.def_pkg }
                         } else if av.kind == oldf.kind && (oldf.kind == 1 || oldf.kind == 2 || oldf.kind == 3 || oldf.kind == 4 || oldf.kind == 5 || oldf.kind == 6 || oldf.kind == 8 || oldf.kind == 9 || oldf.kind == 11) && len(oldf.type_name) > 0 {
                             if av.kind == 1 { av.ival = apply_int_clamp(av.ival, oldf.type_name) }
@@ -5115,7 +5352,7 @@ func eval_comp_lit(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVal
                             av.iface_slot = 1
                             if av.kind == 7 { av.elem_type = "iface" }
                         } else if oldf.kind == 11 && av.kind == 1 {
-                            av = val_float(f64(av.ival), oldf.type_name)
+                            av = val_float(val_int_to_f64(av), oldf.type_name)
                             if len(oldf.def_pkg) > 0 { av.def_pkg = oldf.def_pkg }
                         } else if av.kind == oldf.kind && (oldf.kind == 1 || oldf.kind == 2 || oldf.kind == 3 || oldf.kind == 4 || oldf.kind == 5 || oldf.kind == 6 || oldf.kind == 8 || oldf.kind == 9 || oldf.kind == 11) && len(oldf.type_name) > 0 {
                             if av.kind == 1 { av.ival = apply_int_clamp(av.ival, oldf.type_name) }
@@ -5330,7 +5567,7 @@ func banker_valid_denom(d str) i64 {
         return 0
     }
     b0 := str_byte(d, 0)
-    if !(b0 >= 'a' && b0 <= 'z') {
+    if !((b0 >= 'a' && b0 <= 'z') || b0 == '/') {
         return 0
     }
     var i i64 = 1
@@ -5344,6 +5581,21 @@ func banker_valid_denom(d str) i64 {
             return 0
         }
         i++
+    }
+    return 1
+}
+
+// Enforces Gno user-denom ownership: realm `realm_pkg` may ONLY issue/remove `/<realm_pkg>:<subdenom>` (NEVER "ugnot"!).
+func banker_denom_owned_by_realm(denom_s str, realm_pkg str) i64 {
+    if len(realm_pkg) == 0 {
+        return 0
+    }
+    prefix := "/" + realm_pkg + ":"
+    if len(denom_s) <= len(prefix) {
+        return 0
+    }
+    if str_slice(denom_s, 0, len(prefix)) != prefix {
+        return 0
     }
     return 1
 }
@@ -6257,9 +6509,9 @@ func eval_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVal] {
         }
         if lv.kind == 11 || rv.kind == 11 {
             var lf f64 = lv.fval
-            if lv.kind == 1 { lf = f64(lv.ival) }
+            if lv.kind == 1 { lf = val_int_to_f64(lv) }
             var rf f64 = rv.fval
-            if rv.kind == 1 { rf = f64(rv.ival) }
+            if rv.kind == 1 { rf = val_int_to_f64(rv) }
             var ft str = "float64"
             if lv.type_name == "float32" || rv.type_name == "float32" { ft = "float32" }
             switch e.op {
@@ -8338,7 +8590,7 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
                                 vv.def_pkg = old.def_pkg
                             }
                             if old.kind == 11 && vv.kind == 1 {
-                                vv = val_float(f64(vv.ival), old.type_name)
+                                vv = val_float(val_int_to_f64(vv), old.type_name)
                                 vv.def_pkg = old.def_pkg
                             }
                             if old.kind == vv.kind && (old.kind == 5 || old.kind == 8 || old.kind == 4 || old.kind == 6 || old.kind == 9 || old.kind == 3 || old.kind == 2) && len(old.type_name) > 0 && old.type_name != "nil" && gno_is_iface_tn(pkg, old.type_name) == 0 {
@@ -8351,7 +8603,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
                             dst_glob = 1
                         }
                         if dst_glob == 1 {
-                            if attach_to_global_storage(mut m, vv, 0) == 1 {
+                            m.tmp_attach_val = vv
+                            if attach_to_global_storage(mut m, 0) == 1 {
                                 return 0
                             }
                         }
@@ -9249,9 +9502,32 @@ func val_retype_header(v Ref[GnoVal], new_tn str, new_def_pkg str) Ref[GnoVal] {
         fv.def_pkg = new_def_pkg
         return fv
     }
-    var vr Ref[GnoVal] = v
-    vr.type_name = new_tn
+    var vr Ref[GnoVal] = make_val(v.kind, new_tn)
     vr.def_pkg = new_def_pkg
+    vr.ival = v.ival
+    vr.fval = v.fval
+    vr.sval = v.sval
+    vr.is_const = v.is_const
+    vr.target_cell = v.target_cell
+    vr.arr_cell = v.arr_cell
+    vr.offset = v.offset
+    vr.length = v.length
+    vr.capacity = v.capacity
+    vr.elem_type = v.elem_type
+    vr.key_type = v.key_type
+    vr.elems = v.elems
+    vr.field_names = v.field_names
+    vr.field_cells = v.field_cells
+    vr.map_keys = v.map_keys
+    vr.map_entries = v.map_entries
+    vr.map_key_cells = v.map_key_cells
+    vr.owner_pkg = v.owner_pkg
+    vr.alloc_gen = v.alloc_gen
+    vr.is_readonly = v.is_readonly
+    vr.is_global = v.is_global
+    vr.ro_tainted = v.ro_tainted
+    vr.ro_written_pkg = v.ro_written_pkg
+    vr.crossing_stamp = v.crossing_stamp
     return vr
 }
 
@@ -9827,7 +10103,7 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
                         vv = val_int(apply_int_clamp(vv.ival, tcn), tcn)
                     } else if vd.ty.kind == 0 && (tcn == "float32" || tcn == "float64") && (vv.kind == 1 || vv.kind == 11) {
                         var fv f64 = vv.fval
-                        if vv.kind == 1 { fv = f64(vv.ival) }
+                        if vv.kind == 1 { fv = val_int_to_f64(vv) }
                         if tcn == "float32" { fv = f64(f32(fv)) }
                         vv = val_float(fv, tcn)
                     } else if len(tcn) > 0 && tcn != "any" && tcn != "nil" && gno_is_iface_tn(pkg, tcn) == 0 && (vv.kind == 1 || vv.kind == 2 || vv.kind == 3 || vv.kind == 4 || vv.kind == 5 || vv.kind == 6 || vv.kind == 8 || vv.kind == 9) {

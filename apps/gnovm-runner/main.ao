@@ -54,6 +54,10 @@ func load_import_recursive(ws Dir, ext_root Dir, mut m Ref[GnoMachine], parent_p
     if is_stdlib_import(ipath) == 1 {
         return ""
     }
+    // Reject path traversal (`..` or leading `/`) in import paths
+    if len(ipath) == 0 || str_byte(ipath, 0) == 47 || str_find(ipath, "..") >= 0 {
+        return "invalid import path (path traversal rejected): " + ipath
+    }
     // Check active recursion stack for true import cycle!
     var si i64 = 0
     for si < len(stack) {

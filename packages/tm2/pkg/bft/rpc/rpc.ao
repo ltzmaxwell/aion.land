@@ -358,11 +358,49 @@ func rpc_err(id str, code i64, msg str) RPCResponse {
     }
 }
 
-func rpc_response_to_json(resp RPCResponse) str {
-    if resp.has_error {
-        return "{\"jsonrpc\":\"2.0\",\"id\":\"" + resp.id + "\",\"error\":{\"code\":" + i64_to_str(resp.err_code) + ",\"message\":\"" + resp.err_message + "\"}}"
+func rpc_json_escape(s str) str {
+    var out []u8 = make([]u8, 0)
+    hex_chars := "0123456789abcdef"
+    var i i64 = 0
+    n := len(s)
+    for i < n {
+        b := str_byte(s, i)
+        if b == 34 { // '"'
+            push(mut out, u8(92))
+            push(mut out, u8(34))
+        } else if b == 92 { // '\\'
+            push(mut out, u8(92))
+            push(mut out, u8(92))
+        } else if b == 10 { // '\n'
+            push(mut out, u8(92))
+            push(mut out, u8(110))
+        } else if b == 13 { // '\r'
+            push(mut out, u8(92))
+            push(mut out, u8(114))
+        } else if b == 9 { // '\t'
+            push(mut out, u8(92))
+            push(mut out, u8(116))
+        } else if b < 32 {
+            push(mut out, u8(92))
+            push(mut out, u8(117))
+            push(mut out, u8(48))
+            push(mut out, u8(48))
+            push(mut out, u8(str_byte(hex_chars, (b >> 4) & 15)))
+            push(mut out, u8(str_byte(hex_chars, b & 15)))
+        } else {
+            push(mut out, u8(b))
+        }
+        i++
     }
-    return "{\"jsonrpc\":\"2.0\",\"id\":\"" + resp.id + "\",\"result\":" + resp.result_json + "}"
+    return bytes_to_str(out)
+}
+
+func rpc_response_to_json(resp RPCResponse) str {
+    eid := rpc_json_escape(resp.id)
+    if resp.has_error {
+        return "{\"jsonrpc\":\"2.0\",\"id\":\"" + eid + "\",\"error\":{\"code\":" + i64_to_str(resp.err_code) + ",\"message\":\"" + rpc_json_escape(resp.err_message) + "\"}}"
+    }
+    return "{\"jsonrpc\":\"2.0\",\"id\":\"" + eid + "\",\"result\":" + resp.result_json + "}"
 }
 
 // =========================================================================
@@ -545,10 +583,14 @@ func rpc_broadcast_tx_sync(mut env Ref[Environment], id str, tx_bytes []u8) RPCR
         return rpc_err(id, JSONRPC_ERR_INVALID_PARAMS, "tx exceeds max RPC body size")
     }
     var app Ref[BaseApp] = env.app
+    var prev_check_cms Ref[CacheMultiStore] = nil
+    if !is_nil(app.check_cms) {
+        prev_check_cms = store.cms_clone(app.check_cms)
+    }
     cres := sdk.baseapp_check_tx(mut app, RequestCheckTx{tx: tx_bytes, check_typ: 0})
     tx_h := tmhash.sum_hex(tx_bytes)
     if cres.base.code != 0 {
-        js := "{\"code\":" + i64_to_str(cres.base.code) + ",\"log\":\"" + cres.base.log + "\",\"hash\":\"" + tx_h + "\"}"
+        js := "{\"code\":" + i64_to_str(cres.base.code) + ",\"log\":\"" + rpc_json_escape(cres.base.log) + "\",\"hash\":\"" + tx_h + "\"}"
         var r RPCResponse = rpc_ok(id, js)
         r.code = cres.base.code
         r.tx_hash_hex = tx_h
@@ -557,6 +599,8 @@ func rpc_broadcast_tx_sync(mut env Ref[Environment], id str, tx_bytes []u8) RPCR
     var mp Ref[CListMempool] = env.mempool
     merr := mempool.mp_check_tx(mut mp, tx_bytes, cres.gas_wanted)
     if merr != "" {
+        // Restore check_cms so mempool rejection never advances sender sequence (prevents sequence lockout DoS)
+        app.check_cms = prev_check_cms
         return rpc_err(id, JSONRPC_ERR_INTERNAL, "mempool rejected tx: " + merr)
     }
     js := "{\"code\":0,\"log\":\"\",\"hash\":\"" + tx_h + "\"}"
@@ -685,7 +729,7 @@ func rpc_tx_search(env Ref[Environment], id str, query str, page_in i64, per_pag
         if idx > start {
             txs_js = txs_js + ","
         }
-        txs_js = txs_js + "{\"hash\":\"" + e.tx_hash_hex + "\",\"height\":" + i64_to_str(e.height) + ",\"index\":" + i64_to_str(e.index) + ",\"tx_result\":{\"code\":" + i64_to_str(e.result.base.code) + ",\"gas_used\":" + i64_to_str(e.result.gas_used) + ",\"log\":\"" + e.result.base.log + "\"}}"
+        txs_js = txs_js + "{\"hash\":\"" + e.tx_hash_hex + "\",\"height\":" + i64_to_str(e.height) + ",\"index\":" + i64_to_str(e.index) + ",\"tx_result\":{\"code\":" + i64_to_str(e.result.base.code) + ",\"gas_used\":" + i64_to_str(e.result.gas_used) + ",\"log\":\"" + rpc_json_escape(e.result.base.log) + "\"}}"
         idx++
     }
     txs_js = txs_js + "]"

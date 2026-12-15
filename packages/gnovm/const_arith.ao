@@ -1123,11 +1123,17 @@ func br_sub(a Ref[GnoBigRat], b Ref[GnoBigRat]) Ref[GnoBigRat] {
 
 func br_mul(a Ref[GnoBigRat], b Ref[GnoBigRat]) Ref[GnoBigRat] {
     if a.num.sign == 0 || b.num.sign == 0 { return br_zero() }
+    if len(a.num.limbs) + len(b.num.limbs) > 128 || len(a.den.limbs) + len(b.den.limbs) > 128 {
+        return br_zero()
+    }
     return br_make_exp10(bi_mul(a.num, b.num), bi_mul(a.den, b.den), a.exp10 + b.exp10)
 }
 
 func br_div(a Ref[GnoBigRat], b Ref[GnoBigRat]) Ref[GnoBigRat] {
     if a.num.sign == 0 || b.num.sign == 0 { return br_zero() }
+    if len(a.num.limbs) + len(b.den.limbs) > 128 || len(a.den.limbs) + len(b.num.limbs) > 128 {
+        return br_zero()
+    }
     return br_make_exp10(bi_mul(a.num, b.den), bi_mul(a.den, b.num), a.exp10 - b.exp10)
 }
 
@@ -1450,7 +1456,12 @@ func eval_const_exact(
         }
         // String ops
         if lv.kind == 3 && rv.kind == 3 {
-            if e.op == "+" { return cval_str(lv.sval + rv.sval) }
+            if e.op == "+" {
+                if len(lv.sval) + len(rv.sval) > 1048576 {
+                    return cval_err("CodeConstOverflow", "constant string exceeds 1 MiB limit")
+                }
+                return cval_str(lv.sval + rv.sval)
+            }
             cmp_s := str_cmp(lv.sval, rv.sval)
             switch e.op {
             case "==": if cmp_s == 0 { return cval_bool(1) } else { return cval_bool(0) }

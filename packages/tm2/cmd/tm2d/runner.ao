@@ -395,7 +395,10 @@ func run_live_daemon(mut d Ref[LiveDaemon], stop_ch Chan[i64]) str {
             }
         }
 
-        _ = netnode.daemon_step_consensus_and_sync(mut d, now)
+        step_rc := netnode.daemon_step_consensus_and_sync(mut d, now)
+        if step_rc < 0 {
+            break
+        }
     }
 
     _ = chan_try_send(rpc_stop, 1)

@@ -150,10 +150,10 @@ func block_id_is_zero(bid BlockID) bool {
 }
 
 func block_id_is_complete(bid BlockID) bool {
-    return len(bid.hash) > 0 &&
+    return len(bid.hash) == 32 &&
         bid.parts_header.total > 0 &&
         bid.parts_header.total <= MAX_BLOCK_PARTS_COUNT &&
-        len(bid.parts_header.hash) > 0
+        len(bid.parts_header.hash) == 32
 }
 
 func block_id_valid(bid BlockID) bool {
@@ -711,6 +711,9 @@ func verify_commit(vs Ref[ValidatorSet], chain_id str, bid BlockID, height i64, 
     if height < 1 {
         return "invalid commit height"
     }
+    if block_id_is_zero(bid) || !block_id_is_complete(bid) {
+        return "invalid or zero target block_id in commit"
+    }
     n_vals := len(vs.validators)
     if len(commit.precommits) != n_vals || len(commit.has_vote) != n_vals {
         return "commit precommits length mismatch with validator set"
@@ -922,6 +925,10 @@ func vote_set_add_vote(mut vset Ref[VoteSet], v Vote) (bool, bool, str) {
         var bkeys_c []str = vset.by_block_keys
         var bvals_c []BlockVotes = vset.by_block_vals
         if bidx_c < 0 {
+            // Bound distinct equivocating BlockID buckets to prevent OOM DoS from a Byzantine validator
+            if len(bkeys_c) >= 64 {
+                return false, true, "conflicting vote (equivocation detected; block-vote table cap reached)"
+            }
             push(mut bkeys_c, bkey_c)
             push(mut bvals_c, new_block_votes(v.block_id, n_vals))
             bidx_c = len(bvals_c) - 1

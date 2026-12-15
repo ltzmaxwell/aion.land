@@ -492,6 +492,11 @@ func compute_masters_from_seed(seed []u8) ([]u8, []u8, str) {
         ch[i] = mac[32 + i]
         i++
     }
+    // Enforce BIP-32 invariant: 1 <= I_L < secp256k1 order n
+    _, pkerr := crypto.secp256k1_privkey_pubkey(priv)
+    if pkerr != "" {
+        return make([]u8, 0), make([]u8, 0), "invalid BIP-32 master secret key (out of [1, n-1])"
+    }
     return priv, ch, ""
 }
 

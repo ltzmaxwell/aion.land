@@ -207,6 +207,49 @@ func cache_kv_delete(mut c Ref[CacheKVStore], key []u8) {
     }
 }
 
+func str_gt(a str, b str) bool {
+    na := len(a)
+    nb := len(b)
+    var m i64 = na
+    if nb < m { m = nb }
+    var i i64 = 0
+    for i < m {
+        ba := str_byte(a, i)
+        bb := str_byte(b, i)
+        if ba != bb {
+            return ba > bb
+        }
+        i++
+    }
+    return na > nb
+}
+
+func sort_str_keys(keys []str) []str {
+    n := len(keys)
+    var out []str = make([]str, 0)
+    var i i64 = 0
+    for i < n {
+        push(mut out, keys[i])
+        i++
+    }
+    var gap i64 = n / 2
+    for gap > 0 {
+        var j i64 = gap
+        for j < n {
+            tmp := out[j]
+            var k i64 = j
+            for k >= gap && str_gt(out[k - gap], tmp) {
+                out[k] = out[k - gap]
+                k = k - gap
+            }
+            out[k] = tmp
+            j++
+        }
+        gap = gap / 2
+    }
+    return out
+}
+
 // Atomically flushes staged deletes & sets in deterministic sorted order into parent store.
 func cache_kv_write(mut c Ref[CacheKVStore]) {
     if is_nil(c) {
@@ -214,13 +257,13 @@ func cache_kv_write(mut c Ref[CacheKVStore]) {
     }
     if !is_nil(c.cache_parent) {
         var cp Ref[CacheKVStore] = c.cache_parent
-        dkeys := map_keys(c.deleted)
+        dkeys := sort_str_keys(map_keys(c.deleted))
         var i i64 = 0
         for i < len(dkeys) {
             cache_kv_delete(mut cp, str_to_bytes(dkeys[i]))
             i++
         }
-        wkeys := map_keys(c.dirty)
+        wkeys := sort_str_keys(map_keys(c.dirty))
         i = 0
         for i < len(wkeys) {
             k := wkeys[i]
@@ -234,13 +277,13 @@ func cache_kv_write(mut c Ref[CacheKVStore]) {
     }
     if c.kind == STORE_KIND_PLAIN && !is_nil(c.plain_parent) {
         var pdb Ref[MemDB] = c.plain_parent
-        dkeys := map_keys(c.deleted)
+        dkeys := sort_str_keys(map_keys(c.deleted))
         var i i64 = 0
         for i < len(dkeys) {
             db.memdb_delete(mut pdb, str_to_bytes(dkeys[i]))
             i++
         }
-        wkeys := map_keys(c.dirty)
+        wkeys := sort_str_keys(map_keys(c.dirty))
         i = 0
         for i < len(wkeys) {
             k := wkeys[i]
@@ -254,13 +297,13 @@ func cache_kv_write(mut c Ref[CacheKVStore]) {
     }
     if c.kind == STORE_KIND_BPTREE && !is_nil(c.bp_parent) {
         var bpp Ref[BPTree] = c.bp_parent
-        dkeys := map_keys(c.deleted)
+        dkeys := sort_str_keys(map_keys(c.deleted))
         var i i64 = 0
         for i < len(dkeys) {
             _, _ = bptree.bp_remove(mut bpp, str_to_bytes(dkeys[i]))
             i++
         }
-        wkeys := map_keys(c.dirty)
+        wkeys := sort_str_keys(map_keys(c.dirty))
         i = 0
         for i < len(wkeys) {
             k := wkeys[i]
@@ -274,13 +317,13 @@ func cache_kv_write(mut c Ref[CacheKVStore]) {
     }
     if !is_nil(c.parent) {
         var parent Ref[Tree] = c.parent
-        dkeys := map_keys(c.deleted)
+        dkeys := sort_str_keys(map_keys(c.deleted))
         var i i64 = 0
         for i < len(dkeys) {
             _, _ = iavl.tree_remove(mut parent, str_to_bytes(dkeys[i]))
             i++
         }
-        wkeys := map_keys(c.dirty)
+        wkeys := sort_str_keys(map_keys(c.dirty))
         i = 0
         for i < len(wkeys) {
             k := wkeys[i]
@@ -507,6 +550,9 @@ func rms_rollback(mut rms Ref[RootMultiStore]) {
         if ns.kind == STORE_KIND_BPTREE && !is_nil(ns.bp_tree) {
             var bpt Ref[BPTree] = ns.bp_tree
             bptree.bp_rollback(mut bpt)
+        } else if ns.kind == STORE_KIND_IAVL && !is_nil(ns.tree) {
+            var tr Ref[Tree] = ns.tree
+            iavl.tree_rollback(mut tr)
         }
         i++
     }

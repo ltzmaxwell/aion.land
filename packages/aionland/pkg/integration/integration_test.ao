@@ -70,13 +70,13 @@ func test_full_aionland_vertical_slice_e2e() {
     vm.vm_set_inert_mode(mut vmk, true, gov_rec.address)
     var ifiles []MemFile = make([]MemFile, 0)
     push(mut ifiles, MemFile{name: "dao.gno", body: "package dao\nfunc Render(p string) string { return \"# GovDAO Active\" }\n"})
-    _, e_in := gnoclient.client_add_package(mut cli_a, cfg, MemPackage{name: "dao", path: "gno.land/r/gov/dao", files: ifiles}, make([]Coin, 0), vm.ugnot_coins(5000000))
+    _, e_in := gnoclient.client_add_package(mut cli_a, cfg, MemPackage{name: "dao", path: "gno.land/r/demo/dao", files: ifiles}, make([]Coin, 0), vm.ugnot_coins(5000000))
     assert(e_in == "")
 
     inert_list, e_il := gnoclient.client_qinertpaths(mut cli_a, "")
-    assert(e_il == "" && inert_list == "gno.land/r/gov/dao")
+    assert(e_il == "" && inert_list == "gno.land/r/demo/dao")
 
-    _, e_en := gnoclient.client_enable_package(mut cli_g, cfg, "gno.land/r/gov/dao", "")
+    _, e_en := gnoclient.client_enable_package(mut cli_g, cfg, "gno.land/r/demo/dao", "")
     assert(e_en == "")
 
     // 6. Verify full GnoWeb HTTP portal over live chain state!
@@ -84,7 +84,7 @@ func test_full_aionland_vertical_slice_e2e() {
     resp_board := gnoweb.gnoweb_handle(mut web, "GET", "/r/demo/boards", "text/html")
     assert(resp_board.status == 200 && str_find(resp_board.body, "<li>Genesis Launch</li>") > 0)
 
-    resp_dao_md := gnoweb.gnoweb_handle(mut web, "GET", "/r/gov/dao", "text/markdown")
+    resp_dao_md := gnoweb.gnoweb_handle(mut web, "GET", "/r/demo/dao", "text/markdown")
     assert(resp_dao_md.status == 200 && resp_dao_md.body == "# GovDAO Active")
 
     resp_src := gnoweb.gnoweb_handle(mut web, "GET", "/r/demo/boards$source", "text/html")

@@ -228,11 +228,26 @@ func bc_sort_strs(xs []str) []str {
     return out
 }
 
-func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
+func bc_encode_cell_memo(m Ref[GnoMachine], cid i64, mut memo Map[i64, str], mut visiting Map[i64, i64], depth i64) str {
+    if cid < 0 { return "nil" }
+    if map_has(memo, cid) == 1 {
+        return map_get(memo, cid)
+    }
+    if map_has(visiting, cid) == 1 {
+        return "<cycle#" + i64_to_str(cid) + ">"
+    }
+    map_set(mut visiting, cid, 1)
+    enc := bc_encode_val_memo(m, heap_get(m, cid), mut memo, mut visiting, depth)
+    map_del(mut visiting, cid)
+    map_set(mut memo, cid, enc)
+    return enc
+}
+
+func bc_encode_val_memo(m Ref[GnoMachine], v Ref[GnoVal], mut memo Map[i64, str], mut visiting Map[i64, i64], depth i64) str {
     if is_nil(v) || v.kind == 0 {
         return "nil"
     }
-    if depth > 16 {
+    if depth > 64 {
         return "<depth>"
     }
     switch v.kind {
@@ -250,7 +265,7 @@ func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
         var i i64 = 0
         for i < len(v.elems) {
             if i > 0 { s = s + "," }
-            s = s + bc_encode_val(m, heap_get(m, v.elems[i]), depth + 1)
+            s = s + bc_encode_cell_memo(m, v.elems[i], mut memo, mut visiting, depth + 1)
             i++
         }
         return s + " }"
@@ -265,7 +280,7 @@ func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
             if i > 0 { s = s + "," }
             idx := v.offset + i
             if idx >= 0 && idx < len(arr.elems) {
-                s = s + bc_encode_val(m, heap_get(m, arr.elems[idx]), depth + 1)
+                s = s + bc_encode_cell_memo(m, arr.elems[idx], mut memo, mut visiting, depth + 1)
             } else {
                 s = s + "nil"
             }
@@ -279,7 +294,7 @@ func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
             if i > 0 { s = s + "," }
             fnm := v.field_names[i]
             fc := map_get(v.field_cells, fnm)
-            s = s + fnm + ":" + bc_encode_val(m, heap_get(m, fc), depth + 1)
+            s = s + fnm + ":" + bc_encode_cell_memo(m, fc, mut memo, mut visiting, depth + 1)
             i++
         }
         return s + "}"
@@ -287,7 +302,7 @@ func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
         if v.target_cell < 0 {
             return "ptr[" + v.type_name + "](nil)"
         }
-        return "ptr[" + v.type_name + "](" + bc_encode_val(m, heap_get(m, v.target_cell), depth + 1) + ")"
+        return "ptr[" + v.type_name + "](" + bc_encode_cell_memo(m, v.target_cell, mut memo, mut visiting, depth + 1) + ")"
     case 8:
         if v.arr_cell < 0 {
             return "map[" + v.type_name + "](nil)"
@@ -301,7 +316,7 @@ func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
             if map_has(v.map_entries, k) == 1 {
                 if first == 0 { s = s + "," }
                 first = 0
-                s = s + k + ":" + bc_encode_val(m, heap_get(m, map_get(v.map_entries, k)), depth + 1)
+                s = s + k + ":" + bc_encode_cell_memo(m, map_get(v.map_entries, k), mut memo, mut visiting, depth + 1)
             }
             i++
         }
@@ -317,6 +332,12 @@ func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
     default:
         return val_format(m, v)
     }
+}
+
+func bc_encode_val(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
+    var memo Map[i64, str] = make(Map[i64, str])
+    var visiting Map[i64, i64] = make(Map[i64, i64])
+    return bc_encode_val_memo(m, v, mut memo, mut visiting, depth)
 }
 
 // =========================================================================
@@ -337,10 +358,14 @@ type BcBankSnap struct {
 }
 
 type BcTxSnapshot struct {
-    avl_root   Ref[AvlNode]
-    var_snaps  []BcVarSnap
-    bank_snaps []BcBankSnap
-    pkg_keys   []str
+    avl_root       Ref[AvlNode]
+    var_snaps      []BcVarSnap
+    bank_snaps     []BcBankSnap
+    pkg_keys       []str
+    heap_len       i64
+    next_fn_id     i64
+    next_cross_id  i64
+    next_alloc_gen i64
 }
 
 // Graph-isomorphic deep snapshot cloner with shared cell memoization:
@@ -366,7 +391,11 @@ func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
 }
 
 func bc_snap_copy_memo(mut m Ref[GnoMachine], v Ref[GnoVal], mut cmap Map[i64, i64], depth i64) Ref[GnoVal] {
-    if is_nil(v) || depth > 64 {
+    if is_nil(v) {
+        return v
+    }
+    if depth > 256 {
+        m_panic(mut m, val_str("realm object graph exceeds max snapshot depth (256)"))
         return v
     }
     switch v.kind {
@@ -546,6 +575,11 @@ func bc_snap_copy_memo(mut m Ref[GnoMachine], v Ref[GnoVal], mut cmap Map[i64, i
 // Begin an atomic persistence envelope: seed initial realm globals into `m.store` if absent,
 // then snapshot the persistent `std/avl` Merkle root, all realm global cells (graph-isomorphically!), and bank coins.
 func bc_tx_begin(mut m Ref[GnoMachine]) Ref[BcTxSnapshot] {
+    // Record pre-tx machine counters & heap length BEFORE cloning snapshot cells!
+    pre_heap_len := len(m.heap)
+    pre_next_fn_id := m.next_fn_id
+    pre_next_cross_id := m.next_cross_id
+    pre_next_alloc_gen := m.next_alloc_gen
     var vsnaps []BcVarSnap = make([]BcVarSnap, 0)
     var cmap Map[i64, i64] = make(Map[i64, i64])
     pks := bc_sort_strs(map_keys(m.pkgs))
@@ -594,6 +628,10 @@ func bc_tx_begin(mut m Ref[GnoMachine]) Ref[BcTxSnapshot] {
         var_snaps: vsnaps,
         bank_snaps: bsnaps,
         pkg_keys: pks,
+        heap_len: pre_heap_len,
+        next_fn_id: pre_next_fn_id,
+        next_cross_id: pre_next_cross_id,
+        next_alloc_gen: pre_next_alloc_gen,
     })
 }
 
@@ -633,6 +671,30 @@ func bc_tx_rollback(mut m Ref[GnoMachine], snap Ref[BcTxSnapshot], mut stats Ref
         bi++
     }
     m.bank_coins = nb
+    // Restore deterministic machine counters & truncate transient post-snap heap allocations
+    // so read-only RPC queries / aborted txs NEVER shift %p addresses or NaN map keys!
+    m.next_fn_id = snap.next_fn_id
+    m.next_cross_id = snap.next_cross_id
+    m.next_alloc_gen = snap.next_alloc_gen
+    if snap.heap_len >= 0 && snap.heap_len <= len(m.heap) {
+        var can_trunc bool = true
+        var vi_chk i64 = 0
+        for vi_chk < len(snap.var_snaps) {
+            // Note: saved_val references cloned cells >= snap.heap_len; keep heap only if needed for restored globals
+            if snap.var_snaps[vi_chk].cell_id >= 0 && !is_nil(snap.var_snaps[vi_chk].saved_val) {
+                sk := snap.var_snaps[vi_chk].saved_val.kind
+                if sk == 4 || sk == 5 || sk == 6 || sk == 7 || sk == 8 || sk == 9 {
+                    can_trunc = false
+                    break
+                }
+            }
+            vi_chk++
+        }
+        if can_trunc {
+            hp := m.heap
+            m.heap = hp[0 : snap.heap_len]
+        }
+    }
     var tx_b BcTxBudgetState = BcTxBudgetState{
         snap_bytes: 0,
         cur_bytes: 0,

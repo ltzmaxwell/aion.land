@@ -522,9 +522,10 @@ func gnoland_bft_propose_step(mut nd Ref[GnoLandNode], ts_sec i64) BftProposeOut
     return gnoland_bft_propose_round(mut nd, 0, ts_sec)
 }
 
-// Step 1b-core: Parses & verifies proposer Ed25519 Proposal + Block without signing a Prevote
-// (used by both live consensus propose handling AND Fast-Sync / WAL replay so sync never double-signs!).
-func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i64, i64, str) {
+// Step 1b-core: Parses & verifies proposer Ed25519 Proposal + Block without signing a Prevote.
+// When `allow_round_jump == false` (live consensus), prevents a single Byzantine proposer from
+// jumping `cs.round` straight to TESTCHAIN_MAX_ROUNDS without a timeout / +1/3 round-skip proof.
+func gnoland_bft_verify_proposal_only_ex(mut nd Ref[GnoLandNode], prop_wire str, allow_round_jump bool) (i64, i64, str) {
     if is_nil(nd) {
         return 0, 0, "nil node"
     }
@@ -561,10 +562,13 @@ func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i
     if p_r < cs.round {
         return 0, 0, "stale proposal round"
     }
+    if !allow_round_jump && p_r > cs.round + 16 {
+        return 0, 0, "proposal round jump exceeds +16 without round-skip proof"
+    }
     if p_pol < -1 || p_pol >= p_r {
         return 0, 0, "invalid proposal pol_round"
     }
-    // Verify proposer Ed25519 signature & ValidateBlock BEFORE mutating cs.round (prevents round=1000 DoS wedge!)
+    // Verify proposer Ed25519 signature & ValidateBlock BEFORE mutating cs.round!
     proposer, ok_p := consensus.cs_proposer_for_round(cs, p_r)
     if !ok_p {
         return 0, 0, "cannot resolve proposer"
@@ -599,6 +603,10 @@ func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i
     return p_r, ts_sec, ""
 }
 
+func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i64, i64, str) {
+    return gnoland_bft_verify_proposal_only_ex(mut nd, prop_wire, false)
+}
+
 // Step 1b (Peer): Receives ProposalWire (for round 0 or failover round 1+), verifies Ed25519 Proposal + Block, returns signed Prevote!
 func gnoland_bft_handle_propose(mut nd Ref[GnoLandNode], prop_wire str) (str, str) {
     p_r, ts_sec, verr := gnoland_bft_verify_proposal_only(mut nd, prop_wire)
@@ -613,8 +621,8 @@ func gnoland_bft_handle_propose(mut nd Ref[GnoLandNode], prop_wire str) (str, st
     return encode_vote_wire(pv), ""
 }
 
-// Computes Ed25519-verified voting-power quorum (`3 * voted_power > 2 * total_power`) for the current height/round,
-// isolating any malformed or forged votes from Byzantine peers.
+// Computes Ed25519-verified voting-power quorum (`3 * voted_power > 2 * total_power`, overflow-safe)
+// tallied strictly per `(vote_type, block_id)` for the current height/round.
 func gnoland_bft_votes_have_quorum(nd Ref[GnoLandNode], votes_wire str) (bool, i64, i64) {
     if is_nil(nd) || is_nil(nd.cs) { return false, 0, 0 }
     vs := decode_votes_bundle_tolerant(votes_wire)
@@ -626,27 +634,41 @@ func gnoland_bft_votes_have_quorum(nd Ref[GnoLandNode], votes_wire str) (bool, i
         vi++
     }
     if total_p <= 0 { return false, 0, 0 }
-    var seen Map[i64, bool] = make(Map[i64, bool])
-    var voted_p i64 = 0
+    var seen Map[str, bool] = make(Map[str, bool])
+    var by_bucket Map[str, i64] = make(Map[str, i64])
+    var best_p i64 = 0
     var i i64 = 0
     for i < len(vs) {
         v := vs[i]
         idx := v.validator_index
         if v.height == nd.cs.height && v.round == nd.cs.round &&
            (v.vote_type == types.PREVOTE_TYPE || v.vote_type == types.PRECOMMIT_TYPE) &&
-           idx >= 0 && idx < len(vals) && !map_has(seen, idx) {
-            val := vals[idx]
-            if crypto.address_equals(v.validator_address, val.address) {
-                sb, sberr := types.vote_sign_bytes(nd.cs.state.chain_id, v)
-                if sberr == "" && crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
-                    map_set(mut seen, idx, true)
-                    voted_p = voted_p + val.voting_power
+           idx >= 0 && idx < len(vals) {
+            seen_k := i64_to_str(v.vote_type) + ":" + i64_to_str(idx)
+            if !map_has(seen, seen_k) {
+                val := vals[idx]
+                if crypto.address_equals(v.validator_address, val.address) {
+                    sb, sberr := types.vote_sign_bytes(nd.cs.state.chain_id, v)
+                    if sberr == "" && crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
+                        map_set(mut seen, seen_k, true)
+                        bkey := i64_to_str(v.vote_type) + ":" + bytes_to_hex(v.block_id.hash) + ":" + i64_to_str(v.block_id.parts_header.total) + ":" + bytes_to_hex(v.block_id.parts_header.hash)
+                        var prev_p i64 = 0
+                        if map_has(by_bucket, bkey) {
+                            prev_p = map_get(by_bucket, bkey)
+                        }
+                        np := prev_p + val.voting_power
+                        map_set(mut by_bucket, bkey, np)
+                        if np > best_p {
+                            best_p = np
+                        }
+                    }
                 }
             }
         }
         i++
     }
-    return 3 * voted_p > 2 * total_p, voted_p, total_p
+    reached := u64(best_p) * u64(3) > u64(total_p) * u64(2)
+    return reached, best_p, total_p
 }
 
 // Computes deterministic BFT MedianTime across Ed25519-verified, deduplicated validator votes.
@@ -827,8 +849,8 @@ func gnoland_bft_export_sync_block(nd Ref[GnoLandNode], height i64) (str, bool) 
     return encode_sync_block_line(nd.committed_blocks[height - 1]), true
 }
 
-// Fast-Sync / Disk WAL Replay: verifies proposer Ed25519 signature + >2/3 Precommit quorum,
-// executes GnoVM + IAVL+, and commits block `H` on a catching-up or restarting node!
+// Fast-Sync / Disk WAL Replay: verifies proposer Ed25519 signature + >2/3 Precommit quorum
+// BEFORE mutating live `nd.cs` state, then executes GnoVM + IAVL+ and commits block `H`!
 func gnoland_bft_apply_sync_block(mut nd Ref[GnoLandNode], sync_line str) (str, str) {
     if is_nil(nd) {
         return "", "nil node"
@@ -839,15 +861,84 @@ func gnoland_bft_apply_sync_block(mut nd Ref[GnoLandNode], sync_line str) (str, 
     }
     prop_wire := unescape_wire_nl(str_slice(sync_line, 0, sep))
     precommits_wire := unescape_wire_nl(str_slice(sync_line, sep + 2, len(sync_line)))
-    // Reset any stale local timeout-propose round state before verifying a committed sync block
-    // (which carries a full >2/3 Ed25519 Precommit certificate).
+    // Pre-verify proposal + block + >2/3 Ed25519 Precommit certificate WITHOUT mutating live nd.cs!
+    lines := split_char(prop_wire, 10)
+    if len(lines) == 0 {
+        return "", "sync propose verify failed: empty proposal wire"
+    }
+    hdr := split_char(lines[0], 124)
+    if len(hdr) != 5 {
+        return "", "sync propose verify failed: malformed proposal header"
+    }
+    p_h := str_to_i64(hdr[0])
+    p_r := str_to_i64(hdr[1])
+    p_pol := str_to_i64(hdr[2])
+    ts_sec := str_to_i64(hdr[3])
+    prop_sig := hex_to_bytes(hdr[4])
+    if !testchain_round_valid(p_r) || p_pol < -1 || p_pol >= p_r {
+        return "", "sync propose verify failed: invalid round or pol_round"
+    }
     var cs Ref[ConsensusState] = nd.cs
+    if cs.height != p_h {
+        return "", "sync propose verify failed: height mismatch"
+    }
+    var txs []Bytes = make([]Bytes, 0)
+    var ti i64 = 1
+    for ti < len(lines) {
+        if len(lines[ti]) > 0 {
+            push(mut txs, Bytes{data: hex_to_bytes(lines[ti])})
+        }
+        ti++
+    }
+    proposer, ok_p := consensus.cs_proposer_for_round(cs, p_r)
+    if !ok_p {
+        return "", "sync propose verify failed: cannot resolve proposer"
+    }
+    blk := state.state_make_block(cs.state, cs.height, txs, cs.last_commit, proposer.address, ts_sec)
+    ps := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
+    bid := BlockID{hash: types.block_hash(blk), parts_header: types.part_set_header(ps)}
+    prop := Proposal{
+        height: p_h, round: p_r, pol_round: p_pol,
+        block_id: bid, timestamp_sec: ts_sec, signature: prop_sig,
+    }
+    sb, sberr := types.proposal_sign_bytes(cs.state.chain_id, prop)
+    if sberr != "" || !crypto.ed25519_pubkey_verify(proposer.pub_key, sb, prop.signature) {
+        return "", "sync propose verify failed: invalid proposal Ed25519 signature"
+    }
+    bverr := state.validate_block(cs.state, blk)
+    if bverr != "" {
+        return "", "sync propose verify failed: " + bverr
+    }
+    pcs := decode_votes_bundle_tolerant(precommits_wire)
+    var tmp_hvs Ref[HeightVoteSet] = consensus.new_height_vote_set(cs.state.chain_id, cs.height, cs.state.validators)
+    var com_round i64 = -1
+    var vi i64 = 0
+    for vi < len(pcs) {
+        v := pcs[vi]
+        if v.vote_type == types.PRECOMMIT_TYPE && v.height == cs.height && v.round >= 0 {
+            added, _, aerr := consensus.hvs_add_vote(mut tmp_hvs, v)
+            if added && aerr == "" && com_round < 0 && types.block_id_equals(v.block_id, bid) {
+                com_round = v.round
+            }
+        }
+        vi++
+    }
+    if com_round < 0 {
+        return "", "sync commit verify failed: no valid precommits matching block"
+    }
+    pc_vs := consensus.hvs_precommits(mut tmp_hvs, com_round)
+    maj, has_maj := types.vote_set_two_thirds_majority(pc_vs)
+    if !has_maj || types.block_id_is_zero(maj) || !types.block_id_equals(maj, bid) {
+        return "", "sync commit verify failed: insufficient +2/3 precommit quorum"
+    }
+
+    // Both proposal and >2/3 Precommit certificate are cryptographically valid! Now safe to transition nd.cs.
     cs.round = 0
     cs.step = consensus.ROUND_STEP_NEW_HEIGHT
     cs.has_proposal = false
     cs.has_proposal_block = false
     cs.votes = consensus.new_height_vote_set(cs.state.chain_id, cs.height, cs.state.validators)
-    _, _, perr := gnoland_bft_verify_proposal_only(mut nd, prop_wire)
+    _, _, perr := gnoland_bft_verify_proposal_only_ex(mut nd, prop_wire, true)
     if perr != "" {
         return "", "sync propose verify failed: " + perr
     }
@@ -881,6 +972,10 @@ func fast_forward_rms_version(mut rms Ref[RootMultiStore], target_v i64, app_has
             var tr Ref[Tree] = rms.stores[si].tree
             if !is_nil(tr) {
                 tr.version = target_v
+            }
+            var bpt Ref[BPTree] = rms.stores[si].bp_tree
+            if !is_nil(bpt) {
+                bpt.version = target_v
             }
             si++
         }
@@ -966,6 +1061,12 @@ func gnoland_bft_restore_apply(mut nd Ref[GnoLandNode], mut rs Ref[BftRestoreSta
         cur_d_res = d_res
         val_updates = e_resp.validator_updates
         rs.tx_replayed = rs.tx_replayed + 1
+    } else {
+        // Mirror EndBlocker empty-block gas price decay so restored nodes match live nodes' auth/gasprice.
+        var app_r Ref[GnoLandApp] = nd.app
+        if app_r.min_gas_price_amt > 1 {
+            app_r.min_gas_price_amt = app_r.min_gas_price_amt - 1
+        }
     }
     var next_vals Ref[ValidatorSet] = types.valset_copy(rs.cur_next)
     if len(val_updates) > 0 {

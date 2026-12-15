@@ -351,7 +351,7 @@ func start_round(net Net, mut w Ref[World], mut nd Ref[Node], r i64, now i64) bo
             var tag str = "-A"
             if k == 1 { tag = "-B" }
             blk := state.state_make_block(cs.state, h, make_txs(h, tag), cs.last_commit, cs.priv_val.address, block_time(h, r))
-            ps := types.new_part_set_from_data(types.block_hash(blk), types.BLOCK_PART_SIZE_BYTES)
+            ps := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
             bid := BlockID{hash: types.block_hash(blk), parts_header: types.part_set_header(ps)}
             raw := Proposal{height: h, round: r, pol_round: -1, block_id: bid, timestamp_sec: block_time(h, r), signature: make([]u8, 0)}
             sp := raw_sign_proposal(mut nd, raw)
@@ -429,7 +429,7 @@ func try_commit(net Net, mut w Ref[World], mut nd Ref[Node], r i64, now i64) boo
     if !found { return false }
     cs.has_proposal_block = true
     cs.proposal_block = blk
-    cs.proposal_parts = types.new_part_set_from_data(types.block_hash(blk), types.BLOCK_PART_SIZE_BYTES)
+    cs.proposal_parts = types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
     h := cs.height
     _, cb, err := consensus.cs_finalize_commit(mut cs, r, make([]ResponseDeliverTx, 0), make([]ValidatorUpdate, 0), str_to_bytes("app-" + i64_to_str(h)))
     if err != "" { return false }
@@ -480,7 +480,7 @@ func on_message(net Net, mut w Ref[World], mut nd Ref[Node], raw str, now i64) b
             _ = cache_block(mut nd, blk)
             return false
         }
-        ps := types.new_part_set_from_data(types.block_hash(blk), types.BLOCK_PART_SIZE_BYTES)
+        ps := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
         if !cs.has_proposal {
             if consensus.cs_receive_proposal(mut cs, p, blk, ps) == "" {
                 _ = cache_block(mut nd, blk)
@@ -530,7 +530,9 @@ func on_message(net Net, mut w Ref[World], mut nd Ref[Node], raw str, now i64) b
 func do_prevote(net Net, mut nd Ref[Node]) bool {
     var cs Ref[ConsensusState] = nd.cs
     w0 := nd.id
-    v, ok, err := consensus.cs_enter_prevote(mut cs, cs.round, block_time(cs.height, cs.round))
+    r0 := cs.round
+    h0 := cs.height
+    v, ok, err := consensus.cs_enter_prevote(mut cs, r0, block_time(h0, r0))
     nd.hstep = 1
     nd.wait_start = -1
     if ok && err == "" {
@@ -542,7 +544,9 @@ func do_prevote(net Net, mut nd Ref[Node]) bool {
 
 func do_precommit(net Net, mut nd Ref[Node]) bool {
     var cs Ref[ConsensusState] = nd.cs
-    v, ok, err := consensus.cs_enter_precommit(mut cs, cs.round, block_time(cs.height, cs.round))
+    r0 := cs.round
+    h0 := cs.height
+    v, ok, err := consensus.cs_enter_precommit(mut cs, r0, block_time(h0, r0))
     nd.hstep = 2
     nd.wait_start = -1
     if ok && err == "" {

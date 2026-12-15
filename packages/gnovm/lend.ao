@@ -757,13 +757,21 @@ func nonesc_walk_stmt(
     case 8:
         nonesc_walk_expr(mut ctx, st.expr, scope, tracked, enclosing_lits, 0)
         var sub Map[str, i64] = clone_str_i64_map(scope)
-        var i i64 = 0
-        for i < len(st.names) {
-            if st.names[i] != "_" {
-                ctx.next_var_id = ctx.next_var_id + 1
-                map_set(mut sub, st.names[i], ctx.next_var_id)
+        if st.op == ":=" {
+            var i i64 = 0
+            for i < len(st.names) {
+                if st.names[i] != "_" {
+                    ctx.next_var_id = ctx.next_var_id + 1
+                    map_set(mut sub, st.names[i], ctx.next_var_id)
+                }
+                i++
             }
-            i++
+        } else {
+            var li i64 = 0
+            for li < len(st.lhs) {
+                nonesc_walk_expr(mut ctx, st.lhs[li], sub, tracked, enclosing_lits, 0)
+                li++
+            }
         }
         var j i64 = 0
         for j < len(st.body) {
@@ -929,12 +937,13 @@ type HelperCtx struct {
     cur_pkg     Ref[GnoPkg]
     pkgs        Map[str, Ref[GnoPkg]]
     uses        Map[i64, Ref[HelperUse]]
-    all_vids    []i64
-    in_place    Map[i64, i64]
-    lit_owner   Map[i64, i64]
-    next_var_id i64
-    next_blk_id i64
-    next_lit_id i64
+    all_vids           []i64
+    in_place           Map[i64, i64]
+    lit_owner          Map[i64, i64]
+    static_named_calls []Ref[GnoExpr]
+    next_var_id        i64
+    next_blk_id        i64
+    next_lit_id        i64
 }
 
 func helper_get_or_new(mut ctx Ref[HelperCtx], vid i64, blk_id i64) Ref[HelperUse] {
@@ -1204,7 +1213,7 @@ func helper_walk_expr(
     case 9:
         var ce Ref[GnoExpr] = e
         if is_static_named_callee(ctx, scope, ce.x) == 1 {
-            ce.call_flags = ce.call_flags | 1
+            push(mut ctx.static_named_calls, ce)
         }
         helper_walk_expr(mut ctx, ce.x, scope, cur_blk, enc_lits, enc_blks, ce, 1, -1, in_converted_lit)
         var i i64 = 0
@@ -1594,6 +1603,7 @@ func mark_local_helpers_in_fn(mut ctx Ref[HelperCtx], fd Ref[GnoFuncDecl]) i64 {
     ctx.all_vids = make([]i64, 0)
     ctx.in_place = make(Map[i64, i64])
     ctx.lit_owner = make(Map[i64, i64])
+    ctx.static_named_calls = make([]Ref[GnoExpr], 0)
     ctx.next_blk_id = ctx.next_blk_id + 1
     fblk := ctx.next_blk_id
     var scope Map[str, i64] = make(Map[str, i64])
@@ -1689,6 +1699,12 @@ func mark_local_helpers_in_fn(mut ctx Ref[HelperCtx], fd Ref[GnoFuncDecl]) i64 {
         }
         ui2++
     }
+    var sci i64 = 0
+    for sci < len(ctx.static_named_calls) {
+        var cx Ref[GnoExpr] = ctx.static_named_calls[sci]
+        cx.call_flags = cx.call_flags | 1
+        sci++
+    }
     return 0
 }
 
@@ -1745,6 +1761,12 @@ func helper_finalize_marks(mut ctx Ref[HelperCtx]) i64 {
         }
         ui2++
     }
+    var sci i64 = 0
+    for sci < len(ctx.static_named_calls) {
+        var cx Ref[GnoExpr] = ctx.static_named_calls[sci]
+        cx.call_flags = cx.call_flags | 1
+        sci++
+    }
     return 0
 }
 
@@ -1759,6 +1781,7 @@ func mark_local_helpers(f Ref[GnoFile], pkgs Map[str, Ref[GnoPkg]], cur_pkg Ref[
         all_vids: make([]i64, 0),
         in_place: make(Map[i64, i64]),
         lit_owner: make(Map[i64, i64]),
+        static_named_calls: make([]Ref[GnoExpr], 0),
         next_var_id: 1,
         next_blk_id: 1,
         next_lit_id: 0,
@@ -1778,6 +1801,7 @@ func mark_local_helpers(f Ref[GnoFile], pkgs Map[str, Ref[GnoPkg]], cur_pkg Ref[
             ctx.all_vids = make([]i64, 0)
             ctx.in_place = make(Map[i64, i64])
             ctx.lit_owner = make(Map[i64, i64])
+            ctx.static_named_calls = make([]Ref[GnoExpr], 0)
             helper_walk_expr(mut ctx, vd.init, make(Map[str, i64]), 0, make([]i64, 0), make([]i64, 0), nil, 0, -1, 0)
             helper_finalize_marks(mut ctx)
         }

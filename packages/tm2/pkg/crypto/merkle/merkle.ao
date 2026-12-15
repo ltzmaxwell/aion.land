@@ -396,11 +396,14 @@ func simple_proof_compute_root_hash(sp SimpleProof) ([]u8, str) {
 
 // ValidateBasic validates Total, Index, LeafHash size (32B), and Aunts count (<= 100) & sizes (32B).
 func simple_proof_validate_basic(sp SimpleProof) str {
-    if sp.total < 0 {
-        return "negative Total"
+    if sp.total <= 0 {
+        return "non-positive Total"
     }
     if sp.index < 0 {
         return "negative Index"
+    }
+    if sp.index >= sp.total {
+        return "Index >= Total"
     }
     if !tmhash.is_valid_hash_len(len(sp.leaf_hash)) {
         return "invalid LeafHash size"
@@ -433,6 +436,10 @@ func bytes_eq_ct(a []u8, b []u8) bool {
 
 // Verify checks that `sp` proves `leaf` is included in `root_hash`.
 func simple_proof_verify(sp SimpleProof, root_hash []u8, leaf []u8) str {
+    vb_err := simple_proof_validate_basic(sp)
+    if vb_err != "" {
+        return vb_err
+    }
     if !simple_proof_shape_valid(sp.index, sp.total, len(sp.leaf_hash), len(sp.aunts)) {
         return "invalid proof shape"
     }

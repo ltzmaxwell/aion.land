@@ -166,8 +166,12 @@ type GnoMachine struct {
     block_height      i64
     block_time_sec    i64
     origin_send_str   str
+    origin_send_rem   Map[str, i64]
+    allow_testing     i64
     emitted_events    []str
     bank_ops          []str
+    tmp_store_val     Ref[GnoVal]
+    tmp_attach_val    Ref[GnoVal]
 }
 
 func make_val(kind i64, tname str) Ref[GnoVal] {
@@ -471,6 +475,16 @@ func val_alloc_bytes(m Ref[GnoMachine], v Ref[GnoVal], depth i64) i64 {
 }
 
 // Deep copy for Go value types (arrays, structs); shallow header copy for slices/maps/ptrs/funcs.
+func val_int_to_f64(v Ref[GnoVal]) f64 {
+    if is_nil(v) {
+        return 0.0
+    }
+    if v.type_name == "uint64" || v.type_name == "uint" || v.type_name == "uintptr" {
+        return f64(u64(v.ival))
+    }
+    return f64(v.ival)
+}
+
 func val_copy(mut m Ref[GnoMachine], v Ref[GnoVal]) Ref[GnoVal] {
     if is_nil(v) {
         return val_nil()
@@ -992,17 +1006,6 @@ func val_format_rec(m Ref[GnoMachine], v Ref[GnoVal], mut seen Map[i64, i64], de
             pi++
         }
         return s + "]"
-    case 11:
-        if f64_is_nan(v.fval) == 1 {
-            return "NaN"
-        }
-        if len(v.sval) > 0 {
-            return v.sval
-        }
-        if v.type_name == "float32" {
-            return f32_to_str(v.fval)
-        }
-        return f64_to_str(v.fval)
     case 12:
         var addr str = v.realm_addr
         if len(addr) == 0 {
