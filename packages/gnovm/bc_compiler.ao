@@ -1031,7 +1031,7 @@ func bcc_compile_selector(c_in Ref[BcFnCompiler], e Ref[GnoExpr], for_direct_cal
         }
     }
     // 3. Imported type method expression or package variable method: `pkg.T.M` / `pkg.V.M`
-    if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 && !is_nil(c.pkg) && map_has(c.pkg.imports, e.x.x.name) == 1 && bcc_lookup_local(c, e.x.x.name) < 0 {
+    if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 && !is_nil(c.pkg) && map_has(c.pkg.imports, e.x.x.name) == 1 && bcc_lookup_local(c, e.x.x.name) < 0 && len(bcc_resolve_stdlib_pkg_alias(c, e.x.x.name)) == 0 {
         ipath := map_get(c.pkg.imports, e.x.x.name)
         bcc_emit(c, BcInstr{op: BC_LOAD_METHOD_EXPR, a: for_direct_call, sval: ipath, sval2: e.x.name + "." + e.name, line: e.line})
         return 0
@@ -1050,7 +1050,11 @@ func bcc_compile_selector(c_in Ref[BcFnCompiler], e Ref[GnoExpr], for_direct_cal
     }
     // 5. Value field / method selector: push receiver (if lvalue, pass pointer cell for pointer-receiver methods!)
     var is_lval i64 = 0
-    if !is_nil(e.x) && (e.x.kind == 1 || e.x.kind == 10 || e.x.kind == 11 || (e.x.kind == 7 && e.x.op == "*")) {
+    var is_stdlib_sel i64 = 0
+    if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 && len(bcc_resolve_stdlib_pkg_alias(c, e.x.x.name)) > 0 {
+        is_stdlib_sel = 1
+    }
+    if is_stdlib_sel == 0 && !is_nil(e.x) && (e.x.kind == 1 || e.x.kind == 10 || e.x.kind == 11 || (e.x.kind == 7 && e.x.op == "*")) {
         bcc_compile_lvalue_addr(c, e.x)
         is_lval = 1
     } else {

@@ -46,13 +46,6 @@ echo " [1/7] LIVE Aion bin/tm2d <-> Upstream Go TM2 SecretConnection TCP Interop
 echo "========================================================================="
 if [ -n "$GO_BIN" ] && [ -n "$UPSTREAM_GNO" ]; then
     SEED="0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
-    "$TM2D" sts-interop-server 27998 "$SEED" > "$CLUSTER_DIR/tm2_sts_interop.log" 2>&1 &
-    STS_PID=$!
-    PIDS+=("$STS_PID")
-    for _ in $(seq 1 50); do
-        grep -q "STS_READY" "$CLUSTER_DIR/tm2_sts_interop.log" 2>/dev/null && break
-        sleep 0.1
-    done
 
     cat > "$CLUSTER_DIR/tm2_go_sts_client.go" <<'EOF'
 package main
@@ -102,18 +95,18 @@ func main() {
 	fmt.Printf("  OK: Go<->Aion X25519+ChaCha20-Poly1305 STS verified (aion_pub=%s)\n", hex.EncodeToString(sc.RemotePubKey().Bytes()))
 }
 EOF
-    (cd "$UPSTREAM_GNO" && "$GO_BIN" run "$CLUSTER_DIR/tm2_go_sts_client.go")
+    (cd "$UPSTREAM_GNO" && CGO_ENABLED=0 "$GO_BIN" build -o "$CLUSTER_DIR/tm2_go_sts_client" "$CLUSTER_DIR/tm2_go_sts_client.go")
+    "$TM2D" sts-interop-server 27998 "$SEED" > "$CLUSTER_DIR/tm2_sts_interop.log" 2>&1 &
+    STS_PID=$!
+    PIDS+=("$STS_PID")
+    for _ in $(seq 1 50); do
+        grep -q "STS_READY" "$CLUSTER_DIR/tm2_sts_interop.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    "$CLUSTER_DIR/tm2_go_sts_client"
     wait "$STS_PID"
 
     echo "--- [1b] LIVE 4-Layer Go <-> Aion SecretConnection + NodeInfo + MConnection + Consensus NewRoundStep ---"
-    "$TM2D" mconn-interop-server 27997 "$SEED" > "$CLUSTER_DIR/tm2_mconn_interop.log" 2>&1 &
-    MC_PID=$!
-    PIDS+=("$MC_PID")
-    for _ in $(seq 1 50); do
-        grep -q "MCONN_READY" "$CLUSTER_DIR/tm2_mconn_interop.log" 2>/dev/null && break
-        sleep 0.1
-    done
-
     cat > "$CLUSTER_DIR/tm2_go_mconn_client.go" <<'EOF'
 package main
 
@@ -219,7 +212,15 @@ func main() {
 	}
 }
 EOF
-    (cd "$UPSTREAM_GNO" && "$GO_BIN" run "$CLUSTER_DIR/tm2_go_mconn_client.go")
+    (cd "$UPSTREAM_GNO" && CGO_ENABLED=0 "$GO_BIN" build -o "$CLUSTER_DIR/tm2_go_mconn_client" "$CLUSTER_DIR/tm2_go_mconn_client.go")
+    "$TM2D" mconn-interop-server 27997 "$SEED" > "$CLUSTER_DIR/tm2_mconn_interop.log" 2>&1 &
+    MC_PID=$!
+    PIDS+=("$MC_PID")
+    for _ in $(seq 1 50); do
+        grep -q "MCONN_READY" "$CLUSTER_DIR/tm2_mconn_interop.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    "$CLUSTER_DIR/tm2_go_mconn_client"
     wait "$MC_PID"
     cat "$CLUSTER_DIR/tm2_mconn_interop.log"
     GO_INTEROP_RAN=1

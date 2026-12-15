@@ -53,7 +53,7 @@ func new_machine(gas_limit i64) Ref[GnoMachine] {
         chain_id: "aion-testchain-1",
         chain_domain: "gno.land",
         block_height: 1,
-        block_time_sec: 1700000000,
+        block_time_sec: 1234567890,
         origin_send_str: "",
         emitted_events: make([]str, 0),
         bank_ops: make([]str, 0),
@@ -2463,12 +2463,12 @@ func eval_call_fnval_ex(
         }
         return val_nil()
     }
-    // Built-in `time.Time` methods (.Unix(), .UnixNano(), .IsZero(), .Format(), .UTC(), .Before(), .After(), ...)
+    // Built-in `time.Time` methods (.Unix(), .UnixNano(), .IsZero(), .Format(), .UTC(), .Before(), .After(), .Clock(), .UnmarshalText(), ...)
     if len(fv.type_name) > 12 && str_slice(fv.type_name, 0, 12) == "time_method:" {
         tmn := str_slice(fv.type_name, 12, len(fv.type_name))
         if fv.bound_recv >= 0 {
             tv := heap_get(m, fv.bound_recv)
-            return eval_time_method(tv, tmn, args)
+            return eval_time_method(mut m, tv, tmn, args)
         }
         return val_nil()
     }
@@ -4181,18 +4181,6 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             return mv, 1
         }
     }
-    if pkg_alias == "time" {
-        if fn_name == "Now" {
-            var tv Ref[GnoVal] = make_val(6, "time.Time")
-            tv.ival = m.block_time_sec
-            return tv, 1
-        }
-        if fn_name == "Unix" && len(args) >= 2 {
-            var tv Ref[GnoVal] = make_val(6, "time.Time")
-            tv.ival = args[0].ival
-            return tv, 1
-        }
-    }
     if pkg_alias == "utf8" {
         if fn_name == "RuneCountInString" && len(args) >= 1 {
             s := args[0].sval
@@ -4485,56 +4473,24 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             return val_int(args[0].ival, "time.Duration"), 1
         }
         if fn_name == "Now" {
-            var tv Ref[GnoVal] = make_val(6, "time.Time")
-            tv.def_pkg = "time"
-            tv.owner_pkg = m.cur_pkg
-            tv.alloc_gen = m.frame_alloc_gen
-            push(mut tv.field_names, "_y")
-            map_set(mut tv.field_cells, "_y", heap_alloc(mut m, val_int(2009, "int")))
-            push(mut tv.field_names, "_mo")
-            map_set(mut tv.field_cells, "_mo", heap_alloc(mut m, val_int(2, "int")))
-            push(mut tv.field_names, "_d")
-            map_set(mut tv.field_cells, "_d", heap_alloc(mut m, val_int(13, "int")))
-            push(mut tv.field_names, "_h")
-            map_set(mut tv.field_cells, "_h", heap_alloc(mut m, val_int(23, "int")))
-            push(mut tv.field_names, "_mi")
-            map_set(mut tv.field_cells, "_mi", heap_alloc(mut m, val_int(31, "int")))
-            push(mut tv.field_names, "_s")
-            map_set(mut tv.field_cells, "_s", heap_alloc(mut m, val_int(30, "int")))
-            push(mut tv.field_names, "_ns")
-            map_set(mut tv.field_cells, "_ns", heap_alloc(mut m, val_str("")))
-            push(mut tv.field_names, "_loc")
-            map_set(mut tv.field_cells, "_loc", heap_alloc(mut m, val_str("UTC")))
-            return tv, 1
+            if m.block_time_sec > 0 {
+                ny, nmo, nd, nhh, nmm, nss := gno_unix_to_utc(m.block_time_sec)
+                return gno_make_time_val(mut m, ny, nmo, nd, nhh, nmm, nss, "", "UTC"), 1
+            }
+            return gno_make_time_val(mut m, 2009, 2, 13, 23, 31, 30, "", "UTC"), 1
+        }
+        if fn_name == "Unix" && len(args) >= 2 {
+            uy, umo, ud, uhh, umm, uss := gno_unix_to_utc(args[0].ival)
+            return gno_make_time_val(mut m, uy, umo, ud, uhh, umm, uss, "", "UTC"), 1
         }
         if fn_name == "Date" && len(args) >= 7 {
-            var tv Ref[GnoVal] = make_val(6, "time.Time")
-            tv.def_pkg = "time"
-            tv.owner_pkg = m.cur_pkg
-            tv.alloc_gen = m.frame_alloc_gen
-            push(mut tv.field_names, "_y")
-            map_set(mut tv.field_cells, "_y", heap_alloc(mut m, val_int(args[0].ival, "int")))
-            push(mut tv.field_names, "_mo")
-            map_set(mut tv.field_cells, "_mo", heap_alloc(mut m, val_int(args[1].ival, "int")))
-            push(mut tv.field_names, "_d")
-            map_set(mut tv.field_cells, "_d", heap_alloc(mut m, val_int(args[2].ival, "int")))
-            push(mut tv.field_names, "_h")
-            map_set(mut tv.field_cells, "_h", heap_alloc(mut m, val_int(args[3].ival, "int")))
-            push(mut tv.field_names, "_mi")
-            map_set(mut tv.field_cells, "_mi", heap_alloc(mut m, val_int(args[4].ival, "int")))
-            push(mut tv.field_names, "_s")
-            map_set(mut tv.field_cells, "_s", heap_alloc(mut m, val_int(args[5].ival, "int")))
-            push(mut tv.field_names, "_ns")
             var nss str = ""
             if args[6].ival > 0 {
                 nss = "." + i64_to_str(args[6].ival)
             }
-            map_set(mut tv.field_cells, "_ns", heap_alloc(mut m, val_str(nss)))
-            push(mut tv.field_names, "_loc")
             var locs str = "UTC"
             if len(args) >= 8 && args[7].kind == 3 && len(args[7].sval) > 0 { locs = args[7].sval }
-            map_set(mut tv.field_cells, "_loc", heap_alloc(mut m, val_str(locs)))
-            return tv, 1
+            return gno_make_time_val(mut m, args[0].ival, args[1].ival, args[2].ival, args[3].ival, args[4].ival, args[5].ival, nss, locs), 1
         }
     }
     if pkg_alias == "bytes" {
@@ -5602,9 +5558,21 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
                 }
             }
             if std_sel == "utf8" {
-                if e.name == "RuneError" { return val_int(65533, "int32") }
-                if e.name == "RuneSelf" { return val_int(128, "int") }
-                if e.name == "UTFMax" { return val_int(4, "int") }
+                if e.name == "RuneError" {
+                    var r Ref[GnoVal] = val_int(65533, "int32")
+                    r.is_const = 1
+                    return r
+                }
+                if e.name == "RuneSelf" {
+                    var r Ref[GnoVal] = val_int(128, "int")
+                    r.is_const = 1
+                    return r
+                }
+                if e.name == "UTFMax" {
+                    var r Ref[GnoVal] = val_int(4, "int")
+                    r.is_const = 1
+                    return r
+                }
             }
             var fv Ref[GnoVal] = make_val(9, "stdlib:" + e.name)
             fv.pkg_name = std_sel
@@ -5767,7 +5735,7 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
         cfv.maker_pkg = m.cur_pkg
         return cfv
     }
-    if bv.kind == 6 && bv.type_name == "time.Time" {
+    if bv.kind == 6 && (bv.type_name == "time.Time" || (bv.type_name == "Time" && bv.def_pkg == "time")) {
         var tfv Ref[GnoVal] = make_val(9, "time_method:" + e.name)
         tfv.bound_recv = bc
         tfv.fn_id = m.next_fn_id

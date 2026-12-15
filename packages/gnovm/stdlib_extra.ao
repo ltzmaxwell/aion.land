@@ -641,8 +641,13 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
             }
             return val_int(len(rb), "int"), 1
         }
-        if fn_name == "DecodeRuneInString" && len(args) >= 1 {
-            s := args[0].sval
+        if (fn_name == "DecodeRuneInString" || fn_name == "DecodeRune") && len(args) >= 1 {
+            var s str = ""
+            if fn_name == "DecodeRune" {
+                s = bytes_to_str(stdlib_val_to_bytes(mut m, args[0]))
+            } else {
+                s = args[0].sval
+            }
             var mv Ref[GnoVal] = make_val(10, "multi")
             if len(s) == 0 {
                 push(mut mv.elems, heap_alloc(mut m, val_int(65533, "int32")))
@@ -2488,16 +2493,51 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
     if prefix == "base64_method:" {
         raw_np := rv.ival % 2
         url_s := rv.ival / 2
-        if mn == "EncodeToString" && len(args) >= 1 {
-            var bs []u8 = make([]u8, 0)
-            if args[0].kind == 5 && args[0].arr_cell >= 0 {
-                arr := heap_get(m, args[0].arr_cell)
-                var k i64 = 0
-                for k < args[0].length {
-                    push(mut bs, u8(heap_get(m, arr.elems[args[0].offset + k]).ival & 255))
-                    k++
-                }
+        if mn == "EncodedLen" && len(args) >= 1 {
+            n := args[0].ival
+            if raw_np == 1 {
+                return val_int((n * 8 + 5) / 6, "int")
             }
+            return val_int(((n + 2) / 3) * 4, "int")
+        }
+        if mn == "DecodedLen" && len(args) >= 1 {
+            n := args[0].ival
+            if raw_np == 1 {
+                return val_int((n * 6) / 8, "int")
+            }
+            return val_int((n / 4) * 3, "int")
+        }
+        if mn == "Encode" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 {
+            src_bs := stdlib_val_to_bytes(mut m, args[1])
+            enc := stdlib_b64_encode(src_bs, raw_np, url_s)
+            darr := heap_get(m, args[0].arr_cell)
+            var k i64 = 0
+            for k < len(enc) && k < args[0].length {
+                heap_set(mut m, darr.elems[args[0].offset + k], val_int(str_byte(enc, k), "uint8"))
+                k++
+            }
+            return val_nil()
+        }
+        if mn == "Decode" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 {
+            src_bs := stdlib_val_to_bytes(mut m, args[1])
+            bz, err := stdlib_b64_decode(bytes_to_str(src_bs), url_s)
+            darr := heap_get(m, args[0].arr_cell)
+            var k i64 = 0
+            for k < len(bz) && k < args[0].length {
+                heap_set(mut m, darr.elems[args[0].offset + k], val_int(i64(bz[k]), "uint8"))
+                k++
+            }
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, val_int(k, "int")))
+            if len(err) > 0 {
+                push(mut mv.elems, heap_alloc(mut m, val_str(err)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            }
+            return mv
+        }
+        if mn == "EncodeToString" && len(args) >= 1 {
+            bs := stdlib_val_to_bytes(mut m, args[0])
             return val_str(stdlib_b64_encode(bs, raw_np, url_s))
         }
         if mn == "DecodeString" && len(args) >= 1 {
@@ -2788,51 +2828,191 @@ func gno_format_time_layout(sec i64, layout str) str {
     return out
 }
 
-func eval_time_method(tv Ref[GnoVal], tmn str, args []Ref[GnoVal]) Ref[GnoVal] {
-    if tmn == "Unix" { return val_int(tv.ival, "int64") }
-    if tmn == "UnixMilli" { return val_int(tv.ival * 1000, "int64") }
-    if tmn == "UnixMicro" { return val_int(tv.ival * 1000000, "int64") }
-    if tmn == "UnixNano" { return val_int(tv.ival * 1000000000, "int64") }
+func gno_utc_to_unix(y_in i64, mo_in i64, d_in i64, hh i64, mm i64, ss i64) i64 {
+    var y i64 = y_in
+    var mo i64 = mo_in
+    if mo <= 2 { y = y - 1 }
+    var era i64 = y / 400
+    if y < 0 { era = (y - 399) / 400 }
+    yoe := y - era * 400
+    var mp i64 = mo - 3
+    if mo <= 2 { mp = mo + 9 }
+    doy := (153 * mp + 2) / 5 + d_in - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    days := era * 146097 + doe - 719468
+    return days * 86400 + hh * 3600 + mm * 60 + ss
+}
+
+func gno_make_time_val(mut m Ref[GnoMachine], y i64, mo i64, d i64, hh i64, mm i64, ss i64, ns_str str, loc str) Ref[GnoVal] {
+    var tv Ref[GnoVal] = make_val(6, "time.Time")
+    tv.def_pkg = "time"
+    tv.owner_pkg = m.cur_pkg
+    tv.alloc_gen = m.frame_alloc_gen
+    tv.ival = gno_utc_to_unix(y, mo, d, hh, mm, ss)
+    push(mut tv.field_names, "_y")
+    map_set(mut tv.field_cells, "_y", heap_alloc(mut m, val_int(y, "int")))
+    push(mut tv.field_names, "_mo")
+    map_set(mut tv.field_cells, "_mo", heap_alloc(mut m, val_int(mo, "int")))
+    push(mut tv.field_names, "_d")
+    map_set(mut tv.field_cells, "_d", heap_alloc(mut m, val_int(d, "int")))
+    push(mut tv.field_names, "_h")
+    map_set(mut tv.field_cells, "_h", heap_alloc(mut m, val_int(hh, "int")))
+    push(mut tv.field_names, "_mi")
+    map_set(mut tv.field_cells, "_mi", heap_alloc(mut m, val_int(mm, "int")))
+    push(mut tv.field_names, "_s")
+    map_set(mut tv.field_cells, "_s", heap_alloc(mut m, val_int(ss, "int")))
+    push(mut tv.field_names, "_ns")
+    map_set(mut tv.field_cells, "_ns", heap_alloc(mut m, val_str(ns_str)))
+    push(mut tv.field_names, "_loc")
+    var lstr str = loc
+    if len(lstr) == 0 { lstr = "UTC" }
+    map_set(mut tv.field_cells, "_loc", heap_alloc(mut m, val_str(lstr)))
+    return tv
+}
+
+func eval_time_method(mut m Ref[GnoMachine], tv_in Ref[GnoVal], tmn str, args []Ref[GnoVal]) Ref[GnoVal] {
+    var tv Ref[GnoVal] = tv_in
+    if !is_nil(tv) && tv.kind == 7 && tv.target_cell >= 0 {
+        tv = heap_get(m, tv.target_cell)
+    }
+    has_fields := map_has(tv.field_cells, "_y")
+    var unix_sec i64 = tv.ival
+    if has_fields == 1 && unix_sec == 0 {
+        fy0 := heap_get(m, map_get(tv.field_cells, "_y")).ival
+        fmo0 := heap_get(m, map_get(tv.field_cells, "_mo")).ival
+        fd0 := heap_get(m, map_get(tv.field_cells, "_d")).ival
+        fh0 := heap_get(m, map_get(tv.field_cells, "_h")).ival
+        fmi0 := heap_get(m, map_get(tv.field_cells, "_mi")).ival
+        fs0 := heap_get(m, map_get(tv.field_cells, "_s")).ival
+        if !(fy0 == 1 && fmo0 == 1 && fd0 == 1 && fh0 == 0 && fmi0 == 0 && fs0 == 0) {
+            unix_sec = gno_utc_to_unix(fy0, fmo0, fd0, fh0, fmi0, fs0)
+        }
+    }
+    if tmn == "Unix" { return val_int(unix_sec, "int64") }
+    if tmn == "UnixMilli" { return val_int(unix_sec * 1000, "int64") }
+    if tmn == "UnixMicro" { return val_int(unix_sec * 1000000, "int64") }
+    if tmn == "UnixNano" { return val_int(unix_sec * 1000000000, "int64") }
     if tmn == "IsZero" {
+        if has_fields == 1 {
+            fy := heap_get(m, map_get(tv.field_cells, "_y")).ival
+            fmo := heap_get(m, map_get(tv.field_cells, "_mo")).ival
+            fd := heap_get(m, map_get(tv.field_cells, "_d")).ival
+            fh := heap_get(m, map_get(tv.field_cells, "_h")).ival
+            fmi := heap_get(m, map_get(tv.field_cells, "_mi")).ival
+            fs := heap_get(m, map_get(tv.field_cells, "_s")).ival
+            if fy == 1 && fmo == 1 && fd == 1 && fh == 0 && fmi == 0 && fs == 0 {
+                return val_bool(1)
+            }
+            return val_bool(0)
+        }
         if tv.ival == 0 { return val_bool(1) }
         return val_bool(0)
     }
+    if tmn == "IsDST" { return val_bool(0) }
     if tmn == "UTC" || tmn == "Local" { return tv }
-    if tmn == "String" { return val_str(gno_format_time_layout(tv.ival, "2006-01-02 15:04:05 +0000 UTC")) }
+    if tmn == "String" {
+        if has_fields == 1 {
+            return val_str(val_format(m, tv))
+        }
+        return val_str(gno_format_time_layout(unix_sec, "2006-01-02 15:04:05 +0000 UTC"))
+    }
     if tmn == "Format" {
         var lay str = "2006-01-02T15:04:05Z07:00"
         if len(args) >= 1 && !is_nil(args[0]) { lay = args[0].sval }
-        return val_str(gno_format_time_layout(tv.ival, lay))
+        return val_str(gno_format_time_layout(unix_sec, lay))
     }
     if tmn == "Before" && len(args) >= 1 && !is_nil(args[0]) {
-        if tv.ival < args[0].ival { return val_bool(1) }
+        if unix_sec < args[0].ival { return val_bool(1) }
         return val_bool(0)
     }
     if tmn == "After" && len(args) >= 1 && !is_nil(args[0]) {
-        if tv.ival > args[0].ival { return val_bool(1) }
+        if unix_sec > args[0].ival { return val_bool(1) }
         return val_bool(0)
     }
     if tmn == "Equal" && len(args) >= 1 && !is_nil(args[0]) {
-        if tv.ival == args[0].ival { return val_bool(1) }
+        if unix_sec == args[0].ival { return val_bool(1) }
         return val_bool(0)
     }
     if tmn == "Add" && len(args) >= 1 && !is_nil(args[0]) {
-        var nt Ref[GnoVal] = make_val(6, "time.Time")
-        nt.ival = tv.ival + (args[0].ival / 1000000000)
-        return nt
+        ns := unix_sec + (args[0].ival / 1000000000)
+        ay, amo, ad, ahh, amm, ass := gno_unix_to_utc(ns)
+        return gno_make_time_val(mut m, ay, amo, ad, ahh, amm, ass, "", "UTC")
     }
     if tmn == "Sub" && len(args) >= 1 && !is_nil(args[0]) {
-        return val_int((tv.ival - args[0].ival) * 1000000000, "time.Duration")
+        return val_int((unix_sec - args[0].ival) * 1000000000, "time.Duration")
     }
     if tmn == "Truncate" { return tv }
-    y, mo, d, hh, mm, ss := gno_unix_to_utc(tv.ival)
+    if tmn == "UnmarshalText" && len(args) >= 1 {
+        var txt str = ""
+        if args[0].kind == 5 {
+            txt = bytes_to_str(stdlib_val_to_bytes(mut m, args[0]))
+        } else if args[0].kind == 3 {
+            txt = args[0].sval
+        }
+        if len(txt) >= 19 && has_fields == 1 {
+            uy := str_to_i64(str_slice(txt, 0, 4))
+            umo := str_to_i64(str_slice(txt, 5, 7))
+            ud := str_to_i64(str_slice(txt, 8, 10))
+            uh := str_to_i64(str_slice(txt, 11, 13))
+            umi := str_to_i64(str_slice(txt, 14, 16))
+            us := str_to_i64(str_slice(txt, 17, 19))
+            heap_set(mut m, map_get(tv.field_cells, "_y"), val_int(uy, "int"))
+            heap_set(mut m, map_get(tv.field_cells, "_mo"), val_int(umo, "int"))
+            heap_set(mut m, map_get(tv.field_cells, "_d"), val_int(ud, "int"))
+            heap_set(mut m, map_get(tv.field_cells, "_h"), val_int(uh, "int"))
+            heap_set(mut m, map_get(tv.field_cells, "_mi"), val_int(umi, "int"))
+            heap_set(mut m, map_get(tv.field_cells, "_s"), val_int(us, "int"))
+            var frac str = ""
+            if len(txt) > 19 && str_byte(txt, 19) == 46 {
+                var fi i64 = 20
+                for fi < len(txt) && str_byte(txt, fi) >= 48 && str_byte(txt, fi) <= 57 {
+                    fi++
+                }
+                frac = str_slice(txt, 19, fi)
+            }
+            heap_set(mut m, map_get(tv.field_cells, "_ns"), val_str(frac))
+            heap_set(mut m, map_get(tv.field_cells, "_loc"), val_str("UTC"))
+            tv.ival = gno_utc_to_unix(uy, umo, ud, uh, umi, us)
+        }
+        return val_nil()
+    }
+    var y i64 = 1970
+    var mo i64 = 1
+    var d i64 = 1
+    var hh i64 = 0
+    var mm i64 = 0
+    var ss i64 = 0
+    if has_fields == 1 {
+        y = heap_get(m, map_get(tv.field_cells, "_y")).ival
+        mo = heap_get(m, map_get(tv.field_cells, "_mo")).ival
+        d = heap_get(m, map_get(tv.field_cells, "_d")).ival
+        hh = heap_get(m, map_get(tv.field_cells, "_h")).ival
+        mm = heap_get(m, map_get(tv.field_cells, "_mi")).ival
+        ss = heap_get(m, map_get(tv.field_cells, "_s")).ival
+    } else {
+        y, mo, d, hh, mm, ss = gno_unix_to_utc(unix_sec)
+    }
     if tmn == "Year" { return val_int(y, "int") }
     if tmn == "Month" { return val_int(mo, "time.Month") }
     if tmn == "Day" { return val_int(d, "int") }
     if tmn == "Hour" { return val_int(hh, "int") }
     if tmn == "Minute" { return val_int(mm, "int") }
     if tmn == "Second" { return val_int(ss, "int") }
-    return val_str(gno_format_time_layout(tv.ival, "2006-01-02T15:04:05Z"))
+    if tmn == "Clock" {
+        var mv Ref[GnoVal] = make_val(10, "multi")
+        push(mut mv.elems, heap_alloc(mut m, val_int(hh, "int")))
+        push(mut mv.elems, heap_alloc(mut m, val_int(mm, "int")))
+        push(mut mv.elems, heap_alloc(mut m, val_int(ss, "int")))
+        return mv
+    }
+    if tmn == "Date" {
+        var mv Ref[GnoVal] = make_val(10, "multi")
+        push(mut mv.elems, heap_alloc(mut m, val_int(y, "int")))
+        push(mut mv.elems, heap_alloc(mut m, val_int(mo, "time.Month")))
+        push(mut mv.elems, heap_alloc(mut m, val_int(d, "int")))
+        return mv
+    }
+    return val_str(gno_format_time_layout(unix_sec, "2006-01-02T15:04:05Z"))
 }
 
 // =========================================================================

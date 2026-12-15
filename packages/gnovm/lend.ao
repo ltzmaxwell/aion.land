@@ -627,9 +627,16 @@ func nonesc_walk_expr(
             k++
         }
         push(mut sub_lits, lid)
+        var sub_tracked Map[i64, i64] = make(Map[i64, i64])
+        tks := map_keys(tracked)
+        var tki i64 = 0
+        for tki < len(tks) {
+            map_set(mut sub_tracked, tks[tki], map_get(tracked, tks[tki]))
+            tki++
+        }
         var si i64 = 0
         for si < len(e.body) {
-            nonesc_walk_stmt(mut ctx, e.body[si], mut sub_scope, mut tracked, sub_lits)
+            nonesc_walk_stmt(mut ctx, e.body[si], mut sub_scope, mut sub_tracked, sub_lits)
             si++
         }
     case 15:

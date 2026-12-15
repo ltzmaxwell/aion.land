@@ -5307,7 +5307,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:7ec6c29227526ce40e130011ee3ff6c0792f66278dba458364d253bfe053844e",
-      "verdict": "KnownIssue M58-out_mismatch"
+      "verdict": "Clean"
     },
     {
       "file": "bin1.gno",
@@ -5321,7 +5321,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:18b4718238b27b9c1c6916aec13298f4ec794f66388f9c4a2132c67dab4dc642",
-      "verdict": "KnownIssue M58-out_mismatch"
+      "verdict": "Clean"
     },
     {
       "file": "bin3.gno",
@@ -11761,7 +11761,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:0fff496ddc552aefb3c7d53e3d019cb41627d79af2ab509b449498d0a8f51b1f",
-      "verdict": "KnownIssue M58-out_mismatch"
+      "verdict": "Clean"
     },
     {
       "file": "heap_item_value.gno",
@@ -12153,7 +12153,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:1c2af6d142ebff4d9c81631b136722850a9cbfaba9246d68a551c66ac737deb9",
-      "verdict": "KnownIssue M58-runtime_err"
+      "verdict": "Clean"
     },
     {
       "file": "import10.gno",
@@ -15765,7 +15765,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:34c00c89c57dbe200a32ee36409e671a1182ea14be0a54ddd4c8a9a1eefefba2",
-      "verdict": "KnownIssue M58-out_mismatch"
+      "verdict": "Clean"
     },
     {
       "file": "math4.gno",
@@ -35855,7 +35855,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:5203da5558a24621a63eb9a23ed9f977748eef2e7dc8fa0599b6c36b33e8495a",
-      "verdict": "KnownIssue M58-runtime_err"
+      "verdict": "Clean"
     },
     {
       "file": "zrealm_crossrealm38.gno",
@@ -36387,7 +36387,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:4d99812031eb7356ffcb359491eea2600ee5e89e161aa4923c7d0eebfda72b40",
-      "verdict": "KnownIssue M58-runtime_err"
+      "verdict": "Clean"
     },
     {
       "file": "zrealm_cur_decl_import_implicit.gno",
@@ -37689,7 +37689,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:7cd8216cc896a2f87d2a29d3ab2efd95bc57bd044fe598b00fc2f62e6d33eb8d",
-      "verdict": "KnownIssue M58-runtime_err"
+      "verdict": "Clean"
     },
     {
       "file": "zrealm_entry_iface_wrap_ifacev.gno",
@@ -37885,7 +37885,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:8bc57201ad9844c38570d48a366549e6ab0849b73a3bbb986da1618f280dc4c3",
-      "verdict": "KnownIssue M58-err_mismatch"
+      "verdict": "Clean"
     },
     {
       "file": "zrealm_entry_pfunc_recvr.gno",
@@ -44059,7 +44059,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:552936dcd36b9aae7e7aa08aa783345fdff075594758f85fec3e6b087181a9c9",
-      "verdict": "KnownIssue M58-err_mismatch"
+      "verdict": "Clean"
     },
     {
       "file": "zrealm_s3u_rv4_15.gno",
@@ -44073,7 +44073,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:17aa9359308e6100b0ace030909c973c9d5429e51f09ec6704de7f312ef4c302",
-      "verdict": "KnownIssue M58-err_mismatch"
+      "verdict": "Clean"
     },
     {
       "file": "zrealm_s3u_rv4_2.gno",
@@ -44927,7 +44927,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:4abb6d08787edfad50150955224748160f7a25863698ff490d901934ae083389",
-      "verdict": "KnownIssue M58-runtime_err"
+      "verdict": "Clean"
     },
     {
       "file": "zrealm_trust_direct_chain.gno",
@@ -45263,7 +45263,7 @@
       "has_gas": false,
       "has_stacktrace": false,
       "sha256": "sha256:4e64006eb769d6765b529eb3f7c07b639e401d38720d147c34d93337fc3560df",
-      "verdict": "KnownIssue M58-runtime_err"
+      "verdict": "Clean"
     },
     {
       "file": "zz3_c2.gno",

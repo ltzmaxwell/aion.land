@@ -434,7 +434,13 @@ func parse_struct_fields(mut p Ref[Parser]) []Ref[GnoField] {
         fline := p_cur(p).line
         before_cnt := len(fields)
         // Check embedded field like *Base, mut *Base, *pkg.Base, Base, or pkg.Base vs named field(s) a, b Type
-        if p_cur(p).kind == 22 || (p.is_v3 == 1 && p_is_kw(p, "mut") == 1 && p_peek(p, 1).kind == 22) {
+        if p_cur(p).kind == 10 {
+            p_err(mut p, "cannot parenthesize embedded type")
+            _ = parse_type(mut p)
+        } else if p_cur(p).kind == 22 && p_peek(p, 1).kind == 10 {
+            p_err(mut p, "cannot parenthesize embedded type")
+            _ = parse_type(mut p)
+        } else if p_cur(p).kind == 22 || (p.is_v3 == 1 && p_is_kw(p, "mut") == 1 && p_peek(p, 1).kind == 22) {
             ft := parse_type(mut p)
             var ename str = ft.name
             if len(ename) == 0 && !is_nil(ft.elem) {

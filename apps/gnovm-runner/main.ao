@@ -44,7 +44,7 @@ func starts_with(s str, pre str) i64 {
     return 0
 }
 
-func load_import_recursive(ws Dir, mut m Ref[GnoMachine], parent_pkg str, ipath str, mut visiting Map[str, i64], mut stack []str) str {
+func load_import_recursive(ws Dir, ext_root Dir, mut m Ref[GnoMachine], parent_pkg str, ipath str, mut visiting Map[str, i64], mut stack []str) str {
     if starts_with(ipath, "internal/") == 1 && (parent_pkg == "main" || starts_with(parent_pkg, "gno.land/") == 1 || starts_with(parent_pkg, "filetests/") == 1) {
         return "cannot import stdlib internal/ package outside of standard library"
     }
@@ -74,6 +74,7 @@ func load_import_recursive(ws Dir, mut m Ref[GnoMachine], parent_pkg str, ipath 
     }
     map_set(mut visiting, ipath, 1)
 
+    var use_ext i64 = 0
     var dir str = "packages/gnovm/tests/examples/" + ipath
     var files []str = ws.list_dir(dir)
     if len(files) == 0 && len(ipath) > 10 && str_slice(ipath, 0, 10) == "filetests/" {
@@ -81,16 +82,19 @@ func load_import_recursive(ws Dir, mut m Ref[GnoMachine], parent_pkg str, ipath 
         files = ws.list_dir(dir)
     }
     if len(files) == 0 {
-        dir = ".upstream_gno/examples/" + ipath
-        files = ws.list_dir(dir)
+        dir = "examples/" + ipath
+        files = ext_root.list_dir(dir)
+        if len(files) > 0 { use_ext = 1 }
     }
     if len(files) == 0 && len(ipath) > 10 && str_slice(ipath, 0, 10) == "filetests/" {
-        dir = ".upstream_gno/gnovm/tests/files/" + str_slice(ipath, 10, len(ipath))
-        files = ws.list_dir(dir)
+        dir = "gnovm/tests/files/" + str_slice(ipath, 10, len(ipath))
+        files = ext_root.list_dir(dir)
+        if len(files) > 0 { use_ext = 1 }
     }
     if len(files) == 0 {
-        dir = ".upstream_gno/gnovm/stdlibs/" + ipath
-        files = ws.list_dir(dir)
+        dir = "gnovm/stdlibs/" + ipath
+        files = ext_root.list_dir(dir)
+        if len(files) > 0 { use_ext = 1 }
     }
     if len(files) == 0 {
         return "unresolved package import: " + ipath
@@ -110,12 +114,17 @@ func load_import_recursive(ws Dir, mut m Ref[GnoMachine], parent_pkg str, ipath 
     for i < len(files) {
         fn := files[i]
         if ends_with(fn, ".gno") == 1 && ends_with(fn, "_test.gno") == 0 && ends_with(fn, "_filetest.gno") == 0 {
-            src := ws.read_str(dir + "/" + fn)
+            var src str = ""
+            if use_ext == 1 {
+                src = ext_root.read_str(dir + "/" + fn)
+            } else {
+                src = ws.read_str(dir + "/" + fn)
+            }
             f, perrs := gnovm.parse_gno_file(src)
             if len(perrs) == 0 {
                 var j i64 = 0
                 for j < len(f.imports) {
-                    sub_err := load_import_recursive(ws, mut m, ipath, f.imports[j].path, mut visiting, mut next_stack)
+                    sub_err := load_import_recursive(ws, ext_root, mut m, ipath, f.imports[j].path, mut visiting, mut next_stack)
                     if len(sub_err) > 0 {
                         return sub_err
                     }
@@ -210,8 +219,18 @@ func main(os OS) i64 {
     var print_realm i64 = 0
     var print_bc_stats i64 = 0
     var arg_idx i64 = 1
+    var gnoroot_arg str = ""
     for arg_idx < io.args_len() {
         a := io.args_get(arg_idx)
+        if a == "--gnoroot" {
+            if io.args_len() <= arg_idx + 2 {
+                _ = print_usage(io)
+                return 1
+            }
+            gnoroot_arg = io.args_get(arg_idx + 1)
+            arg_idx = arg_idx + 2
+            continue
+        }
         if a == "--gas-limit" {
             if io.args_len() <= arg_idx + 2 {
                 _ = print_usage(io)
@@ -325,6 +344,23 @@ func main(os OS) i64 {
         return 1
     }
 
+    var ext_dir_path str = ".upstream_gno"
+    if len(gnoroot_arg) > 0 {
+        ext_dir_path = gnoroot_arg
+    } else {
+        d_local := os.dir(".upstream_gno")
+        d_sib := os.dir("../upstream_gno")
+        d_aion := os.dir("../aion/.upstream_gno")
+        if len(d_local.list_dir("gnovm/stdlibs")) > 0 {
+            ext_dir_path = ".upstream_gno"
+        } else if len(d_sib.list_dir("gnovm/stdlibs")) > 0 {
+            ext_dir_path = "../upstream_gno"
+        } else if len(d_aion.list_dir("gnovm/stdlibs")) > 0 {
+            ext_dir_path = "../aion/.upstream_gno"
+        }
+    }
+    var ext_root Dir = os.dir(ext_dir_path)
+
     if mode == 1 {
         var ws_c Dir = os.dir(".")
         var m_c Ref[GnoMachine] = gnovm.new_machine(gas_limit)
@@ -346,7 +382,7 @@ func main(os OS) i64 {
             if len(rp_c) == 0 { rp_c = f.pkg_name }
             var ic i64 = 0
             for ic < len(f.imports) {
-                _ = load_import_recursive(ws_c, mut m_c, rp_c, f.imports[ic].path, mut vis_c, mut stk_c)
+                _ = load_import_recursive(ws_c, ext_root, mut m_c, rp_c, f.imports[ic].path, mut vis_c, mut stk_c)
                 ic++
             }
         }
@@ -411,7 +447,7 @@ func main(os OS) i64 {
     }
     var i i64 = 0
     for i < len(f.imports) {
-        ierr := load_import_recursive(ws, mut m, root_pkg, f.imports[i].path, mut visiting, mut stack)
+        ierr := load_import_recursive(ws, ext_root, mut m, root_pkg, f.imports[i].path, mut visiting, mut stack)
         if len(ierr) > 0 {
             _ = io.println(ierr)
             return 1

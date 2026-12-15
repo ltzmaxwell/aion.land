@@ -6,13 +6,13 @@ Every number below is measured directly against the **FULL** upstream test suite
 ## 1. Full-Denominator Upstream GnoVM / Go Conformance Ledger (`4,480` Files)
 
 - **Total tracked upstream files:** `4480` (`3251` all non-extern `gnovm/tests/files/**/*.gno` + `1229` upstream-Clean `#6344` `gocorpus` out of `2,500` total; `1,205` upstream `Unsupported`, `52` `KnownIssue`, `14` `KnownDivergence`; every file SHA-256 pinned)
-- **Clean (strict multi-section match, `0` Perceus RC leaks, `0` OOG fakes):** `4010 / 4480` (`89.5%`)
-  - All upstream GnoVM filetests (`3,251` non-extern): `2818 / 3251` (`86.7%`)
+- **Clean (strict multi-section match, `0` Perceus RC leaks, `0` OOG fakes):** `4023 / 4480` (`89.8%`)
+  - All upstream GnoVM filetests (`3,251` non-extern): `2831 / 3251` (`87.1%`)
   - Upstream-Clean `#6344` Go corpus (`1,229`): `1192 / 1229` (`97.0%`)
-- **KnownIssue (explicitly tracked, never hidden):** `470 / 4480` (`10.5%`)
+- **KnownIssue (explicitly tracked, never hidden):** `457 / 4480` (`10.2%`)
 - **PR `#6495` + PR `#6580` Interrealm Security Suite (under strict `TypeCheckError`):** **`226 / 226` (`100.0%`)**
 - **Strict consensus oracle status:** `// TypeCheckError:` `558/688`, `// Gas:` `0/47`, `// Realm:` `0/66`, `// Stacktrace:` `18/30`
-- **Two-sided ledger drift:** `0` (`python3 eval/ledger.py --self-test --verify --runner ./bin/gnovm`, `13/13` canaries)
+- **Two-sided ledger drift:** `0` (`python3 eval/ledger.py --self-test --verify --runner ./bin/gnovm`, `13/13` canaries; requires upstream `gnolang/gno` `88512d7` helper packages auto-detected at `.upstream_gno`, `../upstream_gno`, or `../aion/.upstream_gno`, or via `--gnoroot`)
 
 | Bucket | Clean | Total | Rate | Honest Notes |
 | :--- | ---: | ---: | ---: | :--- |
@@ -21,7 +21,7 @@ Every number below is measured directly against the **FULL** upstream test suite
 | `gnovm_gas` | 1 | 48 | 2.1% | Upstream `gas/*.gno` exact consensus gas-schedule tests (`// Gas:`) |
 | `gnovm_recover_misc` | 7 | 9 | 77.8% | Upstream `recover/`, `revive/`, `exploit/`, `govdao/` tests |
 | `gnovm_storage` | 3 | 12 | 25.0% | Upstream `storage/*.gno` Amino/store persistence tests (`// Realm:`) |
-| `gnovm_top_general` | 1502 | 1751 | 85.8% | All remaining top-level upstream `gnovm/tests/files/*.gno` tests |
+| `gnovm_top_general` | 1508 | 1751 | 86.1% | All remaining top-level upstream `gnovm/tests/files/*.gno` tests |
 | `gnovm_types` | 465 | 483 | 96.3% | Upstream `types/*.gno` type-system & typechecker tests |
 | `gocorpus_6344_compile` | 363 | 363 | 100.0% | Go/Gno #6344 valid compile checks (`--check-only`) |
 | `gocorpus_6344_errorcheck` | 407 | 439 | 92.7% | Go/Gno #6344 line-accurate negative typechecker tests |
@@ -30,8 +30,8 @@ Every number below is measured directly against the **FULL** upstream test suite
 | `interrealm_6495_lend` | 135 | 135 | 100.0% | PR #6495 lent-closure & callback isolation |
 | `interrealm_6495_recover` | 31 | 31 | 100.0% | PR #6495 cross-boundary panic/recover |
 | `interrealm_6580_v3` | 46 | 46 | 100.0% | PR #6580 v3 mut/scoped/ro rules (strict `--check-only` `// TypeCheckError:` verified) |
-| `zrealm_general` | 503 | 609 | 82.6% | All 609 upstream general `zrealm_*` realm state/storage/banker/cross tests |
-| **TOTAL** | **4010** | **4480** | **89.5%** | **Two-sided SHA-256 verified, 0 Perceus leaks** |
+| `zrealm_general` | 510 | 609 | 83.7% | All 609 upstream general `zrealm_*` realm state/storage/banker/cross tests |
+| **TOTAL** | **4023** | **4480** | **89.8%** | **Two-sided SHA-256 verified, 0 Perceus leaks** |
 
 ## 2. Transparent Proof & Trust Audit (`trust_summary`)
 
@@ -46,10 +46,10 @@ All 44 `aion.land` packages certify with `status=proven unknown=0` purely via `.
 
 | Package Group | Certified Packages | Cert Status | Proven Obligations | Solver Breakdown | `proven_fns` | `runtime_checked_fns` | `unsafe_fns` |
 | :--- | ---: | :--- | ---: | :--- | ---: | ---: | ---: |
-| `packages/gnovm` | 1 | `proven` | 762/762 | 755 builtin + 7 Z3 | 195 | 580 | 0 |
+| `packages/gnovm` | 1 | `proven` | 762/762 | 755 builtin + 7 Z3 | 195 | 582 | 0 |
 | `packages/tm2` (`tm2` + 28 subpackages) | 29 | `proven` | 752/752 | 752 builtin | 255 | 912 | 0 |
 | `packages/aionland` (`aionland` + 13 subpackages) | 14 | `proven` | 203/203 | 203 builtin | 59 | 328 | 0 |
-| **TOTAL (`aion.land`)** | **44** | **`proven`** | **1,717/1,717** | **1,710 builtin + 7 Z3 (`unknown=0`)** | **509** | **1,820** | **0** |
+| **TOTAL (`aion.land`)** | **44** | **`proven`** | **1,717/1,717** | **1,710 builtin + 7 Z3 (`unknown=0`)** | **509** | **1,822** | **0** |
 | `../aion/packages/llm` *(AI precompile dep)* | 1 | `proven` | 189/189 | 189 builtin | 102 | 152 | 0 |
 
 *(Top-level facade breakdown: `packages/tm2` facade = `49/49` [12 `proven_fns`, 57 `runtime_checked_fns`, 0 `unsafe_fns`]; `packages/aionland` facade = `47/47` [9 `proven_fns`, 12 `runtime_checked_fns`, 0 `unsafe_fns`].)*
