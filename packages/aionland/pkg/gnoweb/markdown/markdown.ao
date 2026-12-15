@@ -109,13 +109,55 @@ func md_has_prefix(s str, pre str) bool {
     return str_slice(s, 0, len(pre)) == pre
 }
 
-// Strict XSS URL validator (mirrors ext_links.go / ext_imgvalidator.go).
+// Strict allowlist XSS URL validator (strips all ASCII whitespace & control chars,
+// rejects entity-obfuscated schemes, and allows only safe relative URLs or http/https/mailto/ipfs).
 func is_safe_href(raw_url str) bool {
-    low := to_lower_ascii(raw_url)
-    if md_has_prefix(low, "javascript:") { return false }
-    if md_has_prefix(low, "vbscript:")   { return false }
-    if md_has_prefix(low, "data:")       { return false }
-    return true
+    var clean str = ""
+    var i i64 = 0
+    for i < len(raw_url) {
+        b := str_byte(raw_url, i)
+        if b > 32 && b != 127 {
+            clean = clean + str_slice(raw_url, i, i + 1)
+        }
+        i++
+    }
+    if len(clean) == 0 {
+        return false
+    }
+    low := to_lower_ascii(clean)
+    // Relative paths, fragments, query-only, and Gno $mode links are always safe
+    first := str_byte(low, 0)
+    if first == 47 || first == 35 || first == 63 || first == 46 || first == 36 {
+        // Reject protocol-relative "//evil" only? Relative "/r/..." is safe; "//" still uses current scheme
+        return true
+    }
+    // Check if there is a scheme separator ':' before any '/', '?', '#'
+    var colon_pos i64 = -1
+    var k i64 = 0
+    for k < len(low) {
+        c := str_byte(low, k)
+        if c == 58 { // ':'
+            colon_pos = k
+            break
+        }
+        if c == 47 || c == 63 || c == 35 {
+            break
+        }
+        k++
+    }
+    if colon_pos < 0 {
+        // Reject entity-obfuscated scheme attempts like "&#106;avascript&#58;alert(1)"
+        if str_find(low, "&#") >= 0 {
+            return false
+        }
+        return true
+    }
+    // Has a scheme: allow ONLY strict safe allowlist!
+    if md_has_prefix(low, "http://") { return true }
+    if md_has_prefix(low, "https://") { return true }
+    if md_has_prefix(low, "mailto:") { return true }
+    if md_has_prefix(low, "ipfs://") { return true }
+    return false
 }
 
 func slugify_heading(title str) str {
@@ -238,10 +280,56 @@ func render_inline(s str) str {
                 continue
             }
         }
+        // @mention -> <a href="/u/username">@username</a> (when at start or after space)
+        if b == 64 && (i == 0 || str_byte(s, i - 1) == 32 || str_byte(s, i - 1) == 40) {
+            var j i64 = i + 1
+            for j < n {
+                c := str_byte(s, j)
+                ok_u := (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+                if !ok_u { break }
+                j++
+            }
+            if j - (i + 1) >= 2 {
+                uname := str_slice(s, i + 1, j)
+                out = out + "<a href=\"/u/" + html_escape(uname) + "\">@" + html_escape(uname) + "</a>"
+                i = j
+                continue
+            }
+        }
         out = out + html_escape(str_slice(s, i, i + 1))
         i++
     }
     return out
+}
+
+func md_split_table_cells(ln str) []str {
+    var s str = ln
+    if len(s) > 0 && str_byte(s, 0) == 124 { s = str_slice(s, 1, len(s)) }
+    if len(s) > 0 && str_byte(s, len(s) - 1) == 124 { s = str_slice(s, 0, len(s) - 1) }
+    var out []str = make([]str, 0)
+    var pos i64 = 0
+    for pos <= len(s) {
+        var end i64 = pos
+        for end < len(s) && str_byte(s, end) != 124 { end++ }
+        var cell str = str_slice(s, pos, end)
+        for len(cell) > 0 && str_byte(cell, 0) == 32 { cell = str_slice(cell, 1, len(cell)) }
+        for len(cell) > 0 && str_byte(cell, len(cell) - 1) == 32 { cell = str_slice(cell, 0, len(cell) - 1) }
+        push(mut out, cell)
+        if end == len(s) { break }
+        pos = end + 1
+    }
+    return out
+}
+
+func md_is_table_sep(ln str) bool {
+    if len(ln) < 3 || str_find(ln, "-") < 0 { return false }
+    var i i64 = 0
+    for i < len(ln) {
+        b := str_byte(ln, i)
+        if b != 124 && b != 45 && b != 58 && b != 32 && b != 9 { return false }
+        i++
+    }
+    return true
 }
 
 // =========================================================================
@@ -260,6 +348,8 @@ func render_markdown(md str) RenderResult {
     var pos i64 = 0
     var in_code bool = false
     var in_list bool = false
+    var in_table bool = false
+    var table_has_body bool = false
     var depth i64 = 0
 
     for pos <= n {
@@ -267,28 +357,9 @@ func render_markdown(md str) RenderResult {
         for end < n && str_byte(md, end) != 10 {
             end++
         }
-        ln := str_slice(md, pos, end)
+        var ln str = str_slice(md, pos, end)
         if len(ln) > 0 && str_byte(ln, len(ln) - 1) == 13 {
-            // strip CR
-            var clean str = str_slice(ln, 0, len(ln) - 1)
-            // use clean below by re-running with clean? Handle directly:
-            if md_has_prefix(clean, "```") {
-                if !in_code {
-                    if in_list {
-                html = html + "</ul>\n"
-                in_list = false
-            }
-                    lang := str_slice(clean, 3, len(clean))
-                    html = html + "<pre class=\"code-block\" data-lang=\"" + html_escape(lang) + "\"><code>"
-                    in_code = true
-                } else {
-                    html = html + "</code></pre>\n"
-                    in_code = false
-                }
-                if end == n { break }
-                pos = end + 1
-                continue
-            }
+            ln = str_slice(ln, 0, len(ln) - 1)
         }
 
         // Fenced code blocks ```
@@ -298,6 +369,12 @@ func render_markdown(md str) RenderResult {
                 html = html + "</ul>\n"
                 in_list = false
             }
+                if in_table {
+                    if table_has_body { html = html + "</tbody>" }
+                    html = html + "</table>\n"
+                    in_table = false
+                    table_has_body = false
+                }
                 lang := str_slice(ln, 3, len(ln))
                 html = html + "<pre class=\"code-block\" data-lang=\"" + html_escape(lang) + "\"><code>"
                 in_code = true
@@ -311,6 +388,79 @@ func render_markdown(md str) RenderResult {
         }
         if in_code {
             html = html + html_escape(ln) + "\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+
+        // GFM Tables: | col1 | col2 |
+        if len(ln) >= 3 && str_byte(ln, 0) == 124 && str_find(str_slice(ln, 1, len(ln)), "|") >= 0 {
+            if in_list {
+                html = html + "</ul>\n"
+                in_list = false
+            }
+            if !in_table {
+                in_table = true
+                table_has_body = false
+                cells := md_split_table_cells(ln)
+                html = html + "<table><thead><tr>"
+                var ci i64 = 0
+                for ci < len(cells) {
+                    html = html + "<th>" + render_inline(cells[ci]) + "</th>"
+                    ci++
+                }
+                html = html + "</tr></thead>\n"
+            } else if md_is_table_sep(ln) {
+                // separator row | --- | --- |
+            } else {
+                if !table_has_body {
+                    html = html + "<tbody>\n"
+                    table_has_body = true
+                }
+                cells := md_split_table_cells(ln)
+                html = html + "<tr>"
+                var ci i64 = 0
+                for ci < len(cells) {
+                    html = html + "<td>" + render_inline(cells[ci]) + "</td>"
+                    ci++
+                }
+                html = html + "</tr>\n"
+            }
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if in_table {
+            if table_has_body { html = html + "</tbody>" }
+            html = html + "</table>\n"
+            in_table = false
+            table_has_body = false
+        }
+
+        // Safe <details> / <summary>...</summary> / </details>
+        if ln == "<details>" {
+            if in_list {
+                html = html + "</ul>\n"
+                in_list = false
+            }
+            html = html + "<details>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if ln == "</details>" {
+            if in_list {
+                html = html + "</ul>\n"
+                in_list = false
+            }
+            html = html + "</details>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(ln, "<summary>") && len(ln) >= 19 && str_slice(ln, len(ln) - 10, len(ln)) == "</summary>" {
+            inner_s := str_slice(ln, 9, len(ln) - 10)
+            html = html + "<summary>" + render_inline(inner_s) + "</summary>\n"
             if end == n { break }
             pos = end + 1
             continue
@@ -382,7 +532,7 @@ func render_markdown(md str) RenderResult {
             continue
         }
 
-        // Alerts & Blockquotes
+        // All 5 GitHub/GnoMD Alerts & Blockquotes
         if md_has_prefix(ln, "> [!NOTE]") {
             if in_list {
                 html = html + "</ul>\n"
@@ -393,12 +543,42 @@ func render_markdown(md str) RenderResult {
             pos = end + 1
             continue
         }
+        if md_has_prefix(ln, "> [!TIP]") {
+            if in_list {
+                html = html + "</ul>\n"
+                in_list = false
+            }
+            html = html + "<div class=\"gno-alert gno-alert-tip\"><strong>Tip</strong></div>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(ln, "> [!IMPORTANT]") {
+            if in_list {
+                html = html + "</ul>\n"
+                in_list = false
+            }
+            html = html + "<div class=\"gno-alert gno-alert-important\"><strong>Important</strong></div>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
         if md_has_prefix(ln, "> [!WARNING]") {
             if in_list {
                 html = html + "</ul>\n"
                 in_list = false
             }
             html = html + "<div class=\"gno-alert gno-alert-warning\"><strong>Warning</strong></div>\n"
+            if end == n { break }
+            pos = end + 1
+            continue
+        }
+        if md_has_prefix(ln, "> [!CAUTION]") {
+            if in_list {
+                html = html + "</ul>\n"
+                in_list = false
+            }
+            html = html + "<div class=\"gno-alert gno-alert-caution\"><strong>Caution</strong></div>\n"
             if end == n { break }
             pos = end + 1
             continue
@@ -452,6 +632,10 @@ func render_markdown(md str) RenderResult {
     }
     if in_list {
         html = html + "</ul>\n"
+    }
+    if in_table {
+        if table_has_body { html = html + "</tbody>" }
+        html = html + "</table>\n"
     }
     return RenderResult{html: html, toc: toc, description: desc}
 }

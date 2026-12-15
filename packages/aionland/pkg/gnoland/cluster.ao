@@ -187,6 +187,11 @@ func build_testchain_genesis(chain_id str, val_count i64) (GenesisDoc, GnoGenesi
     push(mut gs.balances, GenesisBalance{address: bob, amount: vm.ugnot_coins(100000000), lock_until_height: 0})
     push(mut gs.balances, GenesisBalance{address: charlie, amount: vm.ugnot_coins(100000000), lock_until_height: 0})
     push(mut gs.balances, GenesisBalance{address: faucet, amount: vm.ugnot_coins(1000000000), lock_until_height: 0})
+    // Pre-fund canonical upstream gno.land `test1` secp256k1 account for 1:1 upstream gnokey interop!
+    test1_addr, t1_err := crypto.address_from_bech32("g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5")
+    if t1_err == "" {
+        push(mut gs.balances, GenesisBalance{address: test1_addr, amount: vm.ugnot_coins(10000000000000), lock_until_height: 0})
+    }
 
     // 1. gno.land/r/gnoland/home
     home_src := "package home\nfunc Render(p string) string {\n\treturn \"# Aion.land Live 4-Node BFT2 Testchain\\n\\nWelcome to **aion.land** — 1:1 gno.land in pure zero-GC formally verified Aion.\\n\\n## Flagship Apps\\n- [AI Prediction Market & Verifiable AI Judge Console](/predict) *(Zero-ZK 1-Layer Fraud Proofs + gnoprove Escrow)*\\n- [Verifiable AI Judge Court (`/r/aion/ai_judge`)](/r/aion/ai_judge)\\n- [AI Prediction Market Realm (`/r/aion/predict`)](/r/aion/predict)\\n\\n## Live Core Realms\\n- [Live Block Explorer & 4-Node Quorum](/explorer)\\n- [Interactive Playground & gnoprove Verifier](/playground)\\n- [Verified Vault (gnoprove certified)](/r/demo/vault)\\n- [Counter Realm](/r/demo/counter)\\n- [Message Boards](/r/demo/boards)\\n- [GRC20 AION Token](/r/demo/grc20)\\n- [GovDAO Governance](/r/gov/dao)\\n- [User Registry](/r/sys/users)\\n- [AVL Pure Library](/p/demo/avl)\\n\"\n}\n"
@@ -504,7 +509,8 @@ func gnoland_bft_handle_precommit(mut nd Ref[GnoLandNode], prevotes_wire str, ts
         }
         i++
     }
-    pc, did_pc, pcerr := consensus.cs_enter_precommit(mut cs, cs.round, ts_sec)
+    cur_r := cs.round
+    pc, did_pc, pcerr := consensus.cs_enter_precommit(mut cs, cur_r, ts_sec)
     if pcerr != "" || !did_pc {
         return "", "precommit failed: " + pcerr
     }
@@ -552,6 +558,7 @@ func gnoland_bft_handle_commit(mut nd Ref[GnoLandNode], precommits_wire str) (st
     }
     var mp Ref[CListMempool] = nd.mempool
     mempool.mp_update(mut mp, blk.header.height, blk.txs)
+    gnoland_recheck_mempool(mut nd)
 
     var env Ref[Environment] = nd.rpc_env
     env.state = cs.state

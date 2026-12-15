@@ -6656,7 +6656,8 @@ func tc_check_stmt(
                         tc_check_single_value_operand(mut tc, st.rhs[rti], locals)
                     }
                     if !is_nil(tc.cur_fn_rets[rti].ty) && !is_nil(st.rhs[rti]) && st.rhs[rti].kind != 14 {
-                        tc_check_assign_compat(mut tc, tc.cur_fn_rets[rti].ty, st.rhs[rti], locals, local_consts, st.line)
+                        _ret_ty := tc.cur_fn_rets[rti].ty
+                        tc_check_assign_compat(mut tc, _ret_ty, st.rhs[rti], locals, local_consts, st.line)
                     }
                     rti++
                 }
@@ -8582,7 +8583,11 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
         tc_charge(mut tc, 200)
         cnm := cyc_names[ci_run]
         if map_has(color, cnm) == 0 {
-            check_type_cycle_dfs(tc, cnm, type_lines, mut color, mut reported, mut tc.errs, mut tc.codes)
+            var _errs []str = tc.errs
+            var _codes []str = tc.codes
+            check_type_cycle_dfs(tc, cnm, type_lines, mut color, mut reported, mut _errs, mut _codes)
+            tc.errs = _errs
+            tc.codes = _codes
         }
         ci_run++
     }

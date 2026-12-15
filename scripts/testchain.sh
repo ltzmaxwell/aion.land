@@ -128,6 +128,7 @@ cmd_up() {
         --remote "127.0.0.1:26657" \
         --chain-id "$CHAIN_ID" \
         --domain "gno.land" \
+        --dev-mode \
         >"$LOG_DIR/gnoweb.log" 2>&1 &
     echo "$!" >"$PID_DIR/gnoweb.pid"
     echo "  launched gnoweb (pid $!)  URL=http://127.0.0.1:${GNOWEB_PORT}"

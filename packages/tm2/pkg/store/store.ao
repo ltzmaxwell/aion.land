@@ -230,6 +230,48 @@ func rms_cache_multi_store(rms Ref[RootMultiStore]) Ref[CacheMultiStore] {
     return new(CacheMultiStore{parent: rms, caches: caches})
 }
 
+// Clones a CacheKVStore so CheckTx can branch off persistent checkState without mutating it on error.
+func cache_kv_clone(src Ref[CacheKVStore]) Ref[CacheKVStore] {
+    var d Map[str, str] = make(Map[str, str])
+    var del Map[str, i64] = make(Map[str, i64])
+    if is_nil(src) {
+        return new(CacheKVStore{parent: nil, dirty: d, deleted: del})
+    }
+    dks := map_keys(src.dirty)
+    var i i64 = 0
+    for i < len(dks) {
+        k := dks[i]
+        map_set(mut d, k, map_get(src.dirty, k))
+        i++
+    }
+    xks := map_keys(src.deleted)
+    var j i64 = 0
+    for j < len(xks) {
+        k := xks[j]
+        map_set(mut del, k, map_get(src.deleted, k))
+        j++
+    }
+    return new(CacheKVStore{parent: src.parent, dirty: d, deleted: del})
+}
+
+// Clones an entire CacheMultiStore (used for BaseApp persistent checkState nonce pipelining).
+func cms_clone(src Ref[CacheMultiStore]) Ref[CacheMultiStore] {
+    var caches []NamedCacheStore = make([]NamedCacheStore, 0)
+    if is_nil(src) {
+        return new(CacheMultiStore{parent: nil, caches: caches})
+    }
+    var i i64 = 0
+    for i < len(src.caches) {
+        nc := src.caches[i]
+        push(mut caches, NamedCacheStore{
+            name: nc.name,
+            cache: cache_kv_clone(nc.cache),
+        })
+        i++
+    }
+    return new(CacheMultiStore{parent: src.parent, caches: caches})
+}
+
 func cms_get_kv_store(cms Ref[CacheMultiStore], name str) Ref[CacheKVStore] {
     if is_nil(cms) {
         return nil

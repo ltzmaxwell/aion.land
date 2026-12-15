@@ -293,7 +293,8 @@ func test_full_tm2_5node_bft2_sdk_rpc_fastsync_e2e() {
 
     var cs3 []Coin = make([]Coin, 0)
     push(mut cs3, Coin{denom: "ugnot", amount: 999999999})
-    tx3 := sdk.build_signed_send_tx(pv_bob, "gnoland-e2e", 1, 0, charlie, cs3, Fee{gas_wanted: 50000, gas_fee: Coin{denom: "ugnot", amount: 1000}}, "overspend")
+    // Bob was auto-created after fee_collector (acc_num 1), so Bob has acc_num 2!
+    tx3 := sdk.build_signed_send_tx(pv_bob, "gnoland-e2e", 2, 0, charlie, cs3, Fee{gas_wanted: 50000, gas_fee: Coin{denom: "ugnot", amount: 1000}}, "overspend")
     tx3_hash := tmhash.sum_hex(tx3)
 
     i = 0
@@ -341,9 +342,10 @@ func test_full_tm2_5node_bft2_sdk_rpc_fastsync_e2e() {
     assert(!r_tx3.has_error && r_tx3.height == 2 && r_tx3.code != 0) // overspend failed & rolled back!
 
     // IAVL+ Merkle-proved balances on Validator 0:
-    // Alice = 1_000_000 - 250_000 - 1_000 - 100_000 - 1_000 = 648_000
-    // Bob   = 250_000 (unchanged after overspend rollback!)
+    // Alice = 1_000_000 - 250_000 - 1_000 - 100_000 - 1_000 = 648_000 (seq 2)
+    // Bob   = 250_000 - 1_000 (tx3 AnteHandler fee checkpointed; 999_999_999 transfer rolled back!) = 249_000 (seq 1)
     // Charlie = 100_000
+    // FeeCollector = 3_000 (exact supply conservation: 648_000 + 249_000 + 100_000 + 3_000 == 1_000_000!)
     var qa RPCRequest = make_rpc_req("qa", "abci_query")
     qa.path = "auth"
     qa.data = sdk.auth_acct_key(alice)
@@ -358,7 +360,15 @@ func test_full_tm2_5node_bft2_sdk_rpc_fastsync_e2e() {
     rb := node_rpc(mut nd0, qb)
     assert(!rb.has_error && rb.code == 0 && rb.proof_ok)
     acc_b, eb := sdk.decode_account(rb.value)
-    assert(eb == "" && std.coins_amount_of(acc_b.coins, "ugnot") == 250000 && acc_b.sequence == 0)
+    assert(eb == "" && std.coins_amount_of(acc_b.coins, "ugnot") == 249000 && acc_b.sequence == 1)
+
+    var qf RPCRequest = make_rpc_req("qf", "abci_query")
+    qf.path = "auth"
+    qf.data = sdk.auth_acct_key(sdk.fee_collector_address())
+    rf := node_rpc(mut nd0, qf)
+    assert(!rf.has_error && rf.code == 0 && rf.proof_ok)
+    acc_f, ef := sdk.decode_account(rf.value)
+    assert(ef == "" && std.coins_amount_of(acc_f.coins, "ugnot") == 3000)
 
     var qc RPCRequest = make_rpc_req("qc", "abci_query")
     qc.path = "auth"

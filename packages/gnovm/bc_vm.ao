@@ -1372,7 +1372,8 @@ func bc_exec_loop(
             }
         case BC_DUP:
             if len(stack) >= 1 {
-                push(mut stack, stack[len(stack) - 1])
+                dup_top := stack[len(stack) - 1]
+                push(mut stack, dup_top)
             }
         case BC_POP:
             if len(stack) >= 1 {

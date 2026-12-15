@@ -6,9 +6,17 @@ func test_weburl_parsing_and_safety() {
     assert(u1.pkg_path == "gno.land/r/demo/boards")
     assert(u1.render_args == "general/1")
     assert(url_query_get(u1.query, "sort") == "new")
+    assert(url_encode_render_args(u1) == "general/1?sort=new")
 
     u2 := parse_url("/r/demo/counter$source&file=counter.gno", "gno.land")
-    assert(u2.is_valid && u2.kind == KIND_REALM)
+    assert(u2.is_valid && u2.kind == KIND_REALM && url_is_source(u2) && u2.file_param == "counter.gno")
+
+    u2b := parse_url("/r/demo/counter$help&func=Inc&step=5", "gno.land")
+    assert(u2b.is_valid && url_is_help(u2b) && url_query_get(u2b.query, "func") == "Inc" && url_query_get(u2b.query, "step") == "5")
+
+    // Full RFC 3986 percent-decoding including +, #, %, and UTF-8 bytes
+    assert(url_decode_basic("a%2Bb%23c%25d") == "a+b#c%d")
+    assert(url_decode_basic("%E4%B8%AD") == "中")
 
     u3 := parse_url("/r/demo/counter$source?file=counter.gno", "gno.land")
     assert(u3.is_valid && url_is_source(u3) && u3.file_param == "counter.gno")

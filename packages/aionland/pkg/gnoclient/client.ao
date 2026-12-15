@@ -187,7 +187,14 @@ func parse_json_i64_field(js str, key str) i64 {
     if idx < 0 {
         return 0
     }
-    pos := idx + len(needle)
+    var pos i64 = idx + len(needle)
+    for pos < len(js) && (str_byte(js, pos) == 32 || str_byte(js, pos) == 9) {
+        pos++
+    }
+    // Support both Amino-quoted integers ("123") and raw JSON numbers (123)
+    if pos < len(js) && str_byte(js, pos) == 34 {
+        pos++
+    }
     var end i64 = pos
     for end < len(js) {
         b := str_byte(js, end)
@@ -206,10 +213,15 @@ func parse_json_i64_field(js str, key str) i64 {
 func parse_json_str_field(js str, key str) str {
     needle := "\"" + key + "\":\""
     idx := str_find(js, needle)
-    if idx < 0 {
-        return ""
+    var pos i64 = -1
+    if idx >= 0 {
+        pos = idx + len(needle)
+    } else {
+        needle2 := "\"" + key + "\": \""
+        idx2 := str_find(js, needle2)
+        if idx2 < 0 { return "" }
+        pos = idx2 + len(needle2)
     }
-    pos := idx + len(needle)
     var end i64 = pos
     for end < len(js) {
         b := str_byte(js, end)
@@ -243,7 +255,10 @@ func client_query_balances(mut cli Ref[GnoClient], addr Address) ([]Coin, str) {
     if err != "" {
         return make([]Coin, 0), err
     }
-    raw := bytes_to_str(resp.value)
+    var raw str = bytes_to_str(resp.value)
+    if len(raw) >= 2 && str_byte(raw, 0) == 34 && str_byte(raw, len(raw) - 1) == 34 {
+        raw = str_slice(raw, 1, len(raw) - 1)
+    }
     if raw == "" {
         return make([]Coin, 0), ""
     }
@@ -357,7 +372,8 @@ func client_sign_and_broadcast_msgs(mut cli Ref[GnoClient], cfg BaseTxCfg, msgs 
     var acc_num i64 = cfg.account_number
     var seq i64 = cfg.sequence
     if acc_num < 0 || seq < 0 {
-        acc, aerr := client_query_account(mut cli, cli.signer.address)
+        saddr := cli.signer.address
+        acc, aerr := client_query_account(mut cli, saddr)
         if aerr != "" {
             return empty_res, "failed to fetch signer account: " + aerr
         }

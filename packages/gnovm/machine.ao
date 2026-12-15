@@ -50,7 +50,56 @@ func new_machine(gas_limit i64) Ref[GnoMachine] {
         lends: make(Map[i64, Ref[GnoLend]]),
         frame_toks: make([]i64, 0),
         v3_ro: 0,
+        chain_id: "aion-testchain-1",
+        chain_domain: "gno.land",
+        block_height: 1,
+        block_time_sec: 1700000000,
+        origin_send_str: "",
+        emitted_events: make([]str, 0),
+        bank_ops: make([]str, 0),
     })
+}
+
+func set_exec_context(
+    mut m Ref[GnoMachine],
+    chain_id str,
+    chain_domain str,
+    block_height i64,
+    block_time_sec i64,
+    origin_addr str,
+    origin_send_str str
+) {
+    if !is_nil(m) {
+        if len(chain_id) > 0 { m.chain_id = chain_id }
+        if len(chain_domain) > 0 { m.chain_domain = chain_domain }
+        if block_height > 0 { m.block_height = block_height }
+        if block_time_sec > 0 { m.block_time_sec = block_time_sec }
+        m.origin_addr = origin_addr
+        m.origin_send_str = origin_send_str
+        m.emitted_events = make([]str, 0)
+        m.bank_ops = make([]str, 0)
+    }
+}
+
+func m_seed_bank_coin(mut m Ref[GnoMachine], addr str, denom str, amount i64) {
+    if !is_nil(m) && len(addr) > 0 && len(denom) > 0 {
+        map_set(mut m.bank_coins, addr + ":" + denom, amount)
+    }
+}
+
+func m_evict_pkg(mut m Ref[GnoMachine], pkgpath str) {
+    if !is_nil(m) && map_has(m.pkgs, pkgpath) == 1 {
+        var clean Map[str, Ref[GnoPkg]] = make(Map[str, Ref[GnoPkg]])
+        ks := map_keys(m.pkgs)
+        var i i64 = 0
+        for i < len(ks) {
+            if ks[i] != pkgpath {
+                map_set(mut clean, ks[i], map_get(m.pkgs, ks[i]))
+            }
+            i++
+        }
+        m.pkgs = clean
+    }
 }
 
 func m_charge(mut m Ref[GnoMachine], cost i64) i64 {
@@ -275,6 +324,10 @@ func zero_val_for_type(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType]) 
             return val_int(0, canonical_type_str(m, pkg, ty))
         case "bool":
             return val_bool(0)
+        case "address":
+            var res_a Ref[GnoVal] = val_str("")
+            res_a.type_name = "address"
+            return res_a
         case "string":
             return val_str("")
         case "float32", "float64":
@@ -1196,6 +1249,10 @@ func eval_type_conv(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType], arg
             var resf Ref[GnoVal] = val_float(fv, ty.name)
             if arg.is_const > 0 { resf.is_const = 2 }
             return resf
+        case "address":
+            var res_a Ref[GnoVal] = val_str(arg.sval)
+            res_a.type_name = "address"
+            return res_a
         case "string":
             if arg.kind == 5 && arg.arr_cell == -2 {
                 if m_charge_alloc(mut m, 16 + arg.length) == 1 {
@@ -2008,10 +2065,12 @@ func eval_call_fnval_ex(
             case "PkgPath":
                 return val_str(rv.sval)
             case "Address":
+                var av Ref[GnoVal] = val_str(derive_pkg_bech32_addr(rv.sval))
                 if len(rv.realm_addr) > 0 {
-                    return val_str(rv.realm_addr)
+                    av = val_str(rv.realm_addr)
                 }
-                return val_str(derive_pkg_bech32_addr(rv.sval))
+                av.type_name = "address"
+                return av
             case "IsCode":
                 if len(rv.sval) > 0 && str_find(rv.sval, "/e/") < 0 {
                     return val_bool(1)
@@ -2180,6 +2239,7 @@ func eval_call_fnval_ex(
                     var cur_t i64 = 0
                     if map_has(m.bank_coins, tk) == 1 { cur_t = map_get(m.bank_coins, tk) }
                     map_set(mut m.bank_coins, tk, cur_t + amt)
+                    push(mut m.bank_ops, "issue|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt))
                 }
                 return val_nil()
             case "RemoveCoin":
@@ -2198,11 +2258,16 @@ func eval_call_fnval_ex(
                     bk := addr_s + ":" + denom_s
                     var cur_b i64 = 0
                     if map_has(m.bank_coins, bk) == 1 { cur_b = map_get(m.bank_coins, bk) }
+                    if cur_b < amt {
+                        m_panic(mut m, val_str("insufficient balance to remove coin"))
+                        return val_nil()
+                    }
                     map_set(mut m.bank_coins, bk, cur_b - amt)
                     tk := "__total__:" + denom_s
                     var cur_t i64 = 0
                     if map_has(m.bank_coins, tk) == 1 { cur_t = map_get(m.bank_coins, tk) }
                     map_set(mut m.bank_coins, tk, cur_t - amt)
+                    push(mut m.bank_ops, "remove|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt))
                 }
                 return val_nil()
             case "SendCoins":
@@ -2210,13 +2275,182 @@ func eval_call_fnval_ex(
                     m_panic(mut m, val_str("readonly banker cannot send coins"))
                     return val_nil()
                 }
+                if len(args) >= 3 {
+                    from_s := args[0].sval
+                    to_s := args[1].sval
+                    cv := args[2]
+                    if cv.kind == 5 && cv.arr_cell >= 0 {
+                        arr := heap_get(m, cv.arr_cell)
+                        var ci i64 = 0
+                        for ci < cv.length {
+                            elem := heap_get(m, arr.elems[cv.offset + ci])
+                            var d_s str = "ugnot"
+                            var a_v i64 = 0
+                            if elem.kind == 6 {
+                                if map_has(elem.field_cells, "Denom") == 1 {
+                                    d_s = heap_get(m, map_get(elem.field_cells, "Denom")).sval
+                                }
+                                if map_has(elem.field_cells, "Amount") == 1 {
+                                    a_v = heap_get(m, map_get(elem.field_cells, "Amount")).ival
+                                }
+                            }
+                            if a_v < 0 {
+                                m_panic(mut m, val_str("negative send amount"))
+                                return val_nil()
+                            }
+                            if a_v > 0 {
+                                fk := from_s + ":" + d_s
+                                var fb i64 = 0
+                                if map_has(m.bank_coins, fk) == 1 { fb = map_get(m.bank_coins, fk) }
+                                if fb < a_v {
+                                    m_panic(mut m, val_str("insufficient coins in banker.SendCoins"))
+                                    return val_nil()
+                                }
+                                map_set(mut m.bank_coins, fk, fb - a_v)
+                                tk := to_s + ":" + d_s
+                                var tb i64 = 0
+                                if map_has(m.bank_coins, tk) == 1 { tb = map_get(m.bank_coins, tk) }
+                                map_set(mut m.bank_coins, tk, tb + a_v)
+                                push(mut m.bank_ops, "send|" + from_s + "|" + to_s + "|" + d_s + "|" + i64_to_str(a_v))
+                            }
+                            ci++
+                        }
+                    }
+                }
                 return val_nil()
             case "GetCoins":
-                var sl Ref[GnoVal] = make_val(5, "[]chain.Coin")
+                var addr_g str = ""
+                if len(args) >= 1 { addr_g = args[0].sval }
+                var arr_g Ref[GnoVal] = make_val(4, "[]chain.Coin")
+                if len(addr_g) > 0 && map_has(m.bank_coins, addr_g + ":ugnot") == 1 {
+                    amt_g := map_get(m.bank_coins, addr_g + ":ugnot")
+                    if amt_g > 0 {
+                        var cv Ref[GnoVal] = make_val(6, "chain.Coin")
+                        map_set(mut cv.field_cells, "Denom", heap_alloc(mut m, val_str("ugnot")))
+                        map_set(mut cv.field_cells, "Amount", heap_alloc(mut m, val_int(amt_g, "int64")))
+                        push(mut arr_g.elems, heap_alloc(mut m, cv))
+                    }
+                }
+                var sl Ref[GnoVal] = make_val(5, "chain.Coins")
+                sl.arr_cell = heap_alloc(mut m, arr_g)
+                sl.offset = 0
+                sl.length = len(arr_g.elems)
+                sl.capacity = len(arr_g.elems)
                 return sl
+            case "OriginSend":
+                var arr_o Ref[GnoVal] = make_val(4, "[]chain.Coin")
+                if len(m.origin_send_str) > 0 {
+                    // Parse "1000ugnot" (or comma-separated)
+                    var pos i64 = 0
+                    os := m.origin_send_str
+                    for pos < len(os) {
+                        var end i64 = pos
+                        for end < len(os) && str_byte(os, end) != 44 { end++ }
+                        tok := str_slice(os, pos, end)
+                        var dp i64 = 0
+                        for dp < len(tok) && str_byte(tok, dp) >= 48 && str_byte(tok, dp) <= 57 { dp++ }
+                        if dp > 0 && dp < len(tok) {
+                            a_o := str_to_i64(str_slice(tok, 0, dp))
+                            d_o := str_slice(tok, dp, len(tok))
+                            var cv Ref[GnoVal] = make_val(6, "chain.Coin")
+                            map_set(mut cv.field_cells, "Denom", heap_alloc(mut m, val_str(d_o)))
+                            map_set(mut cv.field_cells, "Amount", heap_alloc(mut m, val_int(a_o, "int64")))
+                            push(mut arr_o.elems, heap_alloc(mut m, cv))
+                        }
+                        pos = end + 1
+                    }
+                }
+                var sl_o Ref[GnoVal] = make_val(5, "chain.Coins")
+                sl_o.arr_cell = heap_alloc(mut m, arr_o)
+                sl_o.offset = 0
+                sl_o.length = len(arr_o.elems)
+                sl_o.capacity = len(arr_o.elems)
+                return sl_o
             default:
                 return val_nil()
             }
+        }
+        return val_nil()
+    }
+    // Built-in `address` methods (.String(), .IsValid(), .Bytes()) — 1:1 Gno std/address parity!
+    if len(fv.type_name) > 12 && str_slice(fv.type_name, 0, 12) == "addr_method:" {
+        amn := str_slice(fv.type_name, 12, len(fv.type_name))
+        if fv.bound_recv >= 0 {
+            av := heap_get(m, fv.bound_recv)
+            s_a := av.sval
+            if amn == "String" {
+                return val_str(s_a)
+            }
+            if amn == "IsValid" {
+                if len(s_a) != 40 || str_slice(s_a, 0, 2) != "g1" {
+                    return val_bool(0)
+                }
+                cs := "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+                var ai i64 = 2
+                for ai < 40 {
+                    ch := str_slice(s_a, ai, ai + 1)
+                    if str_find(cs, ch) < 0 {
+                        return val_bool(0)
+                    }
+                    ai++
+                }
+                return val_bool(1)
+            }
+            if amn == "Bytes" {
+                return eval_type_conv(mut m, m_get_pkg(m, m.cur_pkg), new(GnoType{kind: 2, elem: new_type_named("", "uint8")}), val_str(s_a))
+            }
+        }
+        return val_nil()
+    }
+    // Built-in `chain.Coins` methods (.AmountOf(denom), .String())
+    if len(fv.type_name) > 13 && str_slice(fv.type_name, 0, 13) == "coins_method:" {
+        cmn := str_slice(fv.type_name, 13, len(fv.type_name))
+        if fv.bound_recv >= 0 {
+            cv := heap_get(m, fv.bound_recv)
+            if cmn == "AmountOf" && len(args) >= 1 && cv.kind == 5 && cv.arr_cell >= 0 {
+                want_d := args[0].sval
+                arr := heap_get(m, cv.arr_cell)
+                var ci i64 = 0
+                for ci < cv.length {
+                    el := heap_get(m, arr.elems[cv.offset + ci])
+                    if el.kind == 6 && map_has(el.field_cells, "Denom") == 1 && map_has(el.field_cells, "Amount") == 1 {
+                        if heap_get(m, map_get(el.field_cells, "Denom")).sval == want_d {
+                            return val_int(heap_get(m, map_get(el.field_cells, "Amount")).ival, "int64")
+                        }
+                    }
+                    ci++
+                }
+                return val_int(0, "int64")
+            }
+            if cmn == "String" && cv.kind == 5 && cv.arr_cell >= 0 {
+                arr := heap_get(m, cv.arr_cell)
+                var out str = ""
+                var ci i64 = 0
+                for ci < cv.length {
+                    el := heap_get(m, arr.elems[cv.offset + ci])
+                    if el.kind == 6 && map_has(el.field_cells, "Denom") == 1 && map_has(el.field_cells, "Amount") == 1 {
+                        if ci > 0 { out = out + "," }
+                        out = out + i64_to_str(heap_get(m, map_get(el.field_cells, "Amount")).ival) + heap_get(m, map_get(el.field_cells, "Denom")).sval
+                    }
+                    ci++
+                }
+                return val_str(out)
+            }
+        }
+        return val_nil()
+    }
+    // Built-in `time.Time` methods (.Unix(), .UnixNano(), .IsZero())
+    if len(fv.type_name) > 12 && str_slice(fv.type_name, 0, 12) == "time_method:" {
+        tmn := str_slice(fv.type_name, 12, len(fv.type_name))
+        if fv.bound_recv >= 0 {
+            tv := heap_get(m, fv.bound_recv)
+            if tmn == "Unix" { return val_int(tv.ival, "int64") }
+            if tmn == "UnixNano" { return val_int(tv.ival * 1000000000, "int64") }
+            if tmn == "IsZero" {
+                if tv.ival == 0 { return val_bool(1) }
+                return val_bool(0)
+            }
+            if tmn == "String" { return val_str(i64_to_str(tv.ival)) }
         }
         return val_nil()
     }
@@ -2572,7 +2806,9 @@ func eval_call_fnval_ex(
     }
     lend_args(mut m, fv, call_args, arg_exprs, call_arg_offset, frame_tok, frame_depth, caller_realm, lend_ro, caller_cross_depth, is_deferred)
 
-    call_env := env_new(mut m, fv.env_id, m.cur_pkg)
+    _cp := m.cur_pkg
+
+    call_env := env_new(mut m, fv.env_id, _cp)
     pkg := m_get_pkg(m, m.cur_pkg)
 
     // Bind receiver if method (bound method OR method expression)
@@ -3069,14 +3305,39 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             var typ str = ""
             if len(args) >= 1 { typ = args[0].sval }
             var attrs str = ""
+            var ev_rec str = typ
             var i i64 = 1
             for i + 1 < len(args) {
                 if len(attrs) > 0 { attrs = attrs + "," }
                 attrs = attrs + args[i].sval + "=" + args[i + 1].sval
+                ev_rec = ev_rec + "|" + args[i].sval + "=" + args[i + 1].sval
                 i = i + 2
             }
             _ = store_put(mut m.store, "event/" + m.cur_pkg + "/" + typ, attrs)
+            push(mut m.emitted_events, ev_rec)
             return val_nil(), 1
+        case "NewCoin":
+            var d_c str = "ugnot"
+            var a_c i64 = 0
+            if len(args) >= 1 { d_c = args[0].sval }
+            if len(args) >= 2 { a_c = args[1].ival }
+            var cv Ref[GnoVal] = make_val(6, "chain.Coin")
+            map_set(mut cv.field_cells, "Denom", heap_alloc(mut m, val_str(d_c)))
+            map_set(mut cv.field_cells, "Amount", heap_alloc(mut m, val_int(a_c, "int64")))
+            return cv, 1
+        case "NewCoins":
+            var arr_c Ref[GnoVal] = make_val(4, "[]chain.Coin")
+            var ci i64 = 0
+            for ci < len(args) {
+                push(mut arr_c.elems, heap_alloc(mut m, args[ci]))
+                ci++
+            }
+            var sl_c Ref[GnoVal] = make_val(5, "chain.Coins")
+            sl_c.arr_cell = heap_alloc(mut m, arr_c)
+            sl_c.offset = 0
+            sl_c.length = len(arr_c.elems)
+            sl_c.capacity = len(arr_c.elems)
+            return sl_c, 1
         default:
             return val_nil(), 0
         }
@@ -3084,10 +3345,13 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
     if pkg_alias == "runtime" || pkg_alias == "unsafe" {
         switch fn_name {
         case "ChainID":
+            if len(m.chain_id) > 0 { return val_str(m.chain_id), 1 }
             return val_str("aionland-1"), 1
         case "ChainDomain":
+            if len(m.chain_domain) > 0 { return val_str(m.chain_domain), 1 }
             return val_str("gno.land"), 1
         case "ChainHeight":
+            if m.block_height > 0 { return val_int(m.block_height, "int64"), 1 }
             return val_int(1, "int64"), 1
         case "CurrentRealm":
             if !is_nil(m.cur_realm_val) {
@@ -3110,7 +3374,9 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
         case "OriginCaller":
             var oa str = m.origin_addr
             if len(oa) == 0 { oa = "g1wymu47drhr0kuq2098m792lytgtj2nyx77yrsm" }
-            return val_str(oa), 1
+            var oav Ref[GnoVal] = val_str(oa)
+            oav.type_name = "address"
+            return oav, 1
         case "AssertOriginCall":
             if m.frame_cross_depth > 1 {
                 m_panic(mut m, val_str("invalid non-origin call"))
@@ -3477,6 +3743,368 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             var k i64 = 0
             for k < cnt {
                 out = out + args[0].sval
+                k++
+            }
+            return val_str(out), 1
+        }
+        if (fn_name == "Split" || fn_name == "SplitN") && len(args) >= 2 {
+            s := args[0].sval
+            sep := args[1].sval
+            var max_n i64 = -1
+            if fn_name == "SplitN" && len(args) >= 3 { max_n = args[2].ival }
+            var arr_s Ref[GnoVal] = make_val(4, "[]string")
+            if max_n == 0 {
+                var sl0 Ref[GnoVal] = make_val(5, "[]string")
+                sl0.arr_cell = heap_alloc(mut m, arr_s)
+                return sl0, 1
+            }
+            if len(sep) == 0 {
+                var si i64 = 0
+                for si < len(s) {
+                    if max_n > 0 && len(arr_s.elems) == max_n - 1 {
+                        push(mut arr_s.elems, heap_alloc(mut m, val_str(str_slice(s, si, len(s)))))
+                        break
+                    }
+                    push(mut arr_s.elems, heap_alloc(mut m, val_str(str_slice(s, si, si + 1))))
+                    si++
+                }
+            } else {
+                var rest str = s
+                for true {
+                    if max_n > 0 && len(arr_s.elems) == max_n - 1 {
+                        push(mut arr_s.elems, heap_alloc(mut m, val_str(rest)))
+                        break
+                    }
+                    idx := str_find(rest, sep)
+                    if idx < 0 {
+                        push(mut arr_s.elems, heap_alloc(mut m, val_str(rest)))
+                        break
+                    }
+                    push(mut arr_s.elems, heap_alloc(mut m, val_str(str_slice(rest, 0, idx))))
+                    rest = str_slice(rest, idx + len(sep), len(rest))
+                }
+            }
+            var sl Ref[GnoVal] = make_val(5, "[]string")
+            sl.arr_cell = heap_alloc(mut m, arr_s)
+            sl.offset = 0
+            sl.length = len(arr_s.elems)
+            sl.capacity = len(arr_s.elems)
+            return sl, 1
+        }
+        if (fn_name == "Replace" || fn_name == "ReplaceAll") && len(args) >= 3 {
+            s := args[0].sval
+            old_s := args[1].sval
+            new_s := args[2].sval
+            var n_rep i64 = -1
+            if fn_name == "Replace" && len(args) >= 4 { n_rep = args[3].ival }
+            if n_rep == 0 || len(old_s) == 0 {
+                return val_str(s), 1
+            }
+            var out str = ""
+            var rest str = s
+            var done i64 = 0
+            for n_rep < 0 || done < n_rep {
+                idx := str_find(rest, old_s)
+                if idx < 0 { break }
+                out = out + str_slice(rest, 0, idx) + new_s
+                rest = str_slice(rest, idx + len(old_s), len(rest))
+                done++
+            }
+            return val_str(out + rest), 1
+        }
+        if fn_name == "ToLower" && len(args) >= 1 {
+            s := args[0].sval
+            var out []u8 = make([]u8, len(s))
+            var k i64 = 0
+            for k < len(s) {
+                var b i64 = str_byte(s, k)
+                if b >= 65 && b <= 90 { b = b + 32 }
+                out[k] = u8(b)
+                k++
+            }
+            return val_str(bytes_to_str(out)), 1
+        }
+        if fn_name == "ToUpper" && len(args) >= 1 {
+            s := args[0].sval
+            var out []u8 = make([]u8, len(s))
+            var k i64 = 0
+            for k < len(s) {
+                var b i64 = str_byte(s, k)
+                if b >= 97 && b <= 122 { b = b - 32 }
+                out[k] = u8(b)
+                k++
+            }
+            return val_str(bytes_to_str(out)), 1
+        }
+        if fn_name == "TrimPrefix" && len(args) >= 2 {
+            s := args[0].sval
+            p := args[1].sval
+            if len(s) >= len(p) && str_slice(s, 0, len(p)) == p {
+                return val_str(str_slice(s, len(p), len(s))), 1
+            }
+            return val_str(s), 1
+        }
+        if fn_name == "TrimSuffix" && len(args) >= 2 {
+            s := args[0].sval
+            sf := args[1].sval
+            if len(s) >= len(sf) && str_slice(s, len(s) - len(sf), len(s)) == sf {
+                return val_str(str_slice(s, 0, len(s) - len(sf))), 1
+            }
+            return val_str(s), 1
+        }
+        if (fn_name == "Trim" || fn_name == "TrimLeft" || fn_name == "TrimRight") && len(args) >= 2 {
+            s := args[0].sval
+            cut := args[1].sval
+            var lo i64 = 0
+            var hi i64 = len(s)
+            if fn_name == "Trim" || fn_name == "TrimLeft" {
+                for lo < hi && str_find(cut, str_slice(s, lo, lo + 1)) >= 0 { lo++ }
+            }
+            if fn_name == "Trim" || fn_name == "TrimRight" {
+                for hi > lo && str_find(cut, str_slice(s, hi - 1, hi)) >= 0 { hi-- }
+            }
+            return val_str(str_slice(s, lo, hi)), 1
+        }
+        if fn_name == "Cut" && len(args) >= 2 {
+            s := args[0].sval
+            sep := args[1].sval
+            idx := str_find(s, sep)
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            if idx >= 0 {
+                push(mut mv.elems, heap_alloc(mut m, val_str(str_slice(s, 0, idx))))
+                push(mut mv.elems, heap_alloc(mut m, val_str(str_slice(s, idx + len(sep), len(s)))))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(1)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_str(s)))
+                push(mut mv.elems, heap_alloc(mut m, val_str("")))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(0)))
+            }
+            return mv, 1
+        }
+        if fn_name == "Count" && len(args) >= 2 {
+            s := args[0].sval
+            sub := args[1].sval
+            if len(sub) == 0 { return val_int(len(s) + 1, "int"), 1 }
+            var cnt i64 = 0
+            var rest str = s
+            for true {
+                idx := str_find(rest, sub)
+                if idx < 0 { break }
+                cnt++
+                rest = str_slice(rest, idx + len(sub), len(rest))
+            }
+            return val_int(cnt, "int"), 1
+        }
+        if fn_name == "LastIndex" && len(args) >= 2 {
+            s := args[0].sval
+            sub := args[1].sval
+            if len(sub) == 0 { return val_int(len(s), "int"), 1 }
+            var last i64 = -1
+            var pos i64 = 0
+            for pos + len(sub) <= len(s) {
+                if str_slice(s, pos, pos + len(sub)) == sub { last = pos }
+                pos++
+            }
+            return val_int(last, "int"), 1
+        }
+        if fn_name == "IndexByte" && len(args) >= 2 {
+            s := args[0].sval
+            tb := args[1].ival & 255
+            var k i64 = 0
+            for k < len(s) {
+                if str_byte(s, k) == tb { return val_int(k, "int"), 1 }
+                k++
+            }
+            return val_int(-1, "int"), 1
+        }
+        if fn_name == "LastIndexByte" && len(args) >= 2 {
+            s := args[0].sval
+            tb := args[1].ival & 255
+            var k i64 = len(s) - 1
+            for k >= 0 {
+                if str_byte(s, k) == tb { return val_int(k, "int"), 1 }
+                k--
+            }
+            return val_int(-1, "int"), 1
+        }
+        if fn_name == "Fields" && len(args) >= 1 {
+            s := args[0].sval
+            var arr_f Ref[GnoVal] = make_val(4, "[]string")
+            var k i64 = 0
+            for k < len(s) {
+                for k < len(s) && (str_byte(s, k) == 32 || str_byte(s, k) == 9 || str_byte(s, k) == 10 || str_byte(s, k) == 13) { k++ }
+                if k >= len(s) { break }
+                st := k
+                for k < len(s) && str_byte(s, k) != 32 && str_byte(s, k) != 9 && str_byte(s, k) != 10 && str_byte(s, k) != 13 { k++ }
+                push(mut arr_f.elems, heap_alloc(mut m, val_str(str_slice(s, st, k))))
+            }
+            var sl_f Ref[GnoVal] = make_val(5, "[]string")
+            sl_f.arr_cell = heap_alloc(mut m, arr_f)
+            sl_f.length = len(arr_f.elems)
+            sl_f.capacity = len(arr_f.elems)
+            return sl_f, 1
+        }
+        if fn_name == "EqualFold" && len(args) >= 2 {
+            a := args[0].sval
+            b := args[1].sval
+            if len(a) != len(b) { return val_bool(0), 1 }
+            var k i64 = 0
+            for k < len(a) {
+                var ca i64 = str_byte(a, k)
+                var cb i64 = str_byte(b, k)
+                if ca >= 65 && ca <= 90 { ca = ca + 32 }
+                if cb >= 65 && cb <= 90 { cb = cb + 32 }
+                if ca != cb { return val_bool(0), 1 }
+                k++
+            }
+            return val_bool(1), 1
+        }
+        if fn_name == "Compare" && len(args) >= 2 {
+            a := args[0].sval
+            b := args[1].sval
+            var mn i64 = len(a)
+            if len(b) < mn { mn = len(b) }
+            var k i64 = 0
+            for k < mn {
+                ba := str_byte(a, k)
+                bb := str_byte(b, k)
+                if ba < bb { return val_int(-1, "int"), 1 }
+                if ba > bb { return val_int(1, "int"), 1 }
+                k++
+            }
+            if len(a) < len(b) { return val_int(-1, "int"), 1 }
+            if len(a) > len(b) { return val_int(1, "int"), 1 }
+            return val_int(0, "int"), 1
+        }
+    }
+    if pkg_alias == "overflow" {
+        if (fn_name == "Add" || fn_name == "Add64" || fn_name == "Addp" || fn_name == "Add64p") && len(args) >= 2 {
+            a := args[0].ival
+            b := args[1].ival
+            var ov i64 = 0
+            if (b > 0 && a > 9223372036854775807 - b) || (b < 0 && a < (-9223372036854775807 - 1) - b) {
+                ov = 1
+            }
+            var rty str = "int"
+            if fn_name == "Add64" || fn_name == "Add64p" { rty = "int64" }
+            if fn_name == "Addp" || fn_name == "Add64p" {
+                if ov == 1 {
+                    m_panic(mut m, val_str("addition overflow"))
+                    return val_nil(), 1
+                }
+                return val_int(a + b, rty), 1
+            }
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            if ov == 1 {
+                push(mut mv.elems, heap_alloc(mut m, val_int(0, rty)))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(0)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_int(a + b, rty)))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(1)))
+            }
+            return mv, 1
+        }
+        if (fn_name == "Sub" || fn_name == "Sub64" || fn_name == "Subp" || fn_name == "Sub64p") && len(args) >= 2 {
+            a := args[0].ival
+            b := args[1].ival
+            var ov i64 = 0
+            if (b < 0 && a > 9223372036854775807 + b) || (b > 0 && a < (-9223372036854775807 - 1) + b) {
+                ov = 1
+            }
+            var rty str = "int"
+            if fn_name == "Sub64" || fn_name == "Sub64p" { rty = "int64" }
+            if fn_name == "Subp" || fn_name == "Sub64p" {
+                if ov == 1 {
+                    m_panic(mut m, val_str("subtraction overflow"))
+                    return val_nil(), 1
+                }
+                return val_int(a - b, rty), 1
+            }
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            if ov == 1 {
+                push(mut mv.elems, heap_alloc(mut m, val_int(0, rty)))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(0)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_int(a - b, rty)))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(1)))
+            }
+            return mv, 1
+        }
+        if (fn_name == "Mul" || fn_name == "Mul64" || fn_name == "Mulp" || fn_name == "Mul64p") && len(args) >= 2 {
+            a := args[0].ival
+            b := args[1].ival
+            var ov i64 = 0
+            var prod i64 = 0
+            if a != 0 && b != 0 {
+                if (a == -1 && b == (-9223372036854775807 - 1)) || (b == -1 && a == (-9223372036854775807 - 1)) {
+                    ov = 1
+                } else {
+                    prod = a * b
+                    if prod / b != a { ov = 1 }
+                }
+            }
+            var rty str = "int"
+            if fn_name == "Mul64" || fn_name == "Mul64p" { rty = "int64" }
+            if fn_name == "Mulp" || fn_name == "Mul64p" {
+                if ov == 1 {
+                    m_panic(mut m, val_str("multiplication overflow"))
+                    return val_nil(), 1
+                }
+                return val_int(prod, rty), 1
+            }
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            if ov == 1 {
+                push(mut mv.elems, heap_alloc(mut m, val_int(0, rty)))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(0)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_int(prod, rty)))
+                push(mut mv.elems, heap_alloc(mut m, val_bool(1)))
+            }
+            return mv, 1
+        }
+    }
+    if pkg_alias == "time" {
+        if fn_name == "Now" {
+            var tv Ref[GnoVal] = make_val(6, "time.Time")
+            tv.ival = m.block_time_sec
+            return tv, 1
+        }
+        if fn_name == "Unix" && len(args) >= 2 {
+            var tv Ref[GnoVal] = make_val(6, "time.Time")
+            tv.ival = args[0].ival
+            return tv, 1
+        }
+    }
+    if pkg_alias == "utf8" {
+        if fn_name == "RuneCountInString" && len(args) >= 1 {
+            s := args[0].sval
+            var cnt i64 = 0
+            var k i64 = 0
+            for k < len(s) {
+                b := str_byte(s, k)
+                if b < 128 { k = k + 1 }
+                else if (b & 224) == 192 { k = k + 2 }
+                else if (b & 240) == 224 { k = k + 3 }
+                else if (b & 248) == 240 { k = k + 4 }
+                else { k = k + 1 }
+                cnt++
+            }
+            return val_int(cnt, "int"), 1
+        }
+        if fn_name == "ValidString" && len(args) >= 1 {
+            return val_bool(1), 1
+        }
+    }
+    if pkg_alias == "hex" {
+        if fn_name == "EncodeToString" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 {
+            sv := args[0]
+            arr := heap_get(m, sv.arr_cell)
+            hx := "0123456789abcdef"
+            var out str = ""
+            var k i64 = 0
+            for k < sv.length {
+                b := heap_get(m, arr.elems[sv.offset + k]).ival & 255
+                out = out + str_slice(hx, b / 16, b / 16 + 1) + str_slice(hx, b % 16, b % 16 + 1)
                 k++
             }
             return val_str(out), 1
@@ -4932,6 +5560,30 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
         m.next_fn_id = m.next_fn_id + 1
         bfv.maker_pkg = m.cur_pkg
         return bfv
+    }
+    if bv.kind == 3 && (bv.type_name == "address" || bv.type_name == "std.Address" || bv.type_name == "chain.Address" || e.name == "IsValid" || (e.name == "String" && bv.type_name != "string")) {
+        var afv Ref[GnoVal] = make_val(9, "addr_method:" + e.name)
+        afv.bound_recv = bc
+        afv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        afv.maker_pkg = m.cur_pkg
+        return afv
+    }
+    if bv.kind == 5 && (bv.type_name == "chain.Coins" || bv.type_name == "[]chain.Coin") {
+        var cfv Ref[GnoVal] = make_val(9, "coins_method:" + e.name)
+        cfv.bound_recv = bc
+        cfv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        cfv.maker_pkg = m.cur_pkg
+        return cfv
+    }
+    if bv.kind == 6 && bv.type_name == "time.Time" {
+        var tfv Ref[GnoVal] = make_val(9, "time_method:" + e.name)
+        tfv.bound_recv = bc
+        tfv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        tfv.maker_pkg = m.cur_pkg
+        return tfv
     }
 
     // 4. Direct method lookup on receiver type
@@ -6496,7 +7148,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
     // Stdlib package call: fmt, ufmt, chain, runtime, testing, strings, strconv, errors, sort, math, bytes, bufio
     if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 {
         alias := e.x.x.name
-        if alias == "fmt" || alias == "ufmt" || alias == "chain" || alias == "runtime" || alias == "unsafe" || alias == "testing" || alias == "banker" || alias == "strings" || alias == "strconv" || alias == "errors" || alias == "sort" || alias == "math" || alias == "bytes" || alias == "bufio" || alias == "io" {
+        if alias == "fmt" || alias == "ufmt" || alias == "chain" || alias == "runtime" || alias == "unsafe" || alias == "testing" || alias == "banker" || alias == "strings" || alias == "strconv" || alias == "errors" || alias == "sort" || alias == "math" || alias == "bytes" || alias == "bufio" || alias == "io" || alias == "overflow" || alias == "time" || alias == "hex" || alias == "utf8" {
             var args []Ref[GnoVal] = make([]Ref[GnoVal], 0)
             var i i64 = 0
             for i < len(e.args) {
@@ -7102,7 +7754,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
             exec_stmt_list(mut m, st.body, env_id, mut defers)
         } else {
             // Block `{ ... }` in child lexical env
-            sub := env_new(mut m, env_id, m.cur_pkg)
+            _cp := m.cur_pkg
+            sub := env_new(mut m, env_id, _cp)
             exec_stmt_list(mut m, st.body, sub, mut defers)
         }
     case 2, 14:
@@ -7520,7 +8173,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
         }
     case 6:
         // if [init;] cond { ... } [else ...]
-        if_env := env_new(mut m, env_id, m.cur_pkg)
+        _cp := m.cur_pkg
+        if_env := env_new(mut m, env_id, _cp)
         if !is_nil(st.init_stmt) {
             exec_stmt(mut m, st.init_stmt, if_env, mut defers)
             if m_stopped(m) == 1 {
@@ -7536,7 +8190,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
             return 0
         }
         if cv.ival != 0 {
-            body_env := env_new(mut m, if_env, m.cur_pkg)
+            _cp := m.cur_pkg
+            body_env := env_new(mut m, if_env, _cp)
             exec_stmt_list(mut m, st.body, body_env, mut defers)
         } else if !is_nil(st.else_stmt) {
             exec_stmt(mut m, st.else_stmt, if_env, mut defers)
@@ -7545,7 +8200,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
         // for [init]; [cond]; [post] { ... } with Go 1.22 per-iteration loopvar allocation + labeled break/continue
         my_label := m.cur_stmt_label
         m.cur_stmt_label = ""
-        loop_env := env_new(mut m, env_id, m.cur_pkg)
+        _cp := m.cur_pkg
+        loop_env := env_new(mut m, env_id, _cp)
         var loop_init_vars []str = make([]str, 0)
         if !is_nil(st.init_stmt) {
             exec_stmt(mut m, st.init_stmt, loop_env, mut defers)
@@ -7579,7 +8235,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
                     break
                 }
             }
-            iter_env := env_new(mut m, loop_env, m.cur_pkg)
+            _cp := m.cur_pkg
+            iter_env := env_new(mut m, loop_env, _cp)
             exec_stmt_list(mut m, st.body, iter_env, mut defers)
             if m.oog == 1 || m.panicking == 1 || m.returned == 1 || len(m.goto_label) > 0 {
                 break
@@ -7668,7 +8325,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
                 if m_charge(mut m, 1) == 1 {
                     break
                 }
-                iter_env := env_new(mut m, env_id, m.cur_pkg)
+                _cp := m.cur_pkg
+                iter_env := env_new(mut m, env_id, _cp)
                 var ev Ref[GnoVal] = val_nil()
                 if len(vname) > 0 && vname != "_" {
                     if rx.kind == 4 && idx < len(rx.elems) {
@@ -7783,7 +8441,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
                         }
                     }
                 }
-                iter_env := env_new(mut m, env_id, m.cur_pkg)
+                _cp := m.cur_pkg
+                iter_env := env_new(mut m, env_id, _cp)
                 if len(st.lhs) >= 1 && st.op == "=" && st.lhs[0].kind != 1 {
                     kc := eval_lvalue_cell(mut m, st.lhs[0], env_id)
                     if m.oog == 1 || m.panicking == 1 { break }
@@ -7845,7 +8504,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
                     idx++
                     continue
                 }
-                iter_env := env_new(mut m, env_id, m.cur_pkg)
+                _cp := m.cur_pkg
+                iter_env := env_new(mut m, env_id, _cp)
                 ev := val_copy(mut m, heap_get(m, map_get(rx.map_entries, k)))
                 if len(kname) > 0 && kname != "_" {
                     var kval Ref[GnoVal] = val_str(k)
@@ -7899,7 +8559,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
         // switch [init;] [tag] { ... } (supports value switch, type switch `switch x.(type)`, fallthrough, labeled break)
         my_label := m.cur_stmt_label
         m.cur_stmt_label = ""
-        sw_env := env_new(mut m, env_id, m.cur_pkg)
+        _cp := m.cur_pkg
+        sw_env := env_new(mut m, env_id, _cp)
         if !is_nil(st.init_stmt) {
             exec_stmt(mut m, st.init_stmt, sw_env, mut defers)
             if m_stopped(m) == 1 {
@@ -7991,7 +8652,8 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
             matched_idx = def_idx
         }
         for matched_idx >= 0 && matched_idx < len(st.cases) {
-            cenv := env_new(mut m, sw_env, m.cur_pkg)
+            _cp := m.cur_pkg
+            cenv := env_new(mut m, sw_env, _cp)
             if is_type_sw == 1 && len(st.name) > 0 && st.name != "_" {
                 env_define(mut m, cenv, st.name, heap_alloc(mut m, tag_val))
             }
@@ -8521,6 +9183,7 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
         fk++
     }
 
+    had_prev_pkg := map_has(m.pkgs, ppath)
     map_set(mut m.pkgs, ppath, pkg)
     _ = store_alloc_meta(mut m.store, ppath, ppath)
 
@@ -8878,7 +9541,26 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
     m.frame_alloc_gen = saved_gen
 
     if m.oog == 1 || m.panicking == 1 {
-        return m.panic_msg
+        var fail_msg str = m.panic_msg
+        if m.oog == 1 && len(fail_msg) == 0 {
+            fail_msg = "out of gas"
+        }
+        m.panicking = 0
+        m.panic_msg = ""
+        m.oog = 0
+        if had_prev_pkg == 0 {
+            var clean_pkgs Map[str, Ref[GnoPkg]] = make(Map[str, Ref[GnoPkg]])
+            cks := map_keys(m.pkgs)
+            var cki i64 = 0
+            for cki < len(cks) {
+                if cks[cki] != ppath {
+                    map_set(mut clean_pkgs, cks[cki], map_get(m.pkgs, cks[cki]))
+                }
+                cki++
+            }
+            m.pkgs = clean_pkgs
+        }
+        return fail_msg
     }
     if is_realm_path(ppath) == 1 {
         var ti i64 = 0
@@ -8934,30 +9616,52 @@ func call_pkg_tx(mut m Ref[GnoMachine], pkgpath str, fn_name str, str_args []str
     m.next_alloc_gen = m.next_alloc_gen + 1
     m.frame_alloc_gen = m.next_alloc_gen
 
-    // Parse string arguments according to declared parameter types
+    // Mint real crossing frame with valid realm_cross_id > 0 & Previous().Address() == origin_addr!
+    m.next_cross_id = m.next_cross_id + 1
+    m.cur_cross_id = m.next_cross_id
+    var oa_tx str = m.origin_addr
+    if len(oa_tx) == 0 { oa_tx = "g1wymu47drhr0kuq2098m792lytgtj2nyx77yrsm" }
+    prev_cell := heap_alloc(mut m, val_realm_user(oa_tx))
+    cur_r := val_realm_ex(pkgpath, persist_pkg_address(pkgpath), prev_cell, m.cur_cross_id)
+    m.cur_realm_val = cur_r
+
+    // Parse string arguments according to declared parameter types (1:1 Gno MsgCall coercion)
     var args []Ref[GnoVal] = make([]Ref[GnoVal], 0)
     var ai i64 = 0
     var pi i64 = 0
     for pi < len(fn.params) {
         pr := fn.params[pi]
         if !is_nil(pr.ty) && pr.ty.kind == 0 && pr.ty.name == "realm" {
-            push(mut args, val_realm(pkgpath))
+            push(mut args, cur_r)
         } else if ai < len(str_args) {
             sa := str_args[ai]
             ai++
-            if !is_nil(pr.ty) && pr.ty.kind == 0 && pr.ty.name == "string" {
+            var tn str = "int"
+            if !is_nil(pr.ty) && pr.ty.kind == 0 && len(pr.ty.name) > 0 {
+                tn = pr.ty.name
+            }
+            if tn == "string" {
                 push(mut args, val_str(sa))
-            } else if !is_nil(pr.ty) && pr.ty.kind == 0 && pr.ty.name == "bool" {
-                if sa == "true" {
+            } else if tn == "address" {
+                var av Ref[GnoVal] = val_str(sa)
+                av.type_name = "address"
+                push(mut args, av)
+            } else if tn == "bool" {
+                if sa == "true" || sa == "1" {
                     push(mut args, val_bool(1))
                 } else {
                     push(mut args, val_bool(0))
                 }
             } else {
-                push(mut args, val_int(str_to_i64(sa), "int"))
+                push(mut args, val_int(apply_int_clamp(str_to_i64(sa), tn), tn))
             }
+        } else {
+            return "", "missing argument for parameter " + pr.name + " in " + fn_name
         }
         pi++
+    }
+    if ai < len(str_args) {
+        return "", "too many arguments passed to " + fn_name
     }
 
     var fv Ref[GnoVal] = make_val(9, "func")

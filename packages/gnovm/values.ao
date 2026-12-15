@@ -159,6 +159,13 @@ type GnoMachine struct {
     bc_prog           Ref[BcProgram]
     max_alloc         i64
     alloc_bytes       i64
+    chain_id          str
+    chain_domain      str
+    block_height      i64
+    block_time_sec    i64
+    origin_send_str   str
+    emitted_events    []str
+    bank_ops          []str
 }
 
 func make_val(kind i64, tname str) Ref[GnoVal] {
@@ -351,7 +358,8 @@ func env_snapshot(mut m Ref[GnoMachine], eid i64) i64 {
     if len(chain) == 0 {
         return eid
     }
-    snap_id := env_new(mut m, pkg_eid, m.envs[eid].pkg_path)
+    _pp := m.envs[eid].pkg_path
+    snap_id := env_new(mut m, pkg_eid, _pp)
     var snap Ref[GnoEnv] = m.envs[snap_id]
     var ci i64 = len(chain) - 1
     for ci >= 0 {

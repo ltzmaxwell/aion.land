@@ -207,13 +207,14 @@ func vm_is_exported_name(name str) bool {
     return b >= 65 && b <= 90
 }
 
-// Builds JSON function signatures for qfuncs and qdoc from parsed GnoFile AST.
+// Builds JSON function signatures (Params + Results + IsCrossing) for qfuncs and qdoc.
 func vm_build_funcs_json(meta PackageMeta) str {
     var out str = "["
     var first bool = true
     var fi i64 = 0
     for fi < len(meta.files) {
-        if has_suffix_str(meta.files[fi].name, ".gno") {
+        fnm := meta.files[fi].name
+        if has_suffix_str(fnm, ".gno") && !has_suffix_str(fnm, "_test.gno") && !has_suffix_str(fnm, "_filetest.gno") {
             f, errs := gnovm.parse_gno_file(meta.files[fi].body)
             if len(errs) == 0 && !is_nil(f) {
                 var di i64 = 0
@@ -224,6 +225,7 @@ func vm_build_funcs_json(meta PackageMeta) str {
                             out = out + ","
                         }
                         first = false
+                        var crossing bool = fd.is_crossing == 1
                         out = out + "{\"FuncName\":\"" + vm_json_escape(fd.name) + "\",\"Params\":["
                         var pi i64 = 0
                         for pi < len(fd.params) {
@@ -235,12 +237,31 @@ func vm_build_funcs_json(meta PackageMeta) str {
                                 pname = prm.name
                                 if !is_nil(prm.ty) {
                                     ptype = prm.ty.name
+                                    if ptype == "realm" { crossing = true }
                                 }
                             }
                             out = out + "{\"Name\":\"" + vm_json_escape(pname) + "\",\"Type\":\"" + vm_json_escape(ptype) + "\"}"
                             pi++
                         }
-                        out = out + "],\"Results\":[]}"
+                        out = out + "],\"Results\":["
+                        var ri i64 = 0
+                        for ri < len(fd.rets) {
+                            if ri > 0 { out = out + "," }
+                            ret := fd.rets[ri]
+                            var rname str = ""
+                            var rtype str = "any"
+                            if !is_nil(ret) {
+                                rname = ret.name
+                                if !is_nil(ret.ty) {
+                                    rtype = ret.ty.name
+                                }
+                            }
+                            out = out + "{\"Name\":\"" + vm_json_escape(rname) + "\",\"Type\":\"" + vm_json_escape(rtype) + "\"}"
+                            ri++
+                        }
+                        var cs str = "false"
+                        if crossing { cs = "true" }
+                        out = out + "],\"IsCrossing\":" + cs + "}"
                     }
                     di++
                 }
@@ -250,6 +271,44 @@ func vm_build_funcs_json(meta PackageMeta) str {
     }
     out = out + "]"
     return out
+}
+
+func vm_build_types_json(meta PackageMeta) str {
+    var out str = "["
+    var first bool = true
+    var fi i64 = 0
+    for fi < len(meta.files) {
+        fnm := meta.files[fi].name
+        if has_suffix_str(fnm, ".gno") && !has_suffix_str(fnm, "_test.gno") && !has_suffix_str(fnm, "_filetest.gno") {
+            f, errs := gnovm.parse_gno_file(meta.files[fi].body)
+            if len(errs) == 0 && !is_nil(f) {
+                var si i64 = 0
+                for si < len(f.structs) {
+                    sd := f.structs[si]
+                    if !is_nil(sd) && vm_is_exported_name(sd.name) {
+                        if !first { out = out + "," }
+                        first = false
+                        out = out + "{\"Name\":\"" + vm_json_escape(sd.name) + "\",\"Kind\":\"struct\"}"
+                    }
+                    si++
+                }
+            }
+        }
+        fi++
+    }
+    return out + "]"
+}
+
+func vm_parse_query_limit(req_path str) i64 {
+    idx := str_find(req_path, "limit=")
+    if idx < 0 { return 0 }
+    var pos i64 = idx + 6
+    var end i64 = pos
+    for end < len(req_path) && str_byte(req_path, end) >= 48 && str_byte(req_path, end) <= 57 {
+        end++
+    }
+    if end == pos { return 0 }
+    return str_to_i64(str_slice(req_path, pos, end))
 }
 
 // Dispatches all 14 ABCI VM query endpoints.
@@ -356,22 +415,30 @@ func vm_query(mut vmk Ref[VMKeeper], req RequestQuery) ResponseQuery {
             return ResponseQuery{base: abci.response_err(6, "package not found: " + data_str), key: req.data, value: make([]u8, 0), height: req.height, proof_ok: false}
         }
         meta := vm_get_meta(vmk, data_str)
-        doc := "{\"package_path\":\"" + vm_json_escape(meta.pkg_path) + "\",\"package_name\":\"" + vm_json_escape(meta.pkg_name) + "\",\"funcs\":" + vm_build_funcs_json(meta) + "}"
+        doc := "{\"package_path\":\"" + vm_json_escape(meta.pkg_path) + "\",\"package_name\":\"" + vm_json_escape(meta.pkg_name) + "\",\"funcs\":" + vm_build_funcs_json(meta) + ",\"types\":" + vm_build_types_json(meta) + "}"
         return vm_cap_query_response(vmk, ResponseQuery{base: abci.response_ok(str_to_bytes(doc)), key: req.data, value: str_to_bytes(doc), height: req.height, proof_ok: false})
     }
 
-    // 6. qpaths: optional prefix filter (active packages only)
+    // 6. qpaths: optional prefix filter (supports @username expansion & ?limit=N pagination)
     if ep == QUERY_PATHS {
+        var prefix str = data_str
+        if len(prefix) > 1 && str_byte(prefix, 0) == 64 { // '@'
+            prefix = vmk.params.chain_domain + "/r/" + str_slice(prefix, 1, len(prefix))
+        }
+        lim := vm_parse_query_limit(req.path)
         var out str = ""
         var first bool = true
+        var cnt i64 = 0
         var i i64 = 0
         for i < len(vmk.pkg_metas) {
             meta := vmk.pkg_metas[i]
             pp := meta.pkg_path
-            if meta.status == PKG_STATUS_ACTIVE && (data_str == "" || has_prefix_str(pp, data_str)) {
+            if meta.status == PKG_STATUS_ACTIVE && (prefix == "" || has_prefix_str(pp, prefix)) {
+                if lim > 0 && cnt >= lim { break }
                 if !first { out = out + "\n" }
                 first = false
                 out = out + pp
+                cnt++
             }
             i++
         }

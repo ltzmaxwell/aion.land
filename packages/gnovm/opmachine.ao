@@ -715,7 +715,8 @@ func run_bytecode(prog Ref[GnoBytecode], gas_limit i64, storage_gas_per_byte i64
             if idx < 0 || idx >= len(stack) {
                 return op_make_res(stdout, "stack local OOB", cpu_gas, storage_gas, bytes_delta, cycles, max_sp, 0, globals)
             }
-            push(mut stack, stack[idx])
+            _st_v := stack[idx]
+            push(mut stack, _st_v)
         case 3:
             // STORE_LOCAL
             if len(stack) < 1 {

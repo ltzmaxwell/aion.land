@@ -33,8 +33,18 @@ func test_baseapp_auth_bank_conservation_atomic_rollback_and_iavl_proof() {
     fee := Fee{gas_wanted: 50000, gas_fee: Coin{denom: "ugnot", amount: 100}}
     tx1 := build_signed_send_tx(alice_pv, "sdk-chain-1", 0, 0, bob_addr, send_amt, fee, "pay bob")
 
+    // CheckTx nonce pipelining: seq=0 passes, duplicate seq=0 rejected, seq=1 passes back-to-back!
     chk1 := baseapp_check_tx(mut app, RequestCheckTx{tx: tx1, check_typ: abci.CHECK_TX_NEW})
-    assert(abci.response_is_ok(chk1.base), "CheckTx tx1 ok")
+    assert(abci.response_is_ok(chk1.base), "CheckTx tx1 (seq=0) ok")
+    chk1_dup := baseapp_check_tx(mut app, RequestCheckTx{tx: tx1, check_typ: abci.CHECK_TX_NEW})
+    assert(!abci.response_is_ok(chk1_dup.base), "CheckTx duplicate seq=0 rejected")
+
+    // Tx 2: Alice tries to overspend 99999ugnot (seq=1) -> passes CheckTx (pipelined!), fails in DeliverTx
+    // AnteHandler checkpointing ensures fee (100ugnot) -> fee_collector and seq=2 STILL commit, while 99999 transfer rolls back!
+    huge_amt, _ := std.parse_coins("99999ugnot")
+    tx2_fail := build_signed_send_tx(alice_pv, "sdk-chain-1", 0, 1, bob_addr, huge_amt, fee, "overspend")
+    chk2 := baseapp_check_tx(mut app, RequestCheckTx{tx: tx2_fail, check_typ: abci.CHECK_TX_NEW})
+    assert(abci.response_is_ok(chk2.base), "CheckTx tx2 (seq=1) pipelined ok")
 
     del1 := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx1})
     assert(abci.response_is_ok(del1.base) && del1.gas_used > 0, "DeliverTx tx1 ok")
@@ -43,29 +53,36 @@ func test_baseapp_auth_bank_conservation_atomic_rollback_and_iavl_proof() {
     del_replay := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx1})
     assert(!abci.response_is_ok(del_replay.base), "replay with stale seq=0 rejected")
 
-    // Tx 2: Alice tries to overspend 99999ugnot (seq=1) -> fails & atomically rolls back fee + seq!
-    huge_amt, _ := std.parse_coins("99999ugnot")
-    tx2_fail := build_signed_send_tx(alice_pv, "sdk-chain-1", 0, 1, bob_addr, huge_amt, fee, "overspend")
     del2 := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx2_fail})
     assert(!abci.response_is_ok(del2.base), "overspend tx fails")
+
+    // Replay of failing tx2_fail MUST ALSO fail because AnteHandler checkpointed seq=2!
+    del2_replay := baseapp_deliver_tx(mut app, RequestDeliverTx{tx: tx2_fail})
+    assert(!abci.response_is_ok(del2_replay.base) && del2_replay.base.code == 4, "failed tx cannot be replayed for free")
 
     // Commit Block 1
     _ = baseapp_end_block(mut app, RequestEndBlock{height: 1})
     com1 := baseapp_commit(mut app)
     assert(abci.response_is_ok(com1.base) && len(com1.data) == 32, "commit produces 32B AppHash")
 
-    // Query Alice & Bob with verified IAVL+ proofs:
-    // Alice: 10000 - 100(fee) - 2500 = 7400ugnot, seq == 1 (rolled back tx2 did NOT deduct fee or bump seq!)
+    // Query Alice, Bob & FeeCollector with verified IAVL+ proofs:
+    // Alice: 10000 - 100(tx1 fee) - 2500(tx1 send) - 100(tx2 fee) = 7300ugnot, seq == 2
     // Bob: 500 + 2500 = 3000ugnot
+    // FeeCollector: 200ugnot (exact native supply conservation: 7300 + 3000 + 200 == 10500!)
     qa := baseapp_query_store(app, "auth", auth_acct_key(alice_addr), 1)
     assert(abci.response_is_ok(qa.base) && qa.proof_ok, "Alice IAVL proof verified")
     alice_acc, aerr := decode_account(qa.value)
-    assert(aerr == "" && std.coins_amount_of(alice_acc.coins, "ugnot") == 7400 && alice_acc.sequence == 1, "Alice balance 7400 & seq 1 (tx2 atomically rolled back!)")
+    assert(aerr == "" && std.coins_amount_of(alice_acc.coins, "ugnot") == 7300 && alice_acc.sequence == 2, "Alice balance 7300 & seq 2 (tx2 fee+seq checkpointed, 99999 send rolled back!)")
 
     qb := baseapp_query_store(app, "auth", auth_acct_key(bob_addr), 1)
     assert(abci.response_is_ok(qb.base) && qb.proof_ok, "Bob IAVL proof verified")
     bob_acc, berr := decode_account(qb.value)
-    assert(berr == "" && std.coins_amount_of(bob_acc.coins, "ugnot") == 3000, "Bob balance 3000 (exact conservation: 7400 + 3000 + 100 fee == 10500!)")
+    assert(berr == "" && std.coins_amount_of(bob_acc.coins, "ugnot") == 3000, "Bob balance 3000")
+
+    qf := baseapp_query_store(app, "auth", auth_acct_key(fee_collector_address()), 1)
+    assert(abci.response_is_ok(qf.base) && qf.proof_ok, "FeeCollector IAVL proof verified")
+    fc_acc, ferr := decode_account(qf.value)
+    assert(ferr == "" && std.coins_amount_of(fc_acc.coins, "ugnot") == 200, "FeeCollector holds 200ugnot (exact conservation: 7300 + 3000 + 200 == 10500!)")
 }
 
 func test_baseapp_gnovm_realm_deploy_call_and_iavl_proof() {

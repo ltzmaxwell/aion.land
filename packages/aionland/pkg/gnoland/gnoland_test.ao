@@ -41,10 +41,14 @@ func test_gnoland_node_full_lifecycle_addpkg_call_send_query_rollback() {
     nd, rep, err := new_inmemory_node("gnoland-local", gs, default_app_options("local-1"))
     assert(err == "" && rep.txs_total == 0)
 
-    // 1. Query Alice's initial balance via ABCI bank/balances/<addr>
+    // 1. Query Alice's initial balance via ABCI bank/balances/<addr> (upstream quoted Amino JSON)
     var app Ref[GnoLandApp] = nd.app
     qb0 := gnoland_query(mut app, RequestQuery{path: "bank/balances/" + crypto.address_to_bech32(alice), data: make([]u8, 0), height: 0, prove: false})
-    assert(qb0.base.code == 0 && bytes_to_str(qb0.value) == "50000000ugnot")
+    assert(qb0.base.code == 0 && bytes_to_str(qb0.value) == "\"50000000ugnot\"")
+    qa0 := gnoland_query(mut app, RequestQuery{path: "auth/accounts/" + crypto.address_to_bech32(alice), data: make([]u8, 0), height: 0, prove: false})
+    assert(qa0.base.code == 0 && str_find(bytes_to_str(qa0.value), "\"BaseAccount\"") > 0)
+    qv0 := gnoland_query(mut app, RequestQuery{path: ".app/version", data: make([]u8, 0), height: 0, prove: false})
+    assert(qv0.base.code == 0 && bytes_to_str(qv0.value) == "v1.0.0")
 
     // 2. Deploy a Gno realm via Ed25519-signed VMMsgAddPackage + BroadcastTxCommit
     realm_src := "package hello\nvar msg string = \"world\"\nfunc SetMsg(s string) string {\n\tmsg = s\n\treturn msg\n}\nfunc FailTx() string {\n\tmsg = \"corrupted\"\n\tpanic(\"boom\")\n}\nfunc Render(p string) string {\n\treturn \"# Hello \" + msg + \" (\" + p + \")\"\n}\n"
@@ -343,4 +347,71 @@ func test_4node_bft2_wire_consensus_and_crash_fault_tolerance() {
     var recovered Ref[GnoLandNode] = nodes[dead_r0]
     ah_rec3, serr3 := gnoland_bft_apply_sync_block(mut recovered, sync_h3)
     assert(serr3 == "" && ah_rec3 == h3_ah && gnoland_node_height(recovered) == 3)
+}
+
+func test_wave1_ante_checkpoint_pipelining_and_vm_rollback() {
+    nd0, _, err := new_testchain_node("wave1-test", 0, 1, 26656)
+    assert(err == "")
+    var nd Ref[GnoLandNode] = nd0
+    var app Ref[GnoLandApp] = nd.app
+
+    pv_bob := testchain_dev_privkey("bob")
+    bob := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_bob))
+    pv_charlie := testchain_dev_privkey("charlie")
+    charlie := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_charlie))
+
+    // 1. CheckTx persistent checkState: Bob pipelines seq=0 AND seq=1 in the SAME block!
+    // (Duplicate seq=0 is rejected immediately in CheckTx.)
+    fee := Fee{gas_wanted: 500000, gas_fee: Coin{denom: "ugnot", amount: 500}}
+    var m0 []MsgData = make([]MsgData, 0)
+    push(mut m0, MsgData{
+        type_url: sdk.TYPE_URL_MSG_SEND,
+        signers: make([]Address, 0),
+        payload: sdk.encode_msg_send(MsgSend{from_address: bob, to_address: charlie, amount: vm.ugnot_coins(100)}),
+    })
+    var s0 []Address = make([]Address, 0)
+    push(mut s0, bob)
+    m0[0] = MsgData{type_url: m0[0].type_url, signers: s0, payload: m0[0].payload}
+    tx_b0 := build_signed_tx(pv_bob, "wave1-test", 1, 0, m0, fee, "b0")
+    tx_b1 := build_signed_tx(pv_bob, "wave1-test", 1, 1, m0, fee, "b1")
+
+    c0, e0 := gnoland_node_submit_tx(mut nd, tx_b0)
+    assert(e0 == "" && c0.base.code == 0, "CheckTx seq=0 ok")
+    c0_dup := gnoland_check_tx(mut app, RequestCheckTx{tx: tx_b0, check_typ: abci.CHECK_TX_NEW})
+    assert(c0_dup.base.code != 0, "CheckTx duplicate seq=0 rejected")
+    c1, e1 := gnoland_node_submit_tx(mut nd, tx_b1)
+    assert(e1 == "" && c1.base.code == 0, "CheckTx seq=1 pipelined ok")
+
+    // Produce block 1 with BOTH pipelined txs from Bob!
+    blk1, d1, berr1 := gnoland_node_produce_block(mut nd, 1700000020)
+    assert(berr1 == "" && len(blk1.txs) == 2 && len(d1) == 2 && d1[0].base.code == 0 && d1[1].base.code == 0, "both pipelined txs committed in single block")
+
+    // 2. Failed DeliverTx AnteHandler checkpointing + panicking init() rollback (zero state poisoning!):
+    // Deploy a package whose init() panics -> DeliverTx fails (code 5), fee (500ugnot) STILL paid to fee_collector,
+    // seq STILL bumps 2 -> 3 (replay rejected with code 4!), AND pkg is NOT left poisoned in GnoMachine or pkg_metas!
+    var pf []MemFile = make([]MemFile, 0)
+    push(mut pf, MemFile{name: "bad.gno", body: "package badinit\nfunc init() { panic(\"boom\") }\nfunc Ping() int { return 1 }\n"})
+    mpkg := MemPackage{name: "badinit", path: "gno.land/r/demo/badinit", files: pf}
+    m_add := VMMsgAddPackage{creator: bob, pkg: mpkg, send: make([]Coin, 0), max_deposit: vm.ugnot_coins(5000000)}
+    var ma []MsgData = make([]MsgData, 0)
+    push(mut ma, vm.make_msg_add_package_data(m_add))
+    tx_bad := build_signed_tx(pv_bob, "wave1-test", 1, 2, ma, fee, "badinit")
+
+    res_bad := gnoland_broadcast_tx_commit(mut nd, tx_bad, 1700000021)
+    assert(res_bad.err == "" && res_bad.deliver_tx.base.code == 5, "panicking init fails DeliverTx with code 5")
+    // Replay of failing tx MUST be rejected at CheckTx (seq is now 3!)
+    chk_replay := gnoland_check_tx(mut app, RequestCheckTx{tx: tx_bad, check_typ: abci.CHECK_TX_NEW})
+    assert(chk_replay.base.code == 4, "failed tx cannot be replayed (seq bumped to 3)")
+    // Aborted package MUST NOT exist in VMKeeper.pkg_metas!
+    assert(!vm.vm_has_meta(app.vmk, "gno.land/r/demo/badinit"), "aborted package evicted from VMKeeper.pkg_metas")
+    // Subsequent healthy package deploy by Bob (seq=3) MUST succeed cleanly (GnoMachine not poisoned!)
+    var gf []MemFile = make([]MemFile, 0)
+    push(mut gf, MemFile{name: "ok.gno", body: "package okpkg\nfunc Ping() int { return 42 }\n"})
+    mpkg_ok := MemPackage{name: "okpkg", path: "gno.land/r/demo/okpkg", files: gf}
+    m_add_ok := VMMsgAddPackage{creator: bob, pkg: mpkg_ok, send: make([]Coin, 0), max_deposit: vm.ugnot_coins(5000000)}
+    var ma_ok []MsgData = make([]MsgData, 0)
+    push(mut ma_ok, vm.make_msg_add_package_data(m_add_ok))
+    tx_ok := build_signed_tx(pv_bob, "wave1-test", 1, 3, ma_ok, fee, "okpkg")
+    res_ok := gnoland_broadcast_tx_commit(mut nd, tx_ok, 1700000022)
+    assert(res_ok.err == "" && res_ok.deliver_tx.base.code == 0, "subsequent deploy after panicking init succeeds cleanly")
 }

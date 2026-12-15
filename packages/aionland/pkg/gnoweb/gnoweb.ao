@@ -240,6 +240,8 @@ func format_http_response(r GnoWebResponse) str {
         out = out + "Location: " + r.location + "\r\n"
     }
     out = out + "X-Content-Type-Options: nosniff\r\n"
+    out = out + "X-Frame-Options: DENY\r\n"
+    out = out + "Referrer-Policy: no-referrer\r\n"
     out = out + "Connection: close\r\n\r\n" + r.body
     return out
 }
@@ -394,13 +396,20 @@ func gnoweb_handle(mut app Ref[GnoWebApp], method str, raw_target str, accept_hd
         return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: html, cache_hit: false}
     }
 
-    // User profile: "/u/<bech32>"
+    // User profile: "/u/<bech32|username>" (resolves @username via r/sys/users!)
     if u.kind == weburl.KIND_USER {
-        addr_s := str_slice(u.path, 3, len(u.path))
+        raw_u := str_slice(u.path, 3, len(u.path))
+        var addr_s str = raw_u
+        if !weburl.url_has_prefix(raw_u, "g1") && len(raw_u) > 0 {
+            resolved, rerr := gnoclient.client_qeval(mut cli, app.cfg.domain + "/r/sys/users", "Resolve(\"" + raw_u + "\")")
+            if rerr == "" && weburl.url_has_prefix(resolved, "g1") {
+                addr_s = resolved
+            }
+        }
         var gapp Ref[GnoLandApp] = app.node.app
         qa := gnoland.gnoland_query(mut gapp, RequestQuery{path: "auth/accounts/" + addr_s, data: make([]u8, 0), height: 0, prove: false})
         qb := gnoland.gnoland_query(mut gapp, RequestQuery{path: "bank/balances/" + addr_s, data: make([]u8, 0), height: 0, prove: false})
-        meta := PageMeta{title: addr_s, description: "Account profile", chain_id: app.cfg.chain_id, domain: app.cfg.domain, path: u.path, cert_hash: "", has_static: app.cfg.static_enabled}
+        meta := PageMeta{title: raw_u, description: "Account profile", chain_id: app.cfg.chain_id, domain: app.cfg.domain, path: u.path, cert_hash: "", has_static: app.cfg.static_enabled}
         html := components.render_view_user(meta, addr_s, bytes_to_str(qb.value), bytes_to_str(qa.value))
         return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: html, cache_hit: false}
     }
@@ -454,8 +463,8 @@ func gnoweb_handle(mut app Ref[GnoWebApp], method str, raw_target str, accept_hd
             return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: html, cache_hit: false}
         }
 
-        // Default Realm Render(render_args)
-        md_out, rerr := gnoclient.client_render(mut cli, u.pkg_path, u.render_args)
+        // Default Realm Render(render_args[?query])
+        md_out, rerr := gnoclient.client_render(mut cli, u.pkg_path, weburl.url_encode_render_args(u))
         if rerr != "" {
             return GnoWebResponse{status: 500, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_error(pm, 500, "Render Error", rerr), cache_hit: false}
         }

@@ -17,10 +17,17 @@ type BaseApp struct {
     rms             Ref[RootMultiStore]
     vm              Ref[GnoMachine]
     deliver_cms     Ref[CacheMultiStore]
+    check_cms       Ref[CacheMultiStore]
     deliver_height  i64
     deliver_time    i64
     min_gas_price   GasPrice
     has_min_gp      bool
+}
+
+const FEE_COLLECTOR_TAG str = "fee_collector"
+
+func fee_collector_address() Address {
+    return crypto.address_from_preimage(str_to_bytes(FEE_COLLECTOR_TAG))
 }
 
 func new_base_app(name str) Ref[BaseApp] {
@@ -36,6 +43,7 @@ func new_base_app(name str) Ref[BaseApp] {
         rms: rms,
         vm: gnovm.new_machine(2000000),
         deliver_cms: nil,
+        check_cms: nil,
         deliver_height: 0,
         deliver_time: 0,
         min_gas_price: GasPrice{gas: 1, price: Coin{denom: "ugnot", amount: 0}},
@@ -101,8 +109,17 @@ func baseapp_begin_block(mut app Ref[BaseApp], req RequestBeginBlock) ResponseBe
     return ResponseBeginBlock{base: abci.response_ok(make([]u8, 0))}
 }
 
-// AnteHandler: ValidateBasic -> Memo/Size gas -> MinGasPrice -> Fee deduction -> Ed25519 sig verify -> Seq++
-func run_ante_handler(mut ctx Ref[Context], tx Tx, tx_len i64, has_min_gp bool, min_gp GasPrice) str {
+// AnteHandler: ValidateBasic -> Memo/Size gas -> MinGasPrice -> Fee -> Polymorphic (secp256k1 / Ed25519) sig verify -> Seq++
+// Supports upstream canonical sorted Amino JSON SignDoc (Ledger & Legacy) AND binary Aion SignDoc.
+func run_ante_handler_ex(
+    mut ctx Ref[Context],
+    tx Tx,
+    tx_len i64,
+    has_min_gp bool,
+    min_gp GasPrice,
+    alt_sdoc_1 []u8,
+    alt_sdoc_2 []u8
+) str {
     verr := std.tx_validate_basic(tx)
     if verr != "" {
         return verr
@@ -133,17 +150,17 @@ func run_ante_handler(mut ctx Ref[Context], tx Tx, tx_len i64, has_min_gp bool, 
     if len(signers) == 0 {
         return "no signers"
     }
-    // Deduct fee from first signer (fee payer)
+    // Transfer fee from first signer (fee payer) to canonical fee_collector (conserves supply!)
     if tx.fee.gas_fee.amount > 0 {
         var fee_cs []Coin = make([]Coin, 0)
         push(mut fee_cs, tx.fee.gas_fee)
-        ferr := bank_subtract_coins(mut ctx, signers[0], fee_cs)
+        ferr := bank_send_coins(mut ctx, signers[0], fee_collector_address(), fee_cs)
         if ferr != "" {
             return "insufficient funds for fee: " + ferr
         }
     }
 
-    // Verify every signer's Ed25519 signature over canonical SignDoc & increment sequence
+    // Verify every signer's polymorphic pubkey (secp256k1 33B or Ed25519 32B) & increment sequence
     var i i64 = 0
     for i < len(signers) {
         saddr := signers[i]
@@ -153,21 +170,56 @@ func run_ante_handler(mut ctx Ref[Context], tx Tx, tx_len i64, has_min_gp bool, 
             return "signer account not found"
         }
         var acc BaseAccount = acc0
-        // Derive address from signature's pubkey and check ownership
-        pk_addr := crypto.ed25519_pubkey_address(sig.pub_key)
+        is_secp := len(sig.pub_key.data) == 33
+        is_ed := len(sig.pub_key.data) == 32
+        if !is_secp && !is_ed {
+            return "unsupported signature pubkey length"
+        }
+        var pk_addr Address = crypto.zero_address()
+        if is_secp {
+            pk_addr = crypto.secp256k1_pubkey_address(PubKeySecp256k1{data: sig.pub_key.data})
+        } else {
+            pk_addr = crypto.ed25519_pubkey_address(sig.pub_key)
+        }
         if !crypto.address_equals(pk_addr, saddr) {
             return "signature pubkey does not match signer address"
         }
         if acc.has_pub_key && !crypto.bytes_eq_ct(acc.pub_key.data, sig.pub_key.data) {
             return "signature pubkey does not match stored account pubkey"
         }
-        gerr2 := store.gas_consume(mut gm, ED25519_SIG_GAS, "sigVerifyEd25519")
+        gerr2 := store.gas_consume(mut gm, ED25519_SIG_GAS, "sigVerify")
         if gerr2 != "" {
             return gerr2
         }
-        sdoc := tx_sign_doc_bytes(ctx.chain_id, acc.account_number, acc.sequence, tx.fee, tx.msgs, tx.memo)
-        if !crypto.ed25519_pubkey_verify(sig.pub_key, sdoc, sig.signature) {
-            return "invalid Ed25519 tx signature"
+        sdoc_bin := tx_sign_doc_bytes(ctx.chain_id, acc.account_number, acc.sequence, tx.fee, tx.msgs, tx.memo)
+        var verified bool = false
+        if is_secp {
+            sp := PubKeySecp256k1{data: sig.pub_key.data}
+            if len(alt_sdoc_1) > 0 && crypto.secp256k1_pubkey_verify(sp, alt_sdoc_1, sig.signature) {
+                verified = true
+            }
+            if !verified && len(alt_sdoc_2) > 0 && crypto.secp256k1_pubkey_verify(sp, alt_sdoc_2, sig.signature) {
+                verified = true
+            }
+            if !verified && crypto.secp256k1_pubkey_verify(sp, sdoc_bin, sig.signature) {
+                verified = true
+            }
+            if !verified {
+                return "invalid secp256k1 tx signature"
+            }
+        } else {
+            if len(alt_sdoc_1) > 0 && crypto.ed25519_pubkey_verify(sig.pub_key, alt_sdoc_1, sig.signature) {
+                verified = true
+            }
+            if !verified && len(alt_sdoc_2) > 0 && crypto.ed25519_pubkey_verify(sig.pub_key, alt_sdoc_2, sig.signature) {
+                verified = true
+            }
+            if !verified && crypto.ed25519_pubkey_verify(sig.pub_key, sdoc_bin, sig.signature) {
+                verified = true
+            }
+            if !verified {
+                return "invalid Ed25519 tx signature"
+            }
         }
         acc.pub_key = sig.pub_key
         acc.has_pub_key = true
@@ -179,6 +231,10 @@ func run_ante_handler(mut ctx Ref[Context], tx Tx, tx_len i64, has_min_gp bool, 
         i++
     }
     return ""
+}
+
+func run_ante_handler(mut ctx Ref[Context], tx Tx, tx_len i64, has_min_gp bool, min_gp GasPrice) str {
+    return run_ante_handler_ex(mut ctx, tx, tx_len, has_min_gp, min_gp, make([]u8, 0), make([]u8, 0))
 }
 
 // Router dispatches each Msg in the Tx (Bank MsgSend + GnoVM MsgAddPackage / MsgCall / MsgRun).
@@ -240,7 +296,8 @@ func run_msgs(mut ctx Ref[Context], mut vm Ref[GnoMachine], msgs []MsgData, gas_
     return last_out, ""
 }
 
-// Executes a raw Tx in CheckTx or DeliverTx mode with full atomic cache-branch rollback on error/OOG!
+// Executes a raw Tx in CheckTx (persistent checkState for nonce pipelining) or DeliverTx
+// (AnteHandler checkpointed so failed msgs still pay fees & bump sequence, matching TM2 baseapp.go).
 func baseapp_run_tx(mut app Ref[BaseApp], tx_bytes []u8, is_check bool) (ResponseBase, i64, i64) {
     if is_nil(app) {
         return abci.response_err(1, "nil BaseApp"), 0, 0
@@ -255,41 +312,65 @@ func baseapp_run_tx(mut app Ref[BaseApp], tx_bytes []u8, is_check bool) (Respons
     }
     var gm Ref[GasMeter] = store.new_gas_meter(gw)
 
-    // Always execute on a fresh transactional CacheMultiStore branch!
-    // For CheckTx: never flushed back to RootMultiStore.
-    // For DeliverTx: flushed ONLY if BOTH AnteHandler and all Msgs succeed (atomic rollback otherwise!).
-    var branch Ref[CacheMultiStore] = store.rms_cache_multi_store(app.rms)
-    if !is_check && !is_nil(app.deliver_cms) {
-        // Flush prior committed txs in this block to rms? Better: keep block-level staged writes
-        // by copying deliver_cms into branch — here we operate directly on rms for committed-tx-in-block
-        // by staging per-tx branch over rms and committing rms at EndBlock/Commit!
-        branch = store.rms_cache_multi_store(app.rms)
+    if is_check {
+        if is_nil(app.check_cms) {
+            app.check_cms = store.rms_cache_multi_store(app.rms)
+        }
+        var chk_branch Ref[CacheMultiStore] = store.cms_clone(app.check_cms)
+        var chk_ctx Ref[Context] = new(Context{
+            chain_id: app.chain_id,
+            block_height: app.deliver_height,
+            block_time_sec: app.deliver_time,
+            cms: chk_branch,
+            gas_meter: gm,
+            is_check_tx: true,
+            events: make([]Event, 0),
+        })
+        ante_err := run_ante_handler(mut chk_ctx, tx, len(tx_bytes), app.has_min_gp, app.min_gas_price)
+        if ante_err != "" {
+            return abci.response_err(4, ante_err), gw, store.gas_consumed_to_limit(gm)
+        }
+        // Persist updated sequence + fee into checkState so sequential txs from the same account pipeline cleanly!
+        app.check_cms = chk_branch
+        return abci.response_ok(make([]u8, 0)), gw, store.gas_consumed_to_limit(gm)
     }
-    var ctx Ref[Context] = new(Context{
+
+    // DeliverTx Phase 1: AnteHandler on ante_branch, checkpointed immediately on success!
+    var ante_branch Ref[CacheMultiStore] = store.rms_cache_multi_store(app.rms)
+    var ante_ctx Ref[Context] = new(Context{
         chain_id: app.chain_id,
         block_height: app.deliver_height,
         block_time_sec: app.deliver_time,
-        cms: branch,
+        cms: ante_branch,
         gas_meter: gm,
-        is_check_tx: is_check,
+        is_check_tx: false,
         events: make([]Event, 0),
     })
-
-    ante_err := run_ante_handler(mut ctx, tx, len(tx_bytes), app.has_min_gp, app.min_gas_price)
+    ante_err := run_ante_handler(mut ante_ctx, tx, len(tx_bytes), app.has_min_gp, app.min_gas_price)
     if ante_err != "" {
         return abci.response_err(4, ante_err), gw, store.gas_consumed_to_limit(gm)
     }
-    if is_check {
-        return abci.response_ok(make([]u8, 0)), gw, store.gas_consumed_to_limit(gm)
-    }
+    // Checkpoint AnteHandler (fee deduction -> fee_collector + sequence++ survive msg failure!)
+    store.cms_write(mut ante_branch)
+
+    // DeliverTx Phase 2: Message execution on an isolated msg_branch!
+    var msg_branch Ref[CacheMultiStore] = store.rms_cache_multi_store(app.rms)
+    var msg_ctx Ref[Context] = new(Context{
+        chain_id: app.chain_id,
+        block_height: app.deliver_height,
+        block_time_sec: app.deliver_time,
+        cms: msg_branch,
+        gas_meter: gm,
+        is_check_tx: false,
+        events: make([]Event, 0),
+    })
     var vm Ref[GnoMachine] = app.vm
-    out_str, msg_err := run_msgs(mut ctx, mut vm, tx.msgs, gw)
+    out_str, msg_err := run_msgs(mut msg_ctx, mut vm, tx.msgs, gw)
     if msg_err != "" {
-        // Atomic rollback: branch is dropped WITHOUT calling cms_write!
+        // Atomic rollback of ONLY msg_branch (AnteHandler fee + sequence stay committed!).
         return abci.response_err(5, msg_err), gw, store.gas_consumed_to_limit(gm)
     }
-    // Commit tx state changes atomically into RootMultiStore working trees!
-    store.cms_write(mut branch)
+    store.cms_write(mut msg_branch)
     return abci.response_ok(str_to_bytes(out_str)), gw, store.gas_consumed_to_limit(gm)
 }
 
@@ -320,6 +401,7 @@ func baseapp_commit(mut app Ref[BaseApp]) ResponseCommit {
         return ResponseCommit{base: abci.response_err(1, err), data: make([]u8, 0)}
     }
     app.deliver_cms = nil
+    app.check_cms = nil
     return ResponseCommit{base: abci.response_ok(cid.hash), data: cid.hash}
 }
 

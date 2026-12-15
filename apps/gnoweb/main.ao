@@ -50,6 +50,7 @@ func parse_content_length_web(hdr str) i64 {
 }
 
 func read_http_request(cfd i64) str {
+    _ = tcp_set_timeout(cfd, 3000)
     var raw str = tcp_read(cfd, 1048576)
     sep := str_find(raw, "\r\n\r\n")
     if sep < 0 { return raw }
@@ -58,7 +59,7 @@ func read_http_request(cfd i64) str {
     if clen > 0 && got < clen {
         _ = tcp_set_timeout(cfd, 2000)
         var tries i64 = 0
-        for got < clen && tries < 8 {
+        for got < clen && tries < 64 {
             more := tcp_read(cfd, clen - got)
             if len(more) == 0 { break }
             raw = raw + more
@@ -150,9 +151,31 @@ func predict_client_js() str {
 }
 
 func parse_accept_header(raw str) str {
-    if str_find(raw, "text/markdown") >= 0 { return "text/markdown" }
-    if str_find(raw, "application/json") >= 0 { return "application/json" }
+    var hdr str = raw
+    sep := str_find(raw, "\r\n\r\n")
+    if sep >= 0 { hdr = str_slice(raw, 0, sep) }
+    if str_find(hdr, "text/markdown") >= 0 { return "text/markdown" }
+    if str_find(hdr, "application/json") >= 0 { return "application/json" }
     return "text/html"
+}
+
+// CSRF guard for local dev-mode custodial POSTs: if a browser sends an Origin header,
+// require it to be strictly localhost / 127.0.0.1!
+func is_safe_local_origin(raw str) bool {
+    var hdr str = raw
+    sep := str_find(raw, "\r\n\r\n")
+    if sep >= 0 { hdr = str_slice(raw, 0, sep) }
+    var pos i64 = str_find(hdr, "\r\nOrigin:")
+    if pos < 0 { pos = str_find(hdr, "\r\norigin:") }
+    if pos < 0 { return true }
+    var p i64 = pos + 9
+    for p < len(hdr) && (str_byte(hdr, p) == 32 || str_byte(hdr, p) == 9) { p++ }
+    var end i64 = p
+    for end < len(hdr) && str_byte(hdr, end) != 13 && str_byte(hdr, end) != 10 { end++ }
+    orig := str_slice(hdr, p, end)
+    if vm.has_prefix_str(orig, "http://127.0.0.1") { return true }
+    if vm.has_prefix_str(orig, "http://localhost") { return true }
+    return false
 }
 
 func parse_host_port(remote str) (str, i64) {
@@ -163,18 +186,28 @@ func parse_host_port(remote str) (str, i64) {
     return str_slice(s, 0, c), str_to_i64(str_slice(s, c + 1, len(s)))
 }
 
+func hex_upper_char(n i64) str {
+    if n >= 0 && n <= 9 { return i64_to_str(n) }
+    if n == 10 { return "A" }
+    if n == 11 { return "B" }
+    if n == 12 { return "C" }
+    if n == 13 { return "D" }
+    if n == 14 { return "E" }
+    return "F"
+}
+
+// Full RFC 3986 percent-encoder (encodes all bytes except unreserved A-Z, a-z, 0-9, -, _, ., ~).
 func url_enc(s str) str {
     var out str = ""
     var i i64 = 0
     for i < len(s) {
         b := str_byte(s, i)
-        if b == 32 { out = out + "%20" }
-        else if b == 47 { out = out + "%2F" }
-        else if b == 58 { out = out + "%3A" }
-        else if b == 63 { out = out + "%3F" }
-        else if b == 38 { out = out + "%26" }
-        else if b == 61 { out = out + "%3D" }
-        else { out = out + str_slice(s, i, i + 1) }
+        unres := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if unres {
+            out = out + str_slice(s, i, i + 1)
+        } else {
+            out = out + "%" + hex_upper_char((b / 16) % 16) + hex_upper_char(b % 16)
+        }
         i++
     }
     return out
@@ -778,12 +811,23 @@ func handle_remote_request(
     static_app Ref[GnoWebApp],
     rhost str, rport i64,
     chain_id str, domain str,
+    dev_mode bool,
+    raw_req str,
     method str, raw_target str, accept str, req_body str
 ) GnoWebResponse {
     csp := gnoweb.default_csp_header()
 
     // --- Interactive POST Actions ---
     if method == "POST" {
+        // Read-only Playground verification is always allowed; custodial dev-key signing requires --dev-mode + localhost Origin!
+        if raw_target != "/playground/verify" {
+            if !dev_mode {
+                return GnoWebResponse{status: 403, content_type: "text/plain; charset=utf-8", csp: csp, location: "", body: "Forbidden: custodial dev-key POST signing is disabled (restart gnoweb with --dev-mode for local dev or sign with gnokey)", cache_hit: false}
+            }
+            if !is_safe_local_origin(raw_req) {
+                return GnoWebResponse{status: 403, content_type: "text/plain; charset=utf-8", csp: csp, location: "", body: "Forbidden: cross-origin POST blocked by CSRF guard", cache_hit: false}
+            }
+        }
         if raw_target == "/action/faucet" {
             to_addr := form_get(req_body, "to")
             var kb Ref[KeyBase] = keyscli.new_keybase()
@@ -1202,7 +1246,7 @@ func handle_remote_request(
             body := "<div class=\"card\"><h1>Overview: " + markdown.html_escape(u.pkg_path) + "</h1><h2>Metadata</h2><pre>" + markdown.html_escape(meta_js) + "</pre><h2>Storage</h2><pre>" + markdown.html_escape(st_raw) + "</pre></div>"
             return GnoWebResponse{status: 200, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_layout(pm, body), cache_hit: false}
         }
-        rc, md_out := rpc_abci_raw(rhost, rport, "vm/qrender", u.pkg_path + ":" + u.render_args)
+        rc, md_out := rpc_abci_raw(rhost, rport, "vm/qrender", u.pkg_path + ":" + weburl.url_encode_render_args(u))
         if rc != 200 {
             return GnoWebResponse{status: 500, content_type: "text/html; charset=utf-8", csp: csp, location: "", body: components.render_view_error(pm, 500, "Render Error", md_out), cache_hit: false}
         }
@@ -1226,6 +1270,7 @@ func main() i64 {
     var domain str = "gno.land"
     var pub_dir str = ".upstream_gno/gno.land/pkg/gnoweb/public"
     var smoke bool = false
+    var dev_mode bool = false
     var ai i64 = 1
     for ai < args_len() {
         a := args_get(ai)
@@ -1244,6 +1289,9 @@ func main() i64 {
         } else if a == "--public-dir" && ai + 1 < args_len() {
             pub_dir = args_get(ai + 1)
             ai = ai + 2
+        } else if a == "--dev-mode" {
+            dev_mode = true
+            ai = ai + 1
         } else if a == "--smoke" {
             smoke = true
             ai = ai + 1
@@ -1293,11 +1341,8 @@ func main() i64 {
             raw := read_http_request(cfd)
             method, target, body := parse_http_req_full(raw)
             accept := parse_accept_header(raw)
-            if target == "/__shutdown" {
-                running = 0
-                _ = tcp_write(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbye")
-            } else if remote != "" {
-                resp := handle_remote_request(web, rhost, rport, chain_id, domain, method, target, accept, body)
+            if remote != "" {
+                resp := handle_remote_request(web, rhost, rport, chain_id, domain, dev_mode, raw, method, target, accept, body)
                 _ = tcp_write(cfd, gnoweb.format_http_response(resp))
             } else {
                 resp := gnoweb.gnoweb_handle(mut web, method, target, accept)

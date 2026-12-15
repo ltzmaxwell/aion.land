@@ -478,6 +478,11 @@ func decode_mem_package(buf []u8) (MemPackage, str) {
                 }
             }
             push(mut mp.files, mf)
+        } else if (fnum == 4 || fnum == 5) && typ == amino.TYP3_BYTE_LENGTH {
+            // Optional upstream MemPackage.type (4) / MemPackage.info (5) Any fields
+            _, n2, e2 := amino.decode_byte_slice_at(buf, off)
+            if e2 != "" { return mp, e2 }
+            off = off + n2
         } else {
             return mp, "unexpected field in MemPackage"
         }
@@ -485,9 +490,17 @@ func decode_mem_package(buf []u8) (MemPackage, str) {
     return mp, ""
 }
 
+// Decodes either upstream Bech32 ("g1...") or legacy 20-byte raw address.
+func decode_vm_addr_flex(b []u8) (Address, str) {
+    if len(b) == 20 {
+        return crypto.address_from_bytes(b)
+    }
+    return crypto.address_from_bech32(bytes_to_str(b))
+}
+
 func encode_msg_add_package(m VMMsgAddPackage) []u8 {
     var out []u8 = make([]u8, 0)
-    enc_bytes_field(mut out, 1, m.creator.data)
+    enc_str_field(mut out, 1, crypto.address_to_bech32(m.creator))
     enc_bytes_field(mut out, 2, encode_mem_package(m.pkg))
     enc_str_field(mut out, 3, std.coins_to_string(m.send))
     enc_str_field(mut out, 4, std.coins_to_string(m.max_deposit))
@@ -509,7 +522,7 @@ func decode_msg_add_package(buf []u8) (VMMsgAddPackage, str) {
         if fnum == 1 && typ == amino.TYP3_BYTE_LENGTH {
             b, n2, e2 := amino.decode_byte_slice_at(buf, off)
             if e2 != "" { return m, e2 }
-            addr, ae := crypto.address_from_bytes(b)
+            addr, ae := decode_vm_addr_flex(b)
             if ae != "" { return m, ae }
             m.creator = addr
             off = off + n2
@@ -555,18 +568,19 @@ func make_msg_add_package_data(m VMMsgAddPackage) MsgData {
     }
 }
 
+// 1:1 upstream vm.proto m_call: 1=caller(bech32), 2=send, 3=max_deposit, 4=pkg_path, 5=func, 6=repeated args.
 func encode_msg_call(m VMMsgCall) []u8 {
     var out []u8 = make([]u8, 0)
-    enc_bytes_field(mut out, 1, m.caller.data)
+    enc_str_field(mut out, 1, crypto.address_to_bech32(m.caller))
     enc_str_field(mut out, 2, std.coins_to_string(m.send))
-    enc_str_field(mut out, 3, m.pkg_path)
-    enc_str_field(mut out, 4, m.func_name)
+    enc_str_field(mut out, 3, std.coins_to_string(m.max_deposit))
+    enc_str_field(mut out, 4, m.pkg_path)
+    enc_str_field(mut out, 5, m.func_name)
     var i i64 = 0
     for i < len(m.args) {
-        enc_str_field(mut out, 5, m.args[i])
+        enc_str_field(mut out, 6, m.args[i])
         i++
     }
-    enc_str_field(mut out, 6, std.coins_to_string(m.max_deposit))
     return out
 }
 
@@ -587,7 +601,7 @@ func decode_msg_call(buf []u8) (VMMsgCall, str) {
         if fnum == 1 && typ == amino.TYP3_BYTE_LENGTH {
             b, n2, e2 := amino.decode_byte_slice_at(buf, off)
             if e2 != "" { return m, e2 }
-            addr, ae := crypto.address_from_bytes(b)
+            addr, ae := decode_vm_addr_flex(b)
             if ae != "" { return m, ae }
             m.caller = addr
             off = off + n2
@@ -601,21 +615,6 @@ func decode_msg_call(buf []u8) (VMMsgCall, str) {
             }
             off = off + n2
         } else if fnum == 3 && typ == amino.TYP3_BYTE_LENGTH {
-            s, n2, e2 := amino.decode_string_at(buf, off)
-            if e2 != "" { return m, e2 }
-            m.pkg_path = s
-            off = off + n2
-        } else if fnum == 4 && typ == amino.TYP3_BYTE_LENGTH {
-            s, n2, e2 := amino.decode_string_at(buf, off)
-            if e2 != "" { return m, e2 }
-            m.func_name = s
-            off = off + n2
-        } else if fnum == 5 && typ == amino.TYP3_BYTE_LENGTH {
-            s, n2, e2 := amino.decode_string_at(buf, off)
-            if e2 != "" { return m, e2 }
-            push(mut m.args, s)
-            off = off + n2
-        } else if fnum == 6 && typ == amino.TYP3_BYTE_LENGTH {
             cs, n2, e2 := amino.decode_string_at(buf, off)
             if e2 != "" { return m, e2 }
             if cs != "" {
@@ -623,6 +622,21 @@ func decode_msg_call(buf []u8) (VMMsgCall, str) {
                 if ce != "" { return m, ce }
                 m.max_deposit = coins
             }
+            off = off + n2
+        } else if fnum == 4 && typ == amino.TYP3_BYTE_LENGTH {
+            s, n2, e2 := amino.decode_string_at(buf, off)
+            if e2 != "" { return m, e2 }
+            m.pkg_path = s
+            off = off + n2
+        } else if fnum == 5 && typ == amino.TYP3_BYTE_LENGTH {
+            s, n2, e2 := amino.decode_string_at(buf, off)
+            if e2 != "" { return m, e2 }
+            m.func_name = s
+            off = off + n2
+        } else if fnum == 6 && typ == amino.TYP3_BYTE_LENGTH {
+            s, n2, e2 := amino.decode_string_at(buf, off)
+            if e2 != "" { return m, e2 }
+            push(mut m.args, s)
             off = off + n2
         } else {
             return m, "unexpected field in MsgCall"
@@ -641,12 +655,13 @@ func make_msg_call_data(m VMMsgCall) MsgData {
     }
 }
 
+// 1:1 upstream vm.proto m_run: 1=caller(bech32), 2=send, 3=max_deposit, 4=package, 5=max_send.
 func encode_msg_run(m VMMsgRun) []u8 {
     var out []u8 = make([]u8, 0)
-    enc_bytes_field(mut out, 1, m.caller.data)
+    enc_str_field(mut out, 1, crypto.address_to_bech32(m.caller))
     enc_str_field(mut out, 2, std.coins_to_string(m.send))
-    enc_bytes_field(mut out, 3, encode_mem_package(m.pkg))
-    enc_str_field(mut out, 4, std.coins_to_string(m.max_deposit))
+    enc_str_field(mut out, 3, std.coins_to_string(m.max_deposit))
+    enc_bytes_field(mut out, 4, encode_mem_package(m.pkg))
     return out
 }
 
@@ -665,7 +680,7 @@ func decode_msg_run(buf []u8) (VMMsgRun, str) {
         if fnum == 1 && typ == amino.TYP3_BYTE_LENGTH {
             b, n2, e2 := amino.decode_byte_slice_at(buf, off)
             if e2 != "" { return m, e2 }
-            addr, ae := crypto.address_from_bytes(b)
+            addr, ae := decode_vm_addr_flex(b)
             if ae != "" { return m, ae }
             m.caller = addr
             off = off + n2
@@ -679,13 +694,6 @@ func decode_msg_run(buf []u8) (VMMsgRun, str) {
             }
             off = off + n2
         } else if fnum == 3 && typ == amino.TYP3_BYTE_LENGTH {
-            pb, n2, e2 := amino.decode_byte_slice_at(buf, off)
-            if e2 != "" { return m, e2 }
-            mp, pe := decode_mem_package(pb)
-            if pe != "" { return m, pe }
-            m.pkg = mp
-            off = off + n2
-        } else if fnum == 4 && typ == amino.TYP3_BYTE_LENGTH {
             cs, n2, e2 := amino.decode_string_at(buf, off)
             if e2 != "" { return m, e2 }
             if cs != "" {
@@ -693,6 +701,18 @@ func decode_msg_run(buf []u8) (VMMsgRun, str) {
                 if ce != "" { return m, ce }
                 m.max_deposit = coins
             }
+            off = off + n2
+        } else if fnum == 4 && typ == amino.TYP3_BYTE_LENGTH {
+            pb, n2, e2 := amino.decode_byte_slice_at(buf, off)
+            if e2 != "" { return m, e2 }
+            mp, pe := decode_mem_package(pb)
+            if pe != "" { return m, pe }
+            m.pkg = mp
+            off = off + n2
+        } else if fnum == 5 && typ == amino.TYP3_BYTE_LENGTH {
+            // Optional upstream m_run.max_send
+            _, n2, e2 := amino.decode_string_at(buf, off)
+            if e2 != "" { return m, e2 }
             off = off + n2
         } else {
             return m, "unexpected field in MsgRun"
@@ -713,7 +733,7 @@ func make_msg_run_data(m VMMsgRun) MsgData {
 
 func encode_msg_enable_package(m MsgEnablePackage) []u8 {
     var out []u8 = make([]u8, 0)
-    enc_bytes_field(mut out, 1, m.caller.data)
+    enc_str_field(mut out, 1, crypto.address_to_bech32(m.caller))
     enc_str_field(mut out, 2, m.pkg_path)
     enc_str_field(mut out, 3, m.pkg_hash)
     return out
@@ -729,7 +749,7 @@ func decode_msg_enable_package(buf []u8) (MsgEnablePackage, str) {
         if fnum == 1 && typ == amino.TYP3_BYTE_LENGTH {
             b, n2, e2 := amino.decode_byte_slice_at(buf, off)
             if e2 != "" { return m, e2 }
-            addr, ae := crypto.address_from_bytes(b)
+            addr, ae := decode_vm_addr_flex(b)
             if ae != "" { return m, ae }
             m.caller = addr
             off = off + n2
@@ -742,6 +762,11 @@ func decode_msg_enable_package(buf []u8) (MsgEnablePackage, str) {
             s, n2, e2 := amino.decode_string_at(buf, off)
             if e2 != "" { return m, e2 }
             m.pkg_hash = s
+            off = off + n2
+        } else if fnum == 4 && typ == amino.TYP3_VARINT {
+            // Optional upstream m_enable_pkg.pkg_height
+            _, n2, e2 := amino.decode_varint_at(buf, off)
+            if e2 != "" { return m, e2 }
             off = off + n2
         } else {
             return m, "unexpected field in MsgEnablePackage"
@@ -762,7 +787,7 @@ func make_msg_enable_package_data(m MsgEnablePackage) MsgData {
 
 func encode_msg_reject_package(m MsgRejectPackage) []u8 {
     var out []u8 = make([]u8, 0)
-    enc_bytes_field(mut out, 1, m.caller.data)
+    enc_str_field(mut out, 1, crypto.address_to_bech32(m.caller))
     enc_str_field(mut out, 2, m.pkg_path)
     enc_str_field(mut out, 3, m.reason)
     return out
@@ -778,7 +803,7 @@ func decode_msg_reject_package(buf []u8) (MsgRejectPackage, str) {
         if fnum == 1 && typ == amino.TYP3_BYTE_LENGTH {
             b, n2, e2 := amino.decode_byte_slice_at(buf, off)
             if e2 != "" { return m, e2 }
-            addr, ae := crypto.address_from_bytes(b)
+            addr, ae := decode_vm_addr_flex(b)
             if ae != "" { return m, ae }
             m.caller = addr
             off = off + n2

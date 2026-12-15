@@ -108,37 +108,39 @@ func url_query_get(query str, key str) str {
     return ""
 }
 
+func hex_digit_val(b i64) i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+// Full RFC 3986 percent-decoder (handles all %00..%FF bytes including multi-byte UTF-8).
 func url_decode_basic(s str) str {
-    var out str = ""
+    var buf []u8 = make([]u8, 0)
     var i i64 = 0
     n := len(s)
     for i < n {
         b := str_byte(s, i)
         if b == 43 { // '+'
-            out = out + " "
+            push(mut buf, u8(32))
             i++
         } else if b == 37 && i + 2 < n { // '%'
-            h := str_slice(s, i + 1, i + 3)
-            if h == "20" { out = out + " " }
-            else if h == "22" { out = out + "\"" }
-            else if h == "27" { out = out + "'" }
-            else if h == "28" { out = out + "(" }
-            else if h == "29" { out = out + ")" }
-            else if h == "2C" || h == "2c" { out = out + "," }
-            else if h == "25" { out = out + "%" }
-            else if h == "2F" || h == "2f" { out = out + "/" }
-            else if h == "3A" || h == "3a" { out = out + ":" }
-            else if h == "3F" || h == "3f" { out = out + "?" }
-            else if h == "3D" || h == "3d" { out = out + "=" }
-            else if h == "26" { out = out + "&" }
-            else { out = out + "%" + h }
-            i = i + 3
+            hi := hex_digit_val(str_byte(s, i + 1))
+            lo := hex_digit_val(str_byte(s, i + 2))
+            if hi >= 0 && lo >= 0 {
+                push(mut buf, u8(hi * 16 + lo))
+                i = i + 3
+            } else {
+                push(mut buf, u8(b))
+                i++
+            }
         } else {
-            out = out + str_slice(s, i, i + 1)
+            push(mut buf, u8(b))
             i++
         }
     }
-    return out
+    return bytes_to_str(buf)
 }
 
 func is_safe_url_path(p str) bool {
@@ -186,15 +188,31 @@ func parse_url(raw_target str, domain str) GnoURL {
         return invalid
     }
 
-    // Extract $mode suffix if present (e.g. /r/demo/boards$source or /r/demo/boards$help)
+    // Extract $mode[&k=v...] suffix if present (e.g. /r/demo/counter$source&file=counter.gno or $help&func=Inc&step=5)
     var mode str = ""
+    var web_query str = ""
     didx := str_find(path_part, "$")
     if didx >= 0 {
-        mode = str_slice(path_part, didx + 1, len(path_part))
+        raw_mode := str_slice(path_part, didx + 1, len(path_part))
         path_part = str_slice(path_part, 0, didx)
+        amp := str_find(raw_mode, "&")
+        if amp >= 0 {
+            mode = str_slice(raw_mode, 0, amp)
+            web_query = str_slice(raw_mode, amp + 1, len(raw_mode))
+        } else {
+            mode = raw_mode
+        }
     }
-    // Check query-style mode (?source, ?help, ?file=...)
-    file_param := url_decode_basic(url_query_get(query_part, "file"))
+    var merged_query str = query_part
+    if web_query != "" {
+        if merged_query != "" {
+            merged_query = web_query + "&" + merged_query
+        } else {
+            merged_query = web_query
+        }
+    }
+    // Check both $source&file=... and ?file=...
+    file_param := url_decode_basic(url_query_get(merged_query, "file"))
     if mode == "" && file_param != "" {
         mode = MODE_SOURCE
     }
@@ -246,10 +264,18 @@ func parse_url(raw_target str, domain str) GnoURL {
         pkg_path: pkg_path,
         render_args: render_args,
         mode: mode,
-        query: query_part,
+        query: merged_query,
         file_param: file_param,
         is_valid: true,
     }
+}
+
+// Encodes realm Render(path) argument matching upstream weburl.EncodeArgs(): "<args>[?<query>]".
+func url_encode_render_args(u GnoURL) str {
+    if u.mode != "" || u.query == "" {
+        return u.render_args
+    }
+    return u.render_args + "?" + u.query
 }
 
 func url_is_source(u GnoURL) bool {

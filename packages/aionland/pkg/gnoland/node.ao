@@ -157,6 +157,30 @@ func gnoland_node_submit_tx(mut nd Ref[GnoLandNode], tx_bytes []u8) (ResponseChe
     return chk, ""
 }
 
+// RecheckTx: re-validates remaining mempool txs against freshly committed checkState and evicts stale/invalid txs.
+func gnoland_recheck_mempool(mut nd Ref[GnoLandNode]) {
+    if !is_nil(nd) && !is_nil(nd.mempool) && !is_nil(nd.app) {
+        var mp Ref[CListMempool] = nd.mempool
+        if len(mp.txs) > 0 {
+            var app Ref[GnoLandApp] = nd.app
+            var kept []MempoolTx = make([]MempoolTx, 0)
+            var new_bytes i64 = 0
+            var i i64 = 0
+            for i < len(mp.txs) {
+                item := mp.txs[i]
+                chk := gnoland_check_tx(mut app, RequestCheckTx{tx: item.tx, check_typ: abci.CHECK_TX_RECHECK})
+                if chk.base.code == 0 {
+                    push(mut kept, item)
+                    new_bytes = new_bytes + len(item.tx)
+                }
+                i++
+            }
+            mp.txs = kept
+            mp.txs_bytes = new_bytes
+        }
+    }
+}
+
 // Executes a block's ABCI lifecycle (BeginBlock -> DeliverTx* -> EndBlock -> Commit) on GnoLandApp.
 func gnoland_execute_block_app(mut nd Ref[GnoLandNode], blk Block) ([]ResponseDeliverTx, ResponseEndBlock, []u8, str) {
     var d_res []ResponseDeliverTx = make([]ResponseDeliverTx, 0)
@@ -246,6 +270,7 @@ func gnoland_node_produce_block(mut nd Ref[GnoLandNode], ts_sec i64) (Block, []R
         return blk, d_res, ferr
     }
     mempool.mp_update(mut mp, blk.header.height, blk.txs)
+    gnoland_recheck_mempool(mut nd)
 
     var env Ref[Environment] = nd.rpc_env
     env.state = cs.state
@@ -299,7 +324,8 @@ func gnoland_rpc_dispatch(mut nd Ref[GnoLandNode], req RPCRequest) RPCResponse {
         return rpc.rpc_ok(req.id, "{\"code\":0,\"log\":\"\",\"hash\":\"" + txh + "\"}")
     }
     if req.method == "broadcast_tx_commit" {
-        bc := gnoland_broadcast_tx_commit(mut nd, req.tx_bytes, 1700000000 + nd.cs.state.last_block_height + 1)
+        ts_bc := 1700000000 + nd.cs.state.last_block_height + 1
+        bc := gnoland_broadcast_tx_commit(mut nd, req.tx_bytes, ts_bc)
         txh := tmhash.sum_hex(req.tx_bytes)
         if bc.err != "" {
             return rpc.rpc_ok(req.id, "{\"check_tx\":{\"code\":" + i64_to_str(bc.check_tx.base.code) + ",\"log\":\"" + vm.vm_json_escape(bc.err) + "\"},\"deliver_tx\":{\"code\":1,\"log\":\"\"},\"hash\":\"" + txh + "\",\"height\":0}")

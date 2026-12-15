@@ -187,7 +187,7 @@ func decode_account(buf []u8) (BaseAccount, str) {
             pkb, n, e := amino.decode_byte_slice_at(buf, off)
             if e != "" { return empty, e }
             acc.pub_key = PubKeyEd25519{data: pkb}
-            acc.has_pub_key = len(pkb) == 32
+            acc.has_pub_key = len(pkb) == 32 || len(pkb) == 33
             off = off + n
         } else if fnum == 4 && typ == amino.TYP3_VARINT {
             v, n, e := amino.decode_varint_at(buf, off)
@@ -217,6 +217,14 @@ func encode_msg_send(m MsgSend) []u8 {
     return buf
 }
 
+// Decodes either a raw 20-byte address or an upstream TM2 Bech32 address string ("g1...").
+func decode_addr_flex(bs []u8) (Address, str) {
+    if len(bs) == 20 {
+        return crypto.address_from_bytes(bs)
+    }
+    return crypto.address_from_bech32(bytes_to_str(bs))
+}
+
 func decode_msg_send(buf []u8) (MsgSend, str) {
     empty := MsgSend{from_address: crypto.zero_address(), to_address: crypto.zero_address(), amount: make([]Coin, 0)}
     var m MsgSend = empty
@@ -228,14 +236,14 @@ func decode_msg_send(buf []u8) (MsgSend, str) {
         if fnum == 1 && typ == amino.TYP3_BYTE_LENGTH {
             bs, n, e := amino.decode_byte_slice_at(buf, off)
             if e != "" { return empty, e }
-            a, ae := crypto.address_from_bytes(bs)
+            a, ae := decode_addr_flex(bs)
             if ae != "" { return empty, ae }
             m.from_address = a
             off = off + n
         } else if fnum == 2 && typ == amino.TYP3_BYTE_LENGTH {
             bs, n, e := amino.decode_byte_slice_at(buf, off)
             if e != "" { return empty, e }
-            a, ae := crypto.address_from_bytes(bs)
+            a, ae := decode_addr_flex(bs)
             if ae != "" { return empty, ae }
             m.to_address = a
             off = off + n

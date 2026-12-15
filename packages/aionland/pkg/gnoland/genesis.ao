@@ -121,11 +121,18 @@ func default_genesis_state(chain_id str) GnoGenesisState {
     }
 }
 
-// Parses a single genesis balance sheet line: "<bech32_addr>=<coins>" (ignoring "#..." comments).
+// Parses a single genesis balance sheet line: "<bech32_addr>=<coins>[;lock=<h>][ # comment]"
+// (1:1 compatible with upstream gno.land/genesis/genesis_balances.txt!).
 func parse_balance_entry(line str) (GenesisBalance, str) {
     empty := GenesisBalance{address: crypto.zero_address(), amount: make([]Coin, 0), lock_until_height: 0}
-    s := std.trim_ascii_space(line)
-    if s == "" || str_byte(s, 0) == 35 {
+    // Strip inline '#' comments
+    var raw str = line
+    hash_i := str_find(raw, "#")
+    if hash_i >= 0 {
+        raw = str_slice(raw, 0, hash_i)
+    }
+    s := std.trim_ascii_space(raw)
+    if s == "" {
         return empty, "skip"
     }
     eq := str_find(s, "=")
@@ -133,16 +140,25 @@ func parse_balance_entry(line str) (GenesisBalance, str) {
         return empty, "invalid balance entry (missing '='): " + s
     }
     addr_s := std.trim_ascii_space(str_slice(s, 0, eq))
-    coins_s := std.trim_ascii_space(str_slice(s, eq + 1, len(s)))
+    var rhs str = std.trim_ascii_space(str_slice(s, eq + 1, len(s)))
+    var lock_h i64 = 0
+    semi := str_find(rhs, ";")
+    if semi >= 0 {
+        extra := std.trim_ascii_space(str_slice(rhs, semi + 1, len(rhs)))
+        rhs = std.trim_ascii_space(str_slice(rhs, 0, semi))
+        if vm.has_prefix_str(extra, "lock=") {
+            lock_h = str_to_i64(str_slice(extra, 5, len(extra)))
+        }
+    }
     addr, aerr := crypto.address_from_bech32(addr_s)
     if aerr != "" {
         return empty, "invalid bech32 address: " + aerr
     }
-    cs, cerr := std.parse_coins(coins_s)
+    cs, cerr := std.parse_coins(rhs)
     if cerr != "" {
         return empty, "invalid coins: " + cerr
     }
-    return GenesisBalance{address: addr, amount: cs, lock_until_height: 0}, ""
+    return GenesisBalance{address: addr, amount: cs, lock_until_height: lock_h}, ""
 }
 
 // Parses a newline-separated genesis balance sheet.

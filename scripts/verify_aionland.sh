@@ -65,6 +65,7 @@ TM2_SDK_DEPS=(
     --dep-cert "$CERTS/tm2_tmhash.cert.json"
     --dep-cert "$CERTS/tm2_merkle.cert.json"
     --dep-cert "$CERTS/tm2_crypto.cert.json"
+    --dep-cert "$CERTS/tm2_hd.cert.json"
     --dep-cert "$CERTS/tm2_std.cert.json"
     --dep-cert "$CERTS/tm2_db.cert.json"
     --dep-cert "$CERTS/tm2_iavl.cert.json"
@@ -175,6 +176,9 @@ verify_pkg packages/aionland/pkg/integration "$CERTS/al_integration.cert.json" y
 # -------------------------------------------------------------------------
 ALL_AL_DEPS=(
     "${TM2_FULL_DEPS[@]}"
+    --dep-cert "$CERTS/tm2_node.cert.json"
+    --dep-cert "$CERTS/tm2_storage.cert.json"
+    --dep-cert "$CERTS/tm2_netnode.cert.json"
     --dep-cert "$CERTS/al_ugnot.cert.json"
     --dep-cert "$CERTS/al_log.cert.json"
     --dep-cert "$CERTS/al_upgrades.cert.json"
