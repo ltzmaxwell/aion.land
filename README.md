@@ -7,15 +7,56 @@ A pure, zero-GC, capability-isolated, formally verified implementation of the **
 ## Why `aion.land`?
 
 1. **Real-World Verification of the Aion Language** — Proves [Aion](https://github.com/ltzmaxwell/aion) at full L1 systems scale: zero-GC memory safety (`0 leaks`), strict capability isolation (`caps strict` on 38/42 package modules), borrow/aliasing + `!Send` thread-safety discipline, and **1,724 compositional SMT proof obligations** (`status=proven unknown=0`) across 44 certified packages (including byte-exact `tm2/pkg/bptree` B+32 Merkle store).
-2. **Concrete Language-Level Gains (Backed by Upstream `gnolang/gno` History)** — Eliminates recurring Go-host bug classes by construction: canonical sorted `Map[K, V]` (`gnolang/gno#4580` map-order divergence impossible in host code), default trapping integer math + SMT proofs (`#6504`/`#6164`/`#6034`/`#6176`), transitive `caps strict` banning ambient clock/RNG/I/O, CoW + `mut` exclusivity + `!Send` snapshot-isolated 4-thread RPC (`#6011`/`#5431`: **4.0k–5.6k req/s**, 0 errors at **5.7–8.9 MB RSS** vs. Go's 339–385 MB under 50 concurrent clients), indexed compacting persistent storage (`blocks.idx` 0ms cold reopen, 10k accounts + 500 blocks at **10.5–10.6 MB** peak RSS), on-chain `gnoprove` contract verification, and deterministic BFT2 chaos shrinking.
-3. **Independent Second-Client Testbed for `gno.land`** — Passes **live mixed Go ↔ Pure-Aion BFT2 consensus in both 2-validator 50/50 (`scripts/mixed_consensus_test.sh`: `MIXED_CONSENSUS_PASS`) and 4-validator 2-Go + 2-Pure-Aion (`scripts/mixed_4node_consensus_test.sh`: `MIXED_4NODE_CONSENSUS_PASS`)**, bidirectional Go differential testing (`scripts/diff_testbed.sh`), encrypted TCP P2P interop (`scripts/mixed_p2p_test.sh`), byte-for-byte `tm2/pkg/bptree` + `RootMultiStore` parity, **52/52 unmodified upstream production packages & realms**, pure-Aion `crypto/keccak256`, `crypto/modexp` (EIP-198/7823), and `encoding/json` struct-tag reflection, backed by automated GitHub Actions CI (`.github/workflows/ci.yml`).
+2. **Concrete, Language-Enforced Gains over Go-hosted `gno.land`** — Eliminates specific recurring classes of consensus, overflow, race, and GC hazards documented in upstream `gnolang/gno` by compiler/runtime construction (detailed below and in [`docs/LANGUAGE_GAINS.md`](docs/LANGUAGE_GAINS.md)).
+3. **Independent Second-Client Testbed for `gno.land`** — Passes **live mixed Go ↔ Pure-Aion BFT2 consensus** in both 2-validator 50/50 (`scripts/mixed_consensus_test.sh`: `MIXED_CONSENSUS_PASS`) and 4-validator 2-Go + 2-Pure-Aion (`scripts/mixed_4node_consensus_test.sh`: `MIXED_4NODE_CONSENSUS_PASS`), bidirectional Go differential testing (`scripts/diff_testbed.sh`), encrypted TCP P2P interop (`scripts/mixed_p2p_test.sh`), byte-for-byte `tm2/pkg/bptree` + `RootMultiStore` parity, **52/52 unmodified upstream production packages & realms**, pure-Aion `crypto/keccak256`, `crypto/modexp` (EIP-198/7823), and `encoding/json` struct-tag reflection, backed by automated GitHub Actions CI (`.github/workflows/ci.yml`).
 
-See [`docs/WHY_AION_LAND.md`](docs/WHY_AION_LAND.md) for the rationale and [`docs/LANGUAGE_GAINS.md`](docs/LANGUAGE_GAINS.md) for the primary-source audit of upstream `gnolang/gno` bugs vs. Aion's guarantees (including honest caveats and remaining 1:1 differences).
+---
+
+## Real Gains vs. Upstream `gno.land` (Honest Audit)
+
+> **Honest framing:** Re-implementing `gno.land` in Aion does **not** magically eliminate protocol logic bugs, Byzantine consensus corner cases, or guest-VM spec subtleties. What it **does** eliminate — by compiler and runtime construction — is a specific, recurring family of **Go host-language hazards** documented directly in upstream `gnolang/gno` issues, ADRs, and regression tests.
+
+### 1. Language-Level Guarantees Mapped to Real Upstream `gnolang/gno` Bugs
+
+| Gain in `aion.land` | Real Upstream `gnolang/gno` Bug / ADR (Go) | How Aion Enforces It by Construction | Honest Caveat |
+|---|---|---|---|
+| **1. No Non-Deterministic Map Iteration** | `gnolang/gno#4580` (`processStorageDeposit` iterated Go `realmDiffs` map randomly, causing non-deterministic errors until manually patched with `slices.SortFunc`); `tm2/adr/adr-003`; `gno.land/adr/pr5485` | Aion `Map[K, V]` (`SPEC.md §2.2`) is a CoW, binary-search sorted array (`map_keys` always yields total canonical sorted order). Unsorted host-map consensus divergence cannot be expressed. | $O(n)$ insert/delete vs. $O(1)$ hash map (large on-chain keyspaces use IAVL+ / B+32 `bptree`); guest Gno contracts keep Gno's own deterministic insertion order for 1:1 compatibility. |
+| **2. No Silent Integer Wraparound** | `gnolang/gno#6504` (`UnixNano` wrapped year `2611` into honest range → 585-year chain-time jump); `#6164` (`initial_gasprice` overflow); `#6034` (coin supply sum); `#6176` (vesting `amount * elapsed`) | Default trapping `+`, `-`, `*`, unary `-` (`SPEC.md §3`) prevents silent wraparound, backed by **1,724 SMT-proved `nopanic`/contract obligations** (`unknown=0`) across 44 packages. | A runtime trap prevents silent corruption but is still a halt (DoS) if triggered on an unguarded consensus path; avoiding halts still requires bounds checks or `nopanic` proofs. |
+| **3. Statically Banned Ambient Non-Determinism** | `vm/keeper.go:1609` (splitting `doRecoverNoMachine` so `debug.Stack()` can't leak into tx paths); `pr6504` (manually confining `time.Now()` deadlines to query handlers) | `caps strict` (`E107_CAPABILITY_MISSING`) transitively forbids `time_ms`, `csprng_bytes`, disk, TCP, and C FFI across **38 of 42** package modules; host effects are confined to thin outer shells. | Prevents ambient I/O inside state transitions, but cannot stop an outer shell from passing an unvalidated external value as a function argument. |
+| **4. Shared-State Mutation & Data-Race Isolation** | `gnolang/gno#6011` (`topaz-1` block 227,783 AppHash fork: read-only query wrote to live DB / `rebuildFastIndex`); `#5431` (4 Go races including `checkState` swap & `concurrent map read and map write` on `cacheNodes`) | Immutability by default (`E103_IMMUTABLE_MUT`), CoW `[]T`/`Map[K, V]`, `mut` exclusivity (`E102_MUT_ALIAS`), and `!Send` on `Ref[T]` (`E112_THREAD_UNSAFE_CAPTURE`). `gnoland`'s 4-thread `RpcPool` serves queries solely from immutable `Send` `RpcReadSnapshot`s. | Static `!Send` prevents in-memory state races; dynamic uncached VM queries & writes still serialize onto the main app thread via `Chan[str]`, and on-disk snapshot isolation still requires explicit MVCC/snapshot design. |
+| **5. Proven Wire/Boundary Safety Kernels** | `acd01fa29` (`amino.MustUnmarshal` panic on `0xffffffff`, `Multisig` index OOB, `BitArray` unbounded `Bits`, nil Merkle root verifying forged proofs); `#6504` (unchecked `ValidatorIndex` nil-deref halting all honest validators) | `nopanic` SMT-proved bounds kernels across Amino/varint, `BitArray`, Merkle proofs, `bptree` splits/heap indices, `blocks.idx` seeks, and BFT2 quorum/lock-safety rules (`unknown=0`). | Proofs cover the 1,724 safety-kernel obligations, not every line of the Gno parser, VM interpreter, or HTTP glue; `Ref[T]` outside proved kernels still requires `is_nil` guards. |
+| **6. Zero-GC Deterministic Ownership (`0 leaks`)** | `gnolang/gno#6488` (hashing 4M empty txs allocated 1,190 MB / 24M GC objects); `#6504` (uncapped query rendering expanded to 1.5 GB+ heap under Go GC) | Perceus deterministic reference counting frees allocations at scope exit with zero stop-the-world GC pauses and a strict **`0 leaks` CI gate** across all 44 packages. | Part of the RSS gap vs. Go also comes from upstream initializing PebbleDB caches & pre-loading on-disk `gnovm/stdlibs` ASTs at boot (not GC alone). |
+
+### 2. Measured Side-by-Side Footprint & Runtime (Apple Silicon macOS, Same Machine)
+
+| Metric | Upstream Go (`gnolang/gno`) | Pure-Aion (`aion.land`) | Ratio / Notes |
+|---|---:|---:|---|
+| `gnoland` binary size | 56 MB | **6.5 MB** | **8.6× smaller** |
+| `gnokey` binary size | 38 MB | **952 KB** | **41× smaller** |
+| Cold boot to `/status` (empty genesis) | 0.899 s | **0.068 s** | **13× faster** |
+| Resident RSS (empty genesis) | 327.8 MB | **2.6 MB** | **126× smaller** *(includes PebbleDB/stdlib diff; see caveat above)* |
+| 50-client concurrent RPC load (`bench_concurrent.sh`, 2,000 reqs during active commits) | 4,191–6,773 req/s · 0 errs · 339–385 MB RSS | **4,014–5,641 req/s** · **0 errs** · **5.7–8.9 MB RSS** | Comparable throughput & p95/p99 latency at **~42–60× lower RSS**, zero consensus stalls |
+| Persistent storage scale (`bench_storage_scale.sh`: 10,000 accounts + 500 blocks) | — | **10.3–10.6 MB peak RSS** · **0 ms** `blocks.idx` reopen · **1–3 ms** / 100 random seeks | Automatic atomic WAL compaction (`1,325 KB → 823 KB`), 10,000 live keys verified on cold reopen |
+| 4-node live BFT2 cluster (`testchain.sh`) | — | **8–10 MB RSS / validator** | Zero GC pause jitter |
+
+### 3. Capabilities Beyond Upstream `gno.land`
+
+- **On-Chain `gnoprove` Formal Contract Verification:** `VMKeeper` statically verifies `@requires`/`@ensures` contracts on `MsgAddPackage` (and live via `POST /vm/verify` in Playground), rejecting broken contracts in `DeliverTx` and attaching `cert_hash` badges to proven realms.
+- **Deterministic BFT2 Chaos Simulator & Auto-Shrinker:** `apps/tm2-sim` & `apps/tm2-chaos` fuzz 4-validator BFT2 consensus under packet drops, delays, partitions, and WAL crashes and automatically shrink minimal failing counterexamples (`make tm2-sim-bug`).
+- **Verifiable AI Precompile (`r/aion/ai_judge`, `r/aion/predict`):** Deterministic quantized transformer inference with Ed25519 receipts and 1-layer fraud-proof verification.
+
+### 4. Honest Limits (What Aion Does *Not* Solve Automatically)
+
+- **Protocol & Byzantine state-machine logic** (e.g. equivocating `PartSetHeader`, validator power-bound rules, simultaneous-open P2P) still requires protocol engineering and chaos simulation, not just a host type system.
+- **Cryptographic/wire details & guest-VM semantics** (e.g. Ed25519 small-order keys, canonical Amino, PR `#6580` interrealm v3) still require disciplined differential testing against upstream (`scripts/diff_testbed.sh`, `scripts/mixed_*`).
+- **Remaining 1:1 gaps:** No PebbleDB LSM backend, hardware Ledger USB HID, or pairing/BLS natives (`crypto/bn254`, `crypto/cometbls`) yet; and while `tm2/pkg/bptree` + `RootMultiStore` match Go bit-for-bit, unmodified Go `gnoland` writes 542 internal Go `gnolang.Object` AST stdlib hashes at `InitChain`, causing `H >= 2` `AppHash` differences when Pure-Aion proposes in Round 0 (handled cleanly via BFT2 round-change in mixed consensus).
+
+See [`docs/WHY_AION_LAND.md`](docs/WHY_AION_LAND.md) for the full architectural rationale and [`docs/LANGUAGE_GAINS.md`](docs/LANGUAGE_GAINS.md) for primary-source file/line citations into `gnolang/gno`.
 
 ## Components
 
 - **`packages/gnovm/`** — Pure zero-GC, `caps strict` GnoVM (`master` + `#6344` + `#6495` + `#6580` + embedded `gnoprove` prover) and its conformance test corpus (`packages/gnovm/tests/`). See [`CONFORMANCE.md`](CONFORMANCE.md).
-- **`packages/tm2/`** — Pure-Aion Tendermint2 BFT2 consensus, Amino/Ed25519/WAL, IAVL store, ABCI, mempool, P2P, and RPC (**Apache-2.0**, matching upstream `gnolang/gno/tm2/LICENSE`).
+- **`packages/tm2/`** — Pure-Aion Tendermint2 BFT2 consensus, Amino/Ed25519/WAL, IAVL+ & B+32 `bptree` Merkle stores, ABCI, mempool, P2P, and RPC (**Apache-2.0**, matching upstream `gnolang/gno/tm2/LICENSE`).
 - **`packages/aionland/`** — Pure-Aion `gno.land` chain SDK, `gnoland` daemon core, `gnoweb` server-side HTML/Markdown renderer, `gnoclient`, and `keyscli`.
 - **`packages/aionvm/`** — Lightweight deterministic VM package with O(1) persistent AVL rollback.
 - **`apps/`** — Standalone capability-isolated native binaries:
