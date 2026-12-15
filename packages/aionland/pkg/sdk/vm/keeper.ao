@@ -318,19 +318,25 @@ func vm_reconcile_post_tx(mut vmk Ref[VMKeeper], mut ctx Ref[Context]) str {
     return ""
 }
 
-func vm_check_and_prove_sources(srcs []str, gas_limit i64) (str, i64, str) {
+func vm_check_and_prove_sources(srcs []str, gas_limit i64) (str, i64, i64, str) {
     var cert_hash str = ""
     var proven_cnt i64 = 0
+    var check_gas i64 = 0
     var i i64 = 0
     for i < len(srcs) {
         f, perrs := gnovm.parse_gno_file(srcs[i])
         if len(perrs) > 0 {
-            return "", 0, "parse error: " + perrs[0]
+            return "", 0, check_gas, "parse error: " + perrs[0]
         }
         if f.gno_version == "0.10" {
-            cres := gnovm.check_file(f, gas_limit, make(Map[str, i64]))
+            rem_g := gas_limit - check_gas
+            if rem_g <= 0 {
+                return "", 0, check_gas, "out of gas during typecheck"
+            }
+            cres := gnovm.check_file(f, rem_g, make(Map[str, i64]))
+            check_gas = check_gas + cres.gas_used
             if len(cres.errs) > 0 {
-                return "", 0, "typecheck error: " + cres.errs[0]
+                return "", 0, check_gas, "typecheck error: " + cres.errs[0]
             }
         }
         pcert := gnovm.prove_gno_contract(f, srcs[i])
@@ -339,15 +345,19 @@ func vm_check_and_prove_sources(srcs []str, gas_limit i64) (str, i64, str) {
             if len(pcert.diagnostics) > 0 {
                 perr = pcert.diagnostics[0]
             }
-            return "", 0, perr
+            return "", 0, check_gas, perr
         }
         if pcert.status == "proven" {
-            cert_hash = pcert.cert_hash
+            if len(cert_hash) == 0 {
+                cert_hash = pcert.cert_hash
+            } else {
+                cert_hash = "sha256:" + sha256_hex(cert_hash + "|" + pcert.cert_hash)
+            }
             proven_cnt = proven_cnt + pcert.proven_count
         }
         i++
     }
-    return cert_hash, proven_cnt, ""
+    return cert_hash, proven_cnt, check_gas, ""
 }
 
 func vm_charge_storage_deposit(
@@ -425,13 +435,19 @@ func vm_add_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgAddPac
     }
 
     srcs := vm_collect_gno_sources(msg.pkg)
-    var gas_rem i64 = store.gas_remaining(gm)
+    gas_rem := store.gas_remaining(gm)
     if gas_rem <= 0 {
-        gas_rem = vmk.params.query_max_gas
+        return "", "out of gas before MsgAddPackage"
     }
-    cert_hash, proven_cnt, cerr := vm_check_and_prove_sources(srcs, gas_rem)
+    cert_hash, proven_cnt, check_gas, cerr := vm_check_and_prove_sources(srcs, gas_rem)
     if cerr != "" {
         return "", cerr
+    }
+    if check_gas > 0 {
+        tg_err := store.gas_consume(mut gm, check_gas, "vmTypecheck")
+        if tg_err != "" {
+            return "", tg_err
+        }
     }
 
     pkg_bytes := mem_package_total_bytes(msg.pkg)
@@ -551,7 +567,7 @@ func vm_enable_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgEnabl
     if verr != "" {
         return "", verr
     }
-    if vmk.params.has_approver && !crypto.address_equals(msg.caller, vmk.params.approver) {
+    if !vmk.params.has_approver || !crypto.address_equals(msg.caller, vmk.params.approver) {
         return "", "unauthorized approver for MsgEnablePackage"
     }
     if !vm_has_meta(vmk, msg.pkg_path) {
@@ -564,9 +580,21 @@ func vm_enable_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgEnabl
     if msg.pkg_hash != "" && msg.pkg_hash != meta.pkg_hash {
         return "", "pkg_hash mismatch for MsgEnablePackage"
     }
+    var gm Ref[GasMeter] = ctx.gas_meter
+    gerr := store.gas_consume(mut gm, 3000, "vmEnablePackage")
+    if gerr != "" {
+        return "", gerr
+    }
+    gas_budget := store.gas_remaining(gm)
+    if gas_budget <= 0 {
+        return "", "out of gas before MsgEnablePackage"
+    }
     mp := MemPackage{name: meta.pkg_name, path: meta.pkg_path, files: meta.files}
     srcs := vm_collect_gno_sources(mp)
+    vm_sync_exec_context(mut vmk, ctx, msg.caller, meta.pkg_path, make([]Coin, 0))
     var m Ref[GnoMachine] = vmk.machine
+    m.gas_used = 0
+    m.gas_limit = gas_budget
     snap_avl := gnovm.store_snapshot(m.store)
     snap_bc := gnovm.bc_tx_begin(mut m)
     dep_err := gnovm.deploy_package_files(mut m, meta.pkg_path, srcs)
@@ -575,6 +603,22 @@ func vm_enable_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgEnabl
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
         _ = gnovm.store_rollback(mut m.store, snap_avl)
         return "", "vm enable deploy failed: " + dep_err
+    }
+    if m.gas_used > 0 {
+        cg_err := store.gas_consume(mut gm, m.gas_used, "vmEnableExec")
+        if cg_err != "" {
+            var rstats Ref[BcRunStats] = empty_bc_stats()
+            _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+            _ = gnovm.store_rollback(mut m.store, snap_avl)
+            return "", cg_err
+        }
+    }
+    rec_err := vm_reconcile_post_tx(mut vmk, mut ctx)
+    if rec_err != "" {
+        var rstats Ref[BcRunStats] = empty_bc_stats()
+        _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+        _ = gnovm.store_rollback(mut m.store, snap_avl)
+        return "", rec_err
     }
     meta.status = PKG_STATUS_ACTIVE
     meta.enable_height = ctx.block_height
@@ -592,7 +636,7 @@ func vm_reject_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgRejec
     if verr != "" {
         return "", verr
     }
-    if vmk.params.has_approver && !crypto.address_equals(msg.caller, vmk.params.approver) {
+    if !vmk.params.has_approver || !crypto.address_equals(msg.caller, vmk.params.approver) {
         return "", "unauthorized approver for MsgRejectPackage"
     }
     if !vm_has_meta(vmk, msg.pkg_path) {
@@ -642,6 +686,12 @@ func vm_call(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgCall) (str, s
     meta := vm_get_meta(vmk, msg.pkg_path)
     if meta.status != PKG_STATUS_ACTIVE {
         return "", "package is not active: " + msg.pkg_path
+    }
+    if !is_realm_path(msg.pkg_path) {
+        return "", "cannot call non-realm package: " + msg.pkg_path
+    }
+    if msg.func_name == "init" || !vm_is_exported_name(msg.func_name) {
+        return "", "cannot call unexported or init function: " + msg.func_name
     }
 
     var gm Ref[GasMeter] = ctx.gas_meter
@@ -739,8 +789,18 @@ func vm_run(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgRun) (str, str
         _ = gnovm.store_rollback(mut m.store, snap_avl)
         return "", derr
     }
-    _, cerr := gnovm.call_pkg_tx(mut m, eph_path, "main", make([]str, 0), gas_budget)
+    init_gas := m.gas_used
+    rem_gas := gas_budget - init_gas
+    if rem_gas <= 0 {
+        gnovm.m_evict_pkg(mut m, eph_path)
+        var rstats Ref[BcRunStats] = empty_bc_stats()
+        _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
+        _ = gnovm.store_rollback(mut m.store, snap_avl)
+        return "", "out of gas during MsgRun init"
+    }
+    _, cerr := gnovm.call_pkg_tx(mut m, eph_path, "main", make([]str, 0), rem_gas)
     if cerr != "" {
+        gnovm.m_evict_pkg(mut m, eph_path)
         var rstats Ref[BcRunStats] = empty_bc_stats()
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
         _ = gnovm.store_rollback(mut m.store, snap_avl)
@@ -748,8 +808,9 @@ func vm_run(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgRun) (str, str
     }
     // Evict ephemeral package from m.pkgs so repeated MsgRun never collides or pollutes namespace!
     gnovm.m_evict_pkg(mut m, eph_path)
-    if m.gas_used > 0 {
-        cg_err := store.gas_consume(mut gm, m.gas_used, "vmRunExec")
+    total_vm_gas := init_gas + m.gas_used
+    if total_vm_gas > 0 {
+        cg_err := store.gas_consume(mut gm, total_vm_gas, "vmRunExec")
         if cg_err != "" {
             var rstats Ref[BcRunStats] = empty_bc_stats()
             _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)

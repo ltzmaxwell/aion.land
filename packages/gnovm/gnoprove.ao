@@ -672,6 +672,117 @@ func clone_lin_env(src Map[str, Ref[GnoLin]]) Map[str, Ref[GnoLin]] {
     return out
 }
 
+func gnoprove_havoc_var(mut env Map[str, Ref[GnoLin]], name str, mut havoc_seq []i64) {
+    if len(name) == 0 || name == "_" {
+        return
+    }
+    hid := havoc_seq[0]
+    havoc_seq[0] = hid + 1
+    map_set(mut env, name, lin_var("__havoc_" + i64_to_str(hid)))
+}
+
+func gnoprove_collect_addr_taken(e Ref[GnoExpr], mut out Map[str, i64]) {
+    if is_nil(e) { return }
+    if e.kind == 7 && e.op == "&" && !is_nil(e.x) && e.x.kind == 1 {
+        map_set(mut out, e.x.name, 1)
+    }
+    gnoprove_collect_addr_taken(e.x, mut out)
+    gnoprove_collect_addr_taken(e.y, mut out)
+    var i i64 = 0
+    for i < len(e.args) {
+        gnoprove_collect_addr_taken(e.args[i], mut out)
+        i++
+    }
+    i = 0
+    for i < len(e.key_exprs) {
+        gnoprove_collect_addr_taken(e.key_exprs[i], mut out)
+        i++
+    }
+}
+
+func gnoprove_collect_mutated_stmt(st Ref[GnoStmt], mut out Map[str, i64]) {
+    if is_nil(st) { return }
+    switch st.kind {
+    case 1:
+        gnoprove_collect_mutated_stmts(st.body, mut out)
+    case 2:
+        var i i64 = 0
+        for i < len(st.names) {
+            if len(st.names[i]) > 0 && st.names[i] != "_" { map_set(mut out, st.names[i], 1) }
+            i++
+        }
+        i = 0
+        for i < len(st.rhs) {
+            gnoprove_collect_addr_taken(st.rhs[i], mut out)
+            i++
+        }
+    case 3:
+        var i i64 = 0
+        for i < len(st.lhs) {
+            if !is_nil(st.lhs[i]) && st.lhs[i].kind == 1 {
+                map_set(mut out, st.lhs[i].name, 1)
+            }
+            i++
+        }
+        i = 0
+        for i < len(st.rhs) {
+            gnoprove_collect_addr_taken(st.rhs[i], mut out)
+            i++
+        }
+    case 4:
+        gnoprove_collect_addr_taken(st.expr, mut out)
+    case 6:
+        gnoprove_collect_mutated_stmt(st.init_stmt, mut out)
+        gnoprove_collect_addr_taken(st.cond, mut out)
+        gnoprove_collect_mutated_stmts(st.body, mut out)
+        gnoprove_collect_mutated_stmt(st.else_stmt, mut out)
+    case 7, 8:
+        gnoprove_collect_mutated_stmt(st.init_stmt, mut out)
+        gnoprove_collect_mutated_stmt(st.post_stmt, mut out)
+        var i i64 = 0
+        for i < len(st.names) {
+            if len(st.names[i]) > 0 && st.names[i] != "_" { map_set(mut out, st.names[i], 1) }
+            i++
+        }
+        i = 0
+        for i < len(st.lhs) {
+            if !is_nil(st.lhs[i]) && st.lhs[i].kind == 1 { map_set(mut out, st.lhs[i].name, 1) }
+            i++
+        }
+        gnoprove_collect_mutated_stmts(st.body, mut out)
+    case 9:
+        gnoprove_collect_mutated_stmt(st.init_stmt, mut out)
+        var ci i64 = 0
+        for ci < len(st.cases) {
+            if !is_nil(st.cases[ci]) {
+                gnoprove_collect_mutated_stmts(st.cases[ci].body, mut out)
+            }
+            ci++
+        }
+    case 12:
+        if !is_nil(st.expr) && st.expr.kind == 1 {
+            map_set(mut out, st.expr.name, 1)
+        }
+    }
+}
+
+func gnoprove_collect_mutated_stmts(stmts []Ref[GnoStmt], mut out Map[str, i64]) {
+    var i i64 = 0
+    for i < len(stmts) {
+        gnoprove_collect_mutated_stmt(stmts[i], mut out)
+        i++
+    }
+}
+
+func gnoprove_havoc_map(mut env Map[str, Ref[GnoLin]], vars Map[str, i64], mut havoc_seq []i64) {
+    ks := map_keys(vars)
+    var i i64 = 0
+    for i < len(ks) {
+        gnoprove_havoc_var(mut env, ks[i], mut havoc_seq)
+        i++
+    }
+}
+
 func prove_stmts_rec(
     stmts []Ref[GnoStmt],
     b Ref[GnoBox],
@@ -680,7 +791,8 @@ func prove_stmts_rec(
     fn_name str,
     mut proven_cnt []i64,
     mut failed_cnt []i64,
-    mut diags []str
+    mut diags []str,
+    mut havoc_seq []i64
 ) i64 {
     var cur_b Ref[GnoBox] = clone_gno_box(b)
     var cur_env Map[str, Ref[GnoLin]] = clone_lin_env(env)
@@ -693,48 +805,161 @@ func prove_stmts_rec(
         }
         switch st.kind {
         case 1:
-            prove_stmts_rec(st.body, cur_b, cur_env, ensures, fn_name, mut proven_cnt, mut failed_cnt, mut diags)
+            blk_ret := prove_stmts_rec(st.body, cur_b, cur_env, ensures, fn_name, mut proven_cnt, mut failed_cnt, mut diags, mut havoc_seq)
+            if blk_ret == 1 {
+                return 1
+            }
+            var bm Map[str, i64] = make(Map[str, i64])
+            gnoprove_collect_mutated_stmts(st.body, mut bm)
+            gnoprove_havoc_map(mut cur_env, bm, mut havoc_seq)
         case 2:
+            old_env := clone_lin_env(cur_env)
+            var am2 Map[str, i64] = make(Map[str, i64])
+            var ri2 i64 = 0
+            for ri2 < len(st.rhs) {
+                gnoprove_collect_addr_taken(st.rhs[ri2], mut am2)
+                ri2++
+            }
+            gnoprove_havoc_map(mut cur_env, am2, mut havoc_seq)
             var ni i64 = 0
-            for ni < len(st.names) && ni < len(st.rhs) {
-                vl, ok := linearize_gno_expr(st.rhs[ni], cur_env)
-                if ok == 1 {
-                    map_set(mut cur_env, st.names[ni], vl)
+            for ni < len(st.names) {
+                nm := st.names[ni]
+                if len(st.names) == len(st.rhs) && ni < len(st.rhs) {
+                    vl, ok := linearize_gno_expr(st.rhs[ni], old_env)
+                    if ok == 1 {
+                        map_set(mut cur_env, nm, vl)
+                    } else {
+                        gnoprove_havoc_var(mut cur_env, nm, mut havoc_seq)
+                    }
+                } else {
+                    gnoprove_havoc_var(mut cur_env, nm, mut havoc_seq)
                 }
                 ni++
             }
         case 3:
+            old_env := clone_lin_env(cur_env)
+            var am3 Map[str, i64] = make(Map[str, i64])
+            var ri3 i64 = 0
+            for ri3 < len(st.rhs) {
+                gnoprove_collect_addr_taken(st.rhs[ri3], mut am3)
+                ri3++
+            }
+            gnoprove_havoc_map(mut cur_env, am3, mut havoc_seq)
             var li i64 = 0
-            for li < len(st.lhs) && li < len(st.rhs) {
+            for li < len(st.lhs) {
                 le := st.lhs[li]
-                if le.kind == 1 {
-                    vl, ok := linearize_gno_expr(st.rhs[li], cur_env)
-                    if ok == 1 {
-                        map_set(mut cur_env, le.name, vl)
+                if !is_nil(le) && le.kind == 1 {
+                    if len(st.lhs) == len(st.rhs) && li < len(st.rhs) {
+                        rl, rok := linearize_gno_expr(st.rhs[li], old_env)
+                        if len(st.op) == 0 || st.op == "=" {
+                            if rok == 1 {
+                                map_set(mut cur_env, le.name, rl)
+                            } else {
+                                gnoprove_havoc_var(mut cur_env, le.name, mut havoc_seq)
+                            }
+                        } else if st.op == "+=" {
+                            ol, lok := linearize_gno_expr(le, old_env)
+                            if lok == 1 && rok == 1 {
+                                map_set(mut cur_env, le.name, lin_add(ol, rl))
+                            } else {
+                                gnoprove_havoc_var(mut cur_env, le.name, mut havoc_seq)
+                            }
+                        } else if st.op == "-=" {
+                            ol, lok := linearize_gno_expr(le, old_env)
+                            if lok == 1 && rok == 1 {
+                                map_set(mut cur_env, le.name, lin_sub(ol, rl))
+                            } else {
+                                gnoprove_havoc_var(mut cur_env, le.name, mut havoc_seq)
+                            }
+                        } else if st.op == "*=" {
+                            ol, lok := linearize_gno_expr(le, old_env)
+                            if lok == 1 && rok == 1 && len(map_keys(rl.coeffs)) == 0 {
+                                map_set(mut cur_env, le.name, lin_scale(ol, rl.k))
+                            } else if lok == 1 && rok == 1 && len(map_keys(ol.coeffs)) == 0 {
+                                map_set(mut cur_env, le.name, lin_scale(rl, ol.k))
+                            } else {
+                                gnoprove_havoc_var(mut cur_env, le.name, mut havoc_seq)
+                            }
+                        } else {
+                            gnoprove_havoc_var(mut cur_env, le.name, mut havoc_seq)
+                        }
+                    } else {
+                        gnoprove_havoc_var(mut cur_env, le.name, mut havoc_seq)
                     }
                 }
                 li++
             }
+        case 4:
+            var am4 Map[str, i64] = make(Map[str, i64])
+            gnoprove_collect_addr_taken(st.expr, mut am4)
+            gnoprove_havoc_map(mut cur_env, am4, mut havoc_seq)
+        case 12:
+            if !is_nil(st.expr) && st.expr.kind == 1 {
+                ol, lok := linearize_gno_expr(st.expr, cur_env)
+                if lok == 1 && st.op == "++" {
+                    map_set(mut cur_env, st.expr.name, lin_add(ol, lin_const(1)))
+                } else if lok == 1 && st.op == "--" {
+                    map_set(mut cur_env, st.expr.name, lin_sub(ol, lin_const(1)))
+                } else {
+                    gnoprove_havoc_var(mut cur_env, st.expr.name, mut havoc_seq)
+                }
+            }
         case 6:
-            // Path-sensitive if/else branch refinement
+            if !is_nil(st.init_stmt) {
+                var init_m Map[str, i64] = make(Map[str, i64])
+                gnoprove_collect_mutated_stmt(st.init_stmt, mut init_m)
+                // Havoc any init vars conservatively before branching
+                gnoprove_havoc_map(mut cur_env, init_m, mut havoc_seq)
+            }
+            var am6 Map[str, i64] = make(Map[str, i64])
+            gnoprove_collect_addr_taken(st.cond, mut am6)
+            gnoprove_havoc_map(mut cur_env, am6, mut havoc_seq)
+            // Path-sensitive if/else branch refinement with sound post-branch havoc
             var tb Ref[GnoBox] = clone_gno_box(cur_b)
             assume_cond_expr(mut tb, st.cond, cur_env, 0)
-            prove_stmts_rec(st.body, tb, cur_env, ensures, fn_name, mut proven_cnt, mut failed_cnt, mut diags)
+            then_ret := prove_stmts_rec(st.body, tb, cur_env, ensures, fn_name, mut proven_cnt, mut failed_cnt, mut diags, mut havoc_seq)
             if !is_nil(st.else_stmt) {
                 var eb Ref[GnoBox] = clone_gno_box(cur_b)
                 assume_cond_expr(mut eb, st.cond, cur_env, 1)
                 var es []Ref[GnoStmt] = make([]Ref[GnoStmt], 0)
                 push(mut es, st.else_stmt)
-                prove_stmts_rec(es, eb, cur_env, ensures, fn_name, mut proven_cnt, mut failed_cnt, mut diags)
-            } else {
-                // If `then` branch always returns, refine continuation with negated condition
-                var then_returns i64 = 0
-                if len(st.body) > 0 && st.body[len(st.body) - 1].kind == 5 {
-                    then_returns = 1
+                else_ret := prove_stmts_rec(es, eb, cur_env, ensures, fn_name, mut proven_cnt, mut failed_cnt, mut diags, mut havoc_seq)
+                if then_ret == 1 && else_ret == 1 {
+                    return 1
                 }
-                if then_returns == 1 {
+                if then_ret == 1 && else_ret == 0 {
                     assume_cond_expr(mut cur_b, st.cond, cur_env, 1)
+                    var em Map[str, i64] = make(Map[str, i64])
+                    gnoprove_collect_mutated_stmt(st.else_stmt, mut em)
+                    gnoprove_havoc_map(mut cur_env, em, mut havoc_seq)
+                } else if then_ret == 0 && else_ret == 1 {
+                    assume_cond_expr(mut cur_b, st.cond, cur_env, 0)
+                    var tm Map[str, i64] = make(Map[str, i64])
+                    gnoprove_collect_mutated_stmts(st.body, mut tm)
+                    gnoprove_havoc_map(mut cur_env, tm, mut havoc_seq)
+                } else {
+                    var both_m Map[str, i64] = make(Map[str, i64])
+                    gnoprove_collect_mutated_stmts(st.body, mut both_m)
+                    gnoprove_collect_mutated_stmt(st.else_stmt, mut both_m)
+                    gnoprove_havoc_map(mut cur_env, both_m, mut havoc_seq)
                 }
+            } else {
+                if then_ret == 1 {
+                    assume_cond_expr(mut cur_b, st.cond, cur_env, 1)
+                } else {
+                    var tm2 Map[str, i64] = make(Map[str, i64])
+                    gnoprove_collect_mutated_stmts(st.body, mut tm2)
+                    gnoprove_havoc_map(mut cur_env, tm2, mut havoc_seq)
+                }
+            }
+        case 7, 8, 9, 11:
+            // Sound fail-closed on loops, switches, and defers inside verified functions
+            var um Map[str, i64] = make(Map[str, i64])
+            gnoprove_collect_mutated_stmt(st, mut um)
+            gnoprove_havoc_map(mut cur_env, um, mut havoc_seq)
+            if len(ensures) > 0 {
+                failed_cnt[0] = failed_cnt[0] + 1
+                push(mut diags, "gnoprove failed in " + fn_name + " (line " + i64_to_str(st.line) + "): unsupported control-flow statement in verified function")
             }
         case 5:
             // Return statement: verify EVERY `// @ensures` postcondition against returned linear expression!
@@ -756,8 +981,21 @@ func prove_stmts_rec(
                     }
                     ei++
                 }
+            } else if len(ensures) > 0 {
+                var ei2 i64 = 0
+                for ei2 < len(ensures) {
+                    cl := ensures[ei2]
+                    failed_cnt[0] = failed_cnt[0] + 1
+                    push(mut diags, "gnoprove failed in " + fn_name + " (line " + i64_to_str(st.line) + "): bare return cannot prove ensures (" + cl.expr_str + ")")
+                    ei2++
+                }
             }
-            return 0
+            return 1
+        default:
+            if len(ensures) > 0 {
+                failed_cnt[0] = failed_cnt[0] + 1
+                push(mut diags, "gnoprove failed in " + fn_name + " (line " + i64_to_str(st.line) + "): unsupported statement kind in verified function")
+            }
         }
         i++
     }
@@ -776,6 +1014,9 @@ func prove_gno_contract(f Ref[GnoFile], src str) Ref[GnoProofCert] {
     push(mut failed_cnt, 0)
     var diags []str = make([]str, 0)
     var has_any i64 = 0
+
+    var havoc_seq []i64 = make([]i64, 0)
+    push(mut havoc_seq, 0)
 
     var fi i64 = 0
     for fi < len(f.funcs) {
@@ -806,7 +1047,12 @@ func prove_gno_contract(f Ref[GnoFile], src str) Ref[GnoProofCert] {
                     ci++
                 }
                 if len(ensures) > 0 {
-                    prove_stmts_rec(fn.body, b, env, ensures, fn.name, mut proven_cnt, mut failed_cnt, mut diags)
+                    before_p := proven_cnt[0]
+                    ret_all := prove_stmts_rec(fn.body, b, env, ensures, fn.name, mut proven_cnt, mut failed_cnt, mut diags, mut havoc_seq)
+                    if ret_all == 0 || proven_cnt[0] == before_p {
+                        failed_cnt[0] = failed_cnt[0] + 1
+                        push(mut diags, "gnoprove failed in " + fn.name + ": missing return path or unproven ensures")
+                    }
                 }
             }
         }

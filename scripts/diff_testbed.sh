@@ -34,7 +34,7 @@ TEST1_MNEMONIC="source bonus chronic canvas draft south burst lottery vacant sur
 TEST1_ADDR="g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5"
 TEST2_ADDR="g1us8428u2a5satrlxzagqqa5m6vmuze025anjlj"
 
-for bin in "$AION_GNOLAND" "$AION_GNOKEY" "$UPSTREAM_GNOLAND"; do
+for bin in "$AION_GNOLAND" "$AION_GNOKEY" "$UPSTREAM_GNOLAND" "$UPSTREAM_GNOKEY"; do
     if [[ ! -x "$bin" ]]; then
         echo "ERROR: required binary not executable: $bin" >&2
         exit 1
@@ -210,12 +210,21 @@ ln -s "$GNOROOT_DIR/gnovm" "$CLEAN_GNOROOT/gnovm"
     -log-level error \
     >"$TMP_DIR/upstream_init.log" 2>&1 &
 INIT_PID=$!
-for _ in $(seq 1 40); do
-    [[ -f "$UP_DATA/genesis.json" ]] && break
+INIT_OK=0
+for _ in $(seq 1 150); do
+    if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$UP_DATA/genesis.json" 2>/dev/null; then
+        INIT_OK=1
+        break
+    fi
     sleep 0.1
 done
 kill "$INIT_PID" 2>/dev/null || true
 wait "$INIT_PID" 2>/dev/null || true
+if [[ "$INIT_OK" -ne 1 ]]; then
+    echo "ERROR: upstream gnoland lazy init did not write valid genesis.json within 15s" >&2
+    cat "$TMP_DIR/upstream_init.log" >&2 || true
+    exit 1
+fi
 rm -rf "$UP_DATA/db" "$UP_DATA/wal"
 python3 - "$UP_DATA/genesis.json" "$UPSTREAM_GENESIS_DIR/genesis_balances.txt" <<'PY'
 import json, sys

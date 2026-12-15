@@ -321,3 +321,89 @@ func test_disk_bs_o1_index_and_auto_compacting_kv() {
     assert(err37 == "" && b37.header.height == 37 && bytes_to_str(b37.txs[0].data) == "tx_at_height_37")
     disk_bs_close(mut dbs3)
 }
+
+func test_hardening_crash_tail_truncation_and_pv_json_compat() {
+    base := "/tmp/tm2_storage_hardening_v2"
+    assert(init_home_dirs(base) == "")
+    kv_path := base + "/data/crash_tail.db"
+    bs_path := base + "/data/crash_bs.db"
+    _ = file_remove(kv_path)
+    _ = file_remove(bs_path)
+    _ = file_remove(bs_path + ".idx")
+
+    // B-C2: Crash tail after torn frame MUST be physically truncated so phantom Frame 3 never resurrects!
+    dkv0, e0 := disk_kv_open(kv_path)
+    assert(e0 == "")
+    var dkv Ref[DiskKV] = dkv0
+    assert(disk_kv_set(mut dkv, str_to_bytes("f1"), str_to_bytes("ok1")) == "")
+    off1 := dkv.write_off
+    assert(disk_kv_set(mut dkv, str_to_bytes("f2"), str_to_bytes("torn_middle_payload_1234567890")) == "")
+    assert(disk_kv_set(mut dkv, str_to_bytes("f3_phantom"), str_to_bytes("must_not_resurrect")) == "")
+    disk_kv_close(mut dkv)
+
+    // Corrupt byte inside Frame 2 header (leaving Frame 3 intact at the end of file)
+    raw0, re0 := read_file_all(kv_path)
+    assert(re0 == "" && len(raw0) > off1 + 8)
+    var raw_m []u8 = raw0
+    raw_m[off1] = u8(0)
+    assert(write_file_atomic(kv_path, raw_m) == "")
+
+    // Reopen -> MUST stop at off1 AND truncate file on disk to off1!
+    dkv1, e1 := disk_kv_open(kv_path)
+    assert(e1 == "")
+    var dkv_a Ref[DiskKV] = dkv1
+    assert(dkv_a.write_off == off1)
+    assert(file_size(dkv_a.fd) == off1, "crash tail MUST be truncated on disk")
+    _, has_ph := disk_kv_get(dkv_a, str_to_bytes("f3_phantom"))
+    assert(!has_ph, "phantom frame 3 must not exist")
+    // Write new bytes of same length as old Frame 2, reopen -> Frame 3 must STILL NOT resurrect!
+    assert(disk_kv_set(mut dkv_a, str_to_bytes("f2"), str_to_bytes("new_middle_payload_12345678901")) == "")
+    disk_kv_close(mut dkv_a)
+
+    dkv2, e2 := disk_kv_open(kv_path)
+    assert(e2 == "")
+    var dkv_b Ref[DiskKV] = dkv2
+    _, has_ph2 := disk_kv_get(dkv_b, str_to_bytes("f3_phantom"))
+    assert(!has_ph2, "phantom frame 3 MUST NEVER resurrect after overwrite!")
+    disk_kv_close(mut dkv_b)
+
+    // B-C3 & B-C4: disk_bs_save_block_indexed_only rejects height gaps before writing; unindexed tail recovered!
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("hard-bs-seed-123456789012345678"))
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    addr := crypto.ed25519_pubkey_address(pk)
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, types.new_validator(pk, 10))
+    st, _ := state.make_genesis_state(GenesisDoc{
+        genesis_time_sec: 1700000000, chain_id: "h-chain", initial_height: 1,
+        consensus_params: abci.default_consensus_params(), validators: vals,
+        app_hash: make([]u8, 0), app_state_json: "{}",
+    })
+    dbs0, bse0 := disk_bs_open_indexed(bs_path)
+    assert(bse0 == "")
+    var dbs Ref[DiskBlockStore] = dbs0
+    b1 := state.state_make_block(st, 1, make([]Bytes, 0), types.empty_commit(), addr, 1700000001)
+    assert(disk_bs_save_block_indexed_only(mut dbs, b1, types.empty_commit(), true) == "")
+    // Height gap (height 3 when tip is 1) MUST be rejected BEFORE writing!
+    b3_gap := state.state_make_block(st, 3, make([]Bytes, 0), types.empty_commit(), addr, 1700000003)
+    assert(disk_bs_save_block_indexed_only(mut dbs, b3_gap, types.empty_commit(), true) != "", "height gap rejected")
+    assert(dbs.indexed_height == 1)
+    b2 := state.state_make_block(st, 2, make([]Bytes, 0), types.empty_commit(), addr, 1700000002)
+    assert(disk_bs_save_block_indexed_only(mut dbs, b2, types.empty_commit(), true) == "")
+    disk_bs_close(mut dbs)
+
+    // Simulate crash window where blocks.idx is 1 entry behind blockstore.db -> disk_bs_open_indexed MUST recover height 2!
+    idx_raw, ire := read_file_all(bs_path + ".idx")
+    assert(ire == "" && len(idx_raw) == 48)
+    assert(write_file_atomic(bs_path + ".idx", slice_sub(idx_raw, 0, 24)) == "")
+    dbs_rec0, brec := disk_bs_open_indexed(bs_path)
+    assert(brec == "")
+    var dbs_rec Ref[DiskBlockStore] = dbs_rec0
+    assert(dbs_rec.indexed_height == 2, "unindexed committed block 2 MUST be recovered, not dropped!")
+    disk_bs_close(mut dbs_rec)
+
+    // B-M3: load_priv_validator_state accepts BOTH quoted string ints (gnoland secrets init) & unquoted ints!
+    pvs_path := base + "/data/pv_quoted.json"
+    assert(write_file_atomic(pvs_path, str_to_bytes("{\"height\": \"42\", \"round\": \"2\", \"step\": 3, \"signbytes_hex\": \"aabb\", \"sig_hex\": \"ccdd\"}\n")) == "")
+    fpv_q, lerr_q := load_priv_validator_state(pvs_path, pv)
+    assert(lerr_q == "" && fpv_q.state.height == 42 && fpv_q.state.round == 2 && fpv_q.state.step == 3)
+}

@@ -2,7 +2,7 @@
 """Go-style test runner for Aion's pure zero-GC GnoVM (`packages/gnovm/tests/`).
 
 Usage:
-  python3 scripts/gnovm_test.py                     # Run all 2,284 tests in packages/gnovm/tests/
+  python3 scripts/gnovm_test.py                     # Run all 4,480 tests in eval/ledger_manifest.json
   python3 scripts/gnovm_test.py zrealm_lend         # Run tests matching 'zrealm_lend'
   python3 scripts/gnovm_test.py -v zrealm_ctw_      # Verbose: show per-file output & timing
   python3 scripts/gnovm_test.py --only-clean v3_    # Run only manifest-Clean tests matching 'v3_'

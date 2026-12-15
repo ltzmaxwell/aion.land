@@ -92,12 +92,21 @@ ln -s "$GNOROOT_DIR/gnovm" "$CLEAN_GNOROOT/gnovm"
     -log-level error \
     >"$TMP_DIR/go_init.log" 2>&1 &
 INIT_PID=$!
-for _ in $(seq 1 40); do
-    [[ -f "$GO_DATA/genesis.json" && -f "$GO_DATA/secrets/priv_validator_key.json" ]] && break
+INIT_OK=0
+for _ in $(seq 1 150); do
+    if python3 -c 'import json,sys; json.load(open(sys.argv[1])); json.load(open(sys.argv[2]))' "$GO_DATA/genesis.json" "$GO_DATA/secrets/priv_validator_key.json" 2>/dev/null; then
+        INIT_OK=1
+        break
+    fi
     sleep 0.1
 done
 kill "$INIT_PID" 2>/dev/null || true
 wait "$INIT_PID" 2>/dev/null || true
+if [[ "$INIT_OK" -ne 1 ]]; then
+    echo "ERROR: upstream gnoland lazy init did not write valid genesis/keys within 15s" >&2
+    cat "$TMP_DIR/go_init.log" >&2 || true
+    exit 1
+fi
 rm -rf "$GO_DATA/db" "$GO_DATA/wal"
 
 # Generate Pure-Aion val1's Ed25519 priv_validator_key.json (choosing a seed whose
@@ -115,7 +124,7 @@ go_pub = base64.b64decode(go_pvk["pub_key"]["value"])
 go_addr_bytes = hashlib.sha256(go_pub).digest()[:20]
 
 chosen = None
-for n in range(1, 200):
+for n in range(1, 5000):
     d = f"{seed_tmp}_{n}"
     os.makedirs(d, exist_ok=True)
     subprocess.run([aion_bin, "secrets", "init", f"mixed-cons-aion-val-{n}", "--data-dir", d], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -128,8 +137,8 @@ for n in range(1, 200):
         break
 
 if chosen is None:
-    # Fallback: use the last generated key regardless of ordering
-    chosen = (pvk, pvk["address"])
+    print("ERROR: failed to find Pure-Aion validator key sorting before Go val0 in 5000 attempts", file=sys.stderr)
+    sys.exit(1)
 
 aion_pvk, aion_addr = chosen
 with open(aion_pvk_path, "w") as f:
@@ -201,6 +210,7 @@ done
     --rpc-port "$AION_RPC_PORT" \
     --data-dir "$AION_DATA" \
     --moniker "aion-val1" \
+    --allow-foreign-app-hash \
     >"$TMP_DIR/aion.log" 2>&1 &
 AION_PID=$!
 
@@ -320,6 +330,7 @@ echo "[5/5] Restarting Pure-Aion val1 from persisted state -> verifying BFT2 con
     --rpc-port "$AION_RPC_PORT" \
     --data-dir "$AION_DATA" \
     --moniker "aion-val1" \
+    --allow-foreign-app-hash \
     >>"$TMP_DIR/aion.log" 2>&1 &
 AION_PID=$!
 

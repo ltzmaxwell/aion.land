@@ -2044,6 +2044,32 @@ func bc_exec_loop(
             } else if ins.sval == "strconv" && ins.sval2 == "IntSize" {
                 scv = val_int(64, "int")
                 scv.is_const = 1
+            } else if ins.sval == "binary" {
+                if ins.sval2 == "BigEndian" {
+                    scv = make_val(6, "binary.ByteOrder")
+                    scv.ival = 1
+                } else if ins.sval2 == "LittleEndian" {
+                    scv = make_val(6, "binary.ByteOrder")
+                    scv.ival = 0
+                }
+            } else if ins.sval == "base64" {
+                if ins.sval2 == "StdEncoding" {
+                    scv = make_val(6, "base64.Encoding")
+                    scv.ival = 0
+                } else if ins.sval2 == "RawStdEncoding" {
+                    scv = make_val(6, "base64.Encoding")
+                    scv.ival = 1
+                } else if ins.sval2 == "URLEncoding" {
+                    scv = make_val(6, "base64.Encoding")
+                    scv.ival = 2
+                } else if ins.sval2 == "RawURLEncoding" {
+                    scv = make_val(6, "base64.Encoding")
+                    scv.ival = 3
+                }
+            } else if ins.sval == "utf8" {
+                if ins.sval2 == "RuneError" { scv = val_int(65533, "int32") }
+                else if ins.sval2 == "RuneSelf" { scv = val_int(128, "int") }
+                else if ins.sval2 == "UTFMax" { scv = val_int(4, "int") }
             }
             if !is_nil(scv) {
                 push(mut stack, scv)

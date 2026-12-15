@@ -435,6 +435,9 @@ func cs_receive_proposal(mut cs Ref[ConsensusState], prop Proposal, blk Block, p
     if prop.height != cs.height || prop.round != cs.round {
         return "proposal height/round mismatch"
     }
+    if prop.pol_round < -1 || prop.pol_round >= prop.round {
+        return "invalid proposal pol_round (must be -1 or in [0, round))"
+    }
     proposer, ok := valset_proposer_for_round(cs.state.validators, prop.round)
     if !ok {
         return "cannot determine proposer"
@@ -482,7 +485,7 @@ func cs_enter_prevote(mut cs Ref[ConsensusState], round i64, time_sec i64) (Vote
         // Locked! Check if proposal unlocks via verified POL in a strictly higher round
         var unlocked_by_pol bool = false
         pr := cs.proposal.pol_round
-        if cs.has_proposal && cs.has_proposal_block && pr > lr {
+        if cs.has_proposal && cs.has_proposal_block && pr > lr && pr < cs.round {
             var hvs Ref[HeightVoteSet] = cs.votes
             pol_vs := hvs_prevotes(mut hvs, pr)
             pol_bid, has_pol := types.vote_set_two_thirds_majority(pol_vs)
@@ -599,23 +602,40 @@ func cs_enter_precommit(mut cs Ref[ConsensusState], round i64, time_sec i64) (Vo
             cs.locked_block = empty_block_val()
             cs.locked_parts = nil
             target_bid = types.zero_block_id()
-        } else if cs.has_proposal_block {
-            pbid := BlockID{hash: types.block_hash(cs.proposal_block), parts_header: types.part_set_header(cs.proposal_parts)}
-            if types.block_id_equals(maj, pbid) {
-                lr := cs.locked_round
-                if lr >= -1 && round >= 0 && bft_lock_round_monotonic(lr, round) {
+        } else {
+            var matched_locked bool = false
+            if cs.has_locked_block {
+                lbid := BlockID{hash: types.block_hash(cs.locked_block), parts_header: types.part_set_header(cs.locked_parts)}
+                if types.block_id_equals(maj, lbid) {
                     cs.locked_round = round
-                    cs.has_locked_block = true
-                    cs.locked_block = cs.proposal_block
-                    cs.locked_parts = cs.proposal_parts
+                    target_bid = maj
+                    matched_locked = true
                 }
-                target_bid = maj
             }
-        } else if cs.has_locked_block {
-            lbid := BlockID{hash: types.block_hash(cs.locked_block), parts_header: types.part_set_header(cs.locked_parts)}
-            if types.block_id_equals(maj, lbid) {
-                cs.locked_round = round
-                target_bid = maj
+            if !matched_locked {
+                var matched_prop bool = false
+                if cs.has_proposal_block {
+                    pbid := BlockID{hash: types.block_hash(cs.proposal_block), parts_header: types.part_set_header(cs.proposal_parts)}
+                    if types.block_id_equals(maj, pbid) {
+                        lr := cs.locked_round
+                        if lr >= -1 && round >= 0 && bft_lock_round_monotonic(lr, round) {
+                            cs.locked_round = round
+                            cs.has_locked_block = true
+                            cs.locked_block = cs.proposal_block
+                            cs.locked_parts = cs.proposal_parts
+                        }
+                        target_bid = maj
+                        matched_prop = true
+                    }
+                }
+                if !matched_prop {
+                    // +2/3 prevotes for an unknown non-nil block -> UNLOCK and precommit nil (Tendermint state.go:1215-1253)
+                    cs.locked_round = -1
+                    cs.has_locked_block = false
+                    cs.locked_block = empty_block_val()
+                    cs.locked_parts = nil
+                    target_bid = types.zero_block_id()
+                }
             }
         }
     }

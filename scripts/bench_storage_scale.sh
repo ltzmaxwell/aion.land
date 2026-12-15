@@ -24,21 +24,49 @@ echo "========================================================================="
 echo " Milestone C: Storage Scale Benchmark (10,000 Accounts + 500 Blocks)"
 echo "========================================================================="
 
-OUT="$(/usr/bin/time -l "$AION_GNOLAND" bench-storage --dir "$TMP_DIR" --accounts 10000 --blocks 500 2>&1)"
-RES_LINE="$(echo "$OUT" | grep "BENCH_STORAGE_RESULT" || true)"
-PEAK_RSS_BYTES="$(echo "$OUT" | awk '/maximum resident set size/ {print $1}' | head -n 1)"
-PEAK_RSS_MB="$(python3 -c 'import sys; b=int(sys.argv[1]) if sys.argv[1] else 0; print(f"{b/(1024*1024):.1f}")' "${PEAK_RSS_BYTES:-0}")"
+python3 - "$AION_GNOLAND" "$TMP_DIR" <<'PY'
+import os, resource, subprocess, sys
 
-echo "  $RES_LINE"
-echo "  Disk files:"
-ls -lh "$TMP_DIR/state.db" "$TMP_DIR/blockstore.db" "$TMP_DIR/blockstore.db.idx" | awk '{print "    " $9 ": " $5}'
-echo "  Peak RSS: ${PEAK_RSS_MB} MB"
+aion_bin, tmp_dir = sys.argv[1], sys.argv[2]
+proc = subprocess.run(
+    [aion_bin, "bench-storage", "--dir", tmp_dir, "--accounts", "10000", "--blocks", "500"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+if proc.returncode != 0:
+    print(proc.stdout, file=sys.stderr)
+    sys.exit(proc.returncode)
 
-python3 - "$RES_LINE" <<'PY'
-import sys
-line = sys.argv[1]
-assert line.startswith("BENCH_STORAGE_RESULT"), f"missing result line: {line}"
-kv = dict(tok.split("=", 1) for tok in line.split()[1:])
+res_line = ""
+for ln in proc.stdout.splitlines():
+    if "BENCH_STORAGE_RESULT" in ln:
+        res_line = ln.strip()
+        break
+
+rusage = resource.getrusage(resource.RUSAGE_CHILDREN)
+# macOS reports ru_maxrss in bytes; Linux reports KiB
+if sys.platform == "darwin":
+    peak_rss_mb = rusage.ru_maxrss / (1024.0 * 1024.0)
+else:
+    peak_rss_mb = rusage.ru_maxrss / 1024.0
+
+print(f"  {res_line}")
+print("  Disk files:")
+for fname in ("state.db", "blockstore.db", "blockstore.db.idx"):
+    fpath = os.path.join(tmp_dir, fname)
+    sz = os.path.getsize(fpath) if os.path.exists(fpath) else 0
+    if sz >= 1024 * 1024:
+        sz_s = f"{sz / (1024.0 * 1024.0):.2f} MiB"
+    elif sz >= 1024:
+        sz_s = f"{sz / 1024.0:.1f} KiB"
+    else:
+        sz_s = f"{sz} B"
+    print(f"    {fpath}: {sz_s}")
+print(f"  Peak RSS: {peak_rss_mb:.1f} MB")
+
+assert res_line.startswith("BENCH_STORAGE_RESULT"), f"missing result line: {proc.stdout}"
+kv = dict(tok.split("=", 1) for tok in res_line.split()[1:])
 assert int(kv["accounts"]) == 10000
 assert int(kv["blocks"]) == 500
 assert int(kv["live_keys"]) == 10000

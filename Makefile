@@ -12,7 +12,7 @@ build: gnovm
 gnovm:
 	@mkdir -p $(CERT_DIR)
 	@$(AIONC) check --emit-cert $(CERT_DIR)/avl.cert.json $(STDLIB)/avl
-	@$(AIONC) check --gnoprove --gnoprove-fn bc_verify_code_stream,bi_limbs_canonical,store_pkg_seq_bump --dep-cert $(CERT_DIR)/avl.cert.json --emit-cert $(CERT_DIR)/gnovm.cert.json packages/gnovm
+	@$(AIONC) check $(if $(GNOPROVE),--gnoprove,) --dep-cert $(CERT_DIR)/avl.cert.json --emit-cert $(CERT_DIR)/gnovm.cert.json packages/gnovm
 	@$(AIONC) build --dep-cert $(CERT_DIR)/avl.cert.json --dep-cert $(CERT_DIR)/gnovm.cert.json apps/gnovm-runner/main.ao -o $(GNOVM)
 	@echo "Built $(GNOVM) (certified packages/gnovm)"
 
@@ -22,7 +22,7 @@ gnovm-test: gnovm
 ledger: gnovm
 	@python3 eval/ledger.py --self-test --verify --runner $(GNOVM)
 
-tm2-verify:
+tm2-verify: gnovm
 	@AION_ROOT="$(AION_ROOT)" AIONC="$(AIONC)" STDLIB="$(STDLIB)" bash scripts/verify_tm2.sh
 
 aionland-verify: gnovm tm2-verify

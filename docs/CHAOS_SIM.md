@@ -33,7 +33,7 @@ flowchart TD
 
 ### Test 1: Stress-Test a Healthy 4-Validator BFT2 Blockchain (~4 seconds)
 ```bash
-./bin/aionc sim --seeds 1..200 --drop-bps 1500 --delay-ms 5..40 --partition --crash-wal apps/tm2-sim/main.ao
+../aion/bin/aionc sim --seeds 1..200 --drop-bps 1500 --delay-ms 5..40 --partition --crash-wal apps/tm2-sim/main.ao
 ```
 **What just happened:**
 * Spun up **4 concurrent Ed25519 validators** talking over simulated TCP with Merkle AVL state roots and checksummed WAL files.
@@ -42,7 +42,7 @@ flowchart TD
 
 ### Test 2: Catch a Real Consensus Bug & Auto-Shrink It (~3 seconds)
 ```bash
-./bin/aionc sim --seeds 1..100 --drop-bps 1500 --delay-ms 5..40 --partition --shrink apps/tm2-sim/main.ao -- --inject-bug=skip-quorum
+../aion/bin/aionc sim --seeds 1..100 --drop-bps 1500 --delay-ms 5..40 --partition --shrink apps/tm2-sim/main.ao -- --inject-bug=skip-quorum
 ```
 *(The `--inject-bug=skip-quorum` flag simulates a classic consensus bug: committing a block without verifying the `+2/3` Byzantine quorum. Under normal clean networks all 4 votes arrive, so normal tests miss this bug!)*
 
@@ -50,7 +50,7 @@ flowchart TD
 ```text
 aionc sim FAIL: 97/100 seeds failed in 2854 ms (first failing seed=1, exit=1)
 shrunk faults: 5 -> 2 (saved to /tmp/aion_sim_seed1_min_faults.json)
-replay: aionc sim --seed 1 --drop-bps 1500 --delay-ms 5..40 --partition --fault-file /tmp/aion_sim_seed1_min_faults.json apps/tm2-sim/main.ao -- --inject-bug=skip-quorum
+replay: ../aion/bin/aionc sim --seed 1 --drop-bps 1500 --delay-ms 5..40 --partition --fault-file /tmp/aion_sim_seed1_min_faults.json apps/tm2-sim/main.ao -- --inject-bug=skip-quorum
 ```
 * **Why `5 -> 2` is magic:** With 4 validators, dropping **1** vote still leaves 3/4 (valid `+2/3` quorum, bug stays hidden). Dropping **2** votes leaves only 2/4 (breaks quorum!). The shrinker automatically discovered the **exact 2 dropped packets** needed to trigger the consensus failure.
 * **1-Line Replay:** Copy-paste the printed `replay:` command on any machine to reproduce the exact same failure 100% of the time.
@@ -58,7 +58,6 @@ replay: aionc sim --seed 1 --drop-bps 1500 --delay-ms 5..40 --partition --fault-
 ---
 
 ## 4. Key Files
-* [`src/runtime_sim.go`](../src/runtime_sim.go) — C11 `SimOS` (lockstep fibers, virtual clock, `SimNet`, `SimDir` VFS, fault tracer).
-* [`src/sim.go`](../src/sim.go) — Parallel seed sweep orchestrator and delta-debugging fault shrinker.
 * [`apps/tm2-sim/main.ao`](../apps/tm2-sim/main.ao) — 4-validator Ed25519 + Merkle AVL + WAL BFT2 chaos target.
-* [`src/sim_test.go`](../src/sim_test.go) — Determinism, virtual-clock, shrinker, and replay tests.
+* [`apps/tm2-chaos/main.ao`](../apps/tm2-chaos/main.ao) — Multi-validator chaos harness & invariant checker.
+* [`ltzmaxwell/aion`](https://github.com/ltzmaxwell/aion) (`src/runtime_sim.go`, `src/sim.go`, `src/sim_test.go`) — C11 `SimOS` (lockstep fibers, virtual clock, `SimNet`, `SimDir` VFS), parallel seed sweep orchestrator, and delta-debugging fault shrinker.

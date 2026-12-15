@@ -258,6 +258,9 @@ func ws_decode_frame(buf []u8) (i64, []u8, i64, str) {
         if len(buf) < 10 {
             return 0, make([]u8, 0), 0, "incomplete ws 64-bit len"
         }
+        if (i64(buf[2]) | i64(buf[3]) | i64(buf[4]) | i64(buf[5])) != 0 {
+            return 0, make([]u8, 0), 0, "ws payload too large"
+        }
         plen = ((i64(buf[6]) & 255) << 24) | ((i64(buf[7]) & 255) << 16) | ((i64(buf[8]) & 255) << 8) | (i64(buf[9]) & 255)
         off = 10
     }

@@ -381,6 +381,59 @@ func encode_votes_bundle(vs []Vote) str {
     return out
 }
 
+func decode_votes_bundle_tolerant(raw str) []Vote {
+    var out []Vote = make([]Vote, 0)
+    if raw == "" {
+        return out
+    }
+    lines := split_char(raw, 10)
+    var i i64 = 0
+    for i < len(lines) {
+        if len(lines[i]) > 0 {
+            v, err := decode_vote_wire(lines[i])
+            if err == "" {
+                push(mut out, v)
+            }
+        }
+        i++
+    }
+    return out
+}
+
+// Verifies a single wire vote line against current validator set, Ed25519 signature, height, round, and vote_type.
+func gnoland_bft_verify_single_vote(nd Ref[GnoLandNode], vote_line str, expect_type i64, expect_round i64) (Vote, bool) {
+    empty_v := types.empty_vote()
+    if is_nil(nd) || is_nil(nd.cs) || len(vote_line) == 0 {
+        return empty_v, false
+    }
+    if str_find(vote_line, "\n") >= 0 || str_find(vote_line, "\r") >= 0 {
+        return empty_v, false
+    }
+    v, err := decode_vote_wire(vote_line)
+    if err != "" {
+        return empty_v, false
+    }
+    if v.height != nd.cs.height || v.round != expect_round || v.vote_type != expect_type {
+        return empty_v, false
+    }
+    vals := nd.cs.state.validators.validators
+    if v.validator_index < 0 || v.validator_index >= len(vals) {
+        return empty_v, false
+    }
+    val := vals[v.validator_index]
+    if !crypto.address_equals(v.validator_address, val.address) {
+        return empty_v, false
+    }
+    sb, sberr := types.vote_sign_bytes(nd.cs.state.chain_id, v)
+    if sberr != "" {
+        return empty_v, false
+    }
+    if !crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
+        return empty_v, false
+    }
+    return v, true
+}
+
 func decode_votes_bundle(raw str) ([]Vote, str) {
     var out []Vote = make([]Vote, 0)
     if raw == "" {
@@ -434,6 +487,18 @@ func gnoland_bft_propose_round(mut nd Ref[GnoLandNode], round i64, ts_sec i64) B
     var mp Ref[CListMempool] = nd.mempool
     if !consensus.cs_is_proposer(cs, round) {
         return BftProposeOut{prop_wire: "", self_prevote: empty_v, blk: consensus.empty_block_val(), err: "not proposer for round"}
+    }
+    // Same-round proposer retry: rebroadcast cached already-signed proposal & prevote without HRS regression!
+    if cs.round == round && cs.has_proposal && cs.has_proposal_block && len(nd.last_prop_wire) > 0 && cs.proposal.height == cs.height && cs.proposal.round == round {
+        var hvs Ref[HeightVoteSet] = cs.votes
+        pvs := consensus.hvs_prevotes(mut hvs, round)
+        if !is_nil(pvs) {
+            my_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(nd.val_pv))
+            my_idx, _, ok_me := types.valset_get_by_address(cs.state.validators, my_addr)
+            if ok_me && my_idx >= 0 && my_idx < len(pvs.has_vote) && pvs.has_vote[my_idx] == 1 {
+                return BftProposeOut{prop_wire: nd.last_prop_wire, self_prevote: pvs.votes[my_idx], blk: cs.proposal_block, err: ""}
+            }
+        }
     }
     er := consensus.cs_enter_new_round(mut cs, round)
     if er != "" {
@@ -493,10 +558,13 @@ func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i
     if cs.height != p_h {
         return 0, 0, "height mismatch: local=" + i64_to_str(cs.height) + " proposal=" + i64_to_str(p_h)
     }
-    er := consensus.cs_enter_new_round(mut cs, p_r)
-    if er != "" {
-        return 0, 0, er
+    if p_r < cs.round {
+        return 0, 0, "stale proposal round"
     }
+    if p_pol < -1 || p_pol >= p_r {
+        return 0, 0, "invalid proposal pol_round"
+    }
+    // Verify proposer Ed25519 signature & ValidateBlock BEFORE mutating cs.round (prevents round=1000 DoS wedge!)
     proposer, ok_p := consensus.cs_proposer_for_round(cs, p_r)
     if !ok_p {
         return 0, 0, "cannot resolve proposer"
@@ -507,6 +575,21 @@ func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i
     prop := Proposal{
         height: p_h, round: p_r, pol_round: p_pol,
         block_id: bid, timestamp_sec: ts_sec, signature: prop_sig,
+    }
+    sb, sberr := types.proposal_sign_bytes(cs.state.chain_id, prop)
+    if sberr != "" {
+        return 0, 0, sberr
+    }
+    if !crypto.ed25519_pubkey_verify(proposer.pub_key, sb, prop.signature) {
+        return 0, 0, "invalid proposal Ed25519 signature"
+    }
+    bverr := state.validate_block(cs.state, blk)
+    if bverr != "" {
+        return 0, 0, "proposed block failed ValidateBlock: " + bverr
+    }
+    er := consensus.cs_enter_new_round(mut cs, p_r)
+    if er != "" {
+        return 0, 0, er
     }
     rerr := consensus.cs_receive_proposal(mut cs, prop, blk, ps)
     if rerr != "" {
@@ -530,11 +613,11 @@ func gnoland_bft_handle_propose(mut nd Ref[GnoLandNode], prop_wire str) (str, st
     return encode_vote_wire(pv), ""
 }
 
-// Computes real voting-power quorum (`3 * voted_power > 2 * total_power`), deduplicated by validator_index!
+// Computes Ed25519-verified voting-power quorum (`3 * voted_power > 2 * total_power`) for the current height/round,
+// isolating any malformed or forged votes from Byzantine peers.
 func gnoland_bft_votes_have_quorum(nd Ref[GnoLandNode], votes_wire str) (bool, i64, i64) {
     if is_nil(nd) || is_nil(nd.cs) { return false, 0, 0 }
-    vs, err := decode_votes_bundle(votes_wire)
-    if err != "" { return false, 0, 0 }
+    vs := decode_votes_bundle_tolerant(votes_wire)
     vals := nd.cs.state.validators.validators
     var total_p i64 = 0
     var vi i64 = 0
@@ -547,11 +630,18 @@ func gnoland_bft_votes_have_quorum(nd Ref[GnoLandNode], votes_wire str) (bool, i
     var voted_p i64 = 0
     var i i64 = 0
     for i < len(vs) {
-        idx := vs[i].validator_index
-        if idx >= 0 && idx < len(vals) && !map_has(seen, idx) {
-            if crypto.address_equals(vs[i].validator_address, vals[idx].address) {
-                map_set(mut seen, idx, true)
-                voted_p = voted_p + vals[idx].voting_power
+        v := vs[i]
+        idx := v.validator_index
+        if v.height == nd.cs.height && v.round == nd.cs.round &&
+           (v.vote_type == types.PREVOTE_TYPE || v.vote_type == types.PRECOMMIT_TYPE) &&
+           idx >= 0 && idx < len(vals) && !map_has(seen, idx) {
+            val := vals[idx]
+            if crypto.address_equals(v.validator_address, val.address) {
+                sb, sberr := types.vote_sign_bytes(nd.cs.state.chain_id, v)
+                if sberr == "" && crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
+                    map_set(mut seen, idx, true)
+                    voted_p = voted_p + val.voting_power
+                }
             }
         }
         i++
@@ -559,10 +649,49 @@ func gnoland_bft_votes_have_quorum(nd Ref[GnoLandNode], votes_wire str) (bool, i
     return 3 * voted_p > 2 * total_p, voted_p, total_p
 }
 
-// Computes deterministic BFT MedianTime across signed votes (insertion-sorted timestamps).
+// Computes deterministic BFT MedianTime across Ed25519-verified, deduplicated validator votes.
+func gnoland_bft_verified_median_time(nd Ref[GnoLandNode], votes_wire str, fallback_ts i64) i64 {
+    if is_nil(nd) || is_nil(nd.cs) { return fallback_ts }
+    vs := decode_votes_bundle_tolerant(votes_wire)
+    vals := nd.cs.state.validators.validators
+    var seen Map[i64, bool] = make(Map[i64, bool])
+    var ts []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < len(vs) {
+        v := vs[i]
+        idx := v.validator_index
+        if v.height == nd.cs.height && v.timestamp_sec > 0 && idx >= 0 && idx < len(vals) && !map_has(seen, idx) {
+            val := vals[idx]
+            if crypto.address_equals(v.validator_address, val.address) {
+                sb, sberr := types.vote_sign_bytes(nd.cs.state.chain_id, v)
+                if sberr == "" && crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
+                    map_set(mut seen, idx, true)
+                    push(mut ts, v.timestamp_sec)
+                }
+            }
+        }
+        i++
+    }
+    n := len(ts)
+    if n == 0 { return fallback_ts }
+    var a i64 = 1
+    for a < n {
+        key := ts[a]
+        var b i64 = a - 1
+        for b >= 0 && ts[b] > key {
+            ts[b + 1] = ts[b]
+            b = b - 1
+        }
+        ts[b + 1] = key
+        a++
+    }
+    return ts[n / 2]
+}
+
+// Legacy wrapper retained for callers without a node reference.
 func gnoland_bft_median_time(votes_wire str, fallback_ts i64) i64 {
-    vs, err := decode_votes_bundle(votes_wire)
-    if err != "" || len(vs) == 0 {
+    vs := decode_votes_bundle_tolerant(votes_wire)
+    if len(vs) == 0 {
         return fallback_ts
     }
     var ts []i64 = make([]i64, 0)
@@ -595,10 +724,7 @@ func gnoland_bft_handle_precommit(mut nd Ref[GnoLandNode], prevotes_wire str, ts
     if is_nil(nd) {
         return "", "nil node"
     }
-    pvs, derr := decode_votes_bundle(prevotes_wire)
-    if derr != "" {
-        return "", derr
-    }
+    pvs := decode_votes_bundle_tolerant(prevotes_wire)
     var cs Ref[ConsensusState] = nd.cs
     var i i64 = 0
     for i < len(pvs) {
@@ -614,37 +740,48 @@ func gnoland_bft_handle_precommit(mut nd Ref[GnoLandNode], prevotes_wire str, ts
     return encode_vote_wire(pc), ""
 }
 
-// Step 3 (Proposer & Peers): Applies >=2/3 Precommits, executes GnoLandApp ABCI block,
-// finalizes BFT2 Commit, and stores a CommittedBlockRecord for Fast-Sync & Disk WAL!
+// Step 3 (Proposer & Peers): Verifies >=2/3 signed Precommits in a temporary VoteSet BEFORE
+// mutating cs.votes or executing GnoLandApp, then finalizes BFT2 Commit & stores CommittedBlockRecord!
 func gnoland_bft_handle_commit(mut nd Ref[GnoLandNode], precommits_wire str) (str, str) {
     if is_nil(nd) {
         return "", "nil node"
     }
-    pcs, derr := decode_votes_bundle(precommits_wire)
-    if derr != "" {
-        return "", derr
-    }
     var cs Ref[ConsensusState] = nd.cs
-    // Canonical commit determinism: rebuild HeightVoteSet from ONLY the winning `pcs`
-    // precommit bundle so every validator (live 3/4, live 4/4, WAL replay, or Fast-Sync)
-    // derives the exact bit-for-bit identical `cs.last_commit` (and next LastCommitHash!).
-    cs.votes = consensus.new_height_vote_set(cs.state.chain_id, cs.height, cs.state.validators)
-    var i i64 = 0
-    for i < len(pcs) {
-        _, _, aerr := consensus.cs_add_vote(mut cs, pcs[i])
-        if aerr != "" {
-            return "", "add precommit failed: " + aerr
-        }
-        i++
-    }
     if !cs.has_proposal_block {
         return "", "missing proposal block for commit"
     }
-    blk := cs.proposal_block
-    var com_round i64 = cs.round
-    if len(pcs) > 0 {
-        com_round = pcs[0].round
+    pcs := decode_votes_bundle_tolerant(precommits_wire)
+    if len(pcs) == 0 {
+        return "", "empty precommits bundle"
     }
+    blk := cs.proposal_block
+    pbid := BlockID{hash: types.block_hash(blk), parts_header: types.part_set_header(cs.proposal_parts)}
+
+    // Verify +2/3 Ed25519 precommit quorum in a TEMPORARY HeightVoteSet BEFORE mutating cs.votes or nd.app!
+    var tmp_hvs Ref[HeightVoteSet] = consensus.new_height_vote_set(cs.state.chain_id, cs.height, cs.state.validators)
+    var com_round i64 = -1
+    var i i64 = 0
+    for i < len(pcs) {
+        v := pcs[i]
+        if v.vote_type == types.PRECOMMIT_TYPE && v.height == cs.height && v.round >= 0 {
+            added, _, aerr := consensus.hvs_add_vote(mut tmp_hvs, v)
+            if added && aerr == "" && com_round < 0 && types.block_id_equals(v.block_id, pbid) {
+                com_round = v.round
+            }
+        }
+        i++
+    }
+    if com_round < 0 {
+        return "", "no valid precommits matching proposal block"
+    }
+    pc_vs := consensus.hvs_precommits(mut tmp_hvs, com_round)
+    maj, has_maj := types.vote_set_two_thirds_majority(pc_vs)
+    if !has_maj || types.block_id_is_zero(maj) || !types.block_id_equals(maj, pbid) {
+        return "", "insufficient +2/3 precommit quorum for proposal block"
+    }
+
+    // Quorum cryptographically verified! Safe to install canonical HeightVoteSet and execute block against nd.app.
+    cs.votes = tmp_hvs
     d_res, e_resp, app_hash, eerr := gnoland_execute_block_app(mut nd, blk)
     if eerr != "" {
         return "", eerr
@@ -750,11 +887,175 @@ func fast_forward_rms_version(mut rms Ref[RootMultiStore], target_v i64, app_has
     }
 }
 
+// Streaming state for verified DiskBlockStore recovery (supports O(1)-RAM indexed boot!).
+type BftRestoreState struct {
+    base_ver    i64
+    cur_last    Ref[ValidatorSet]
+    cur_vals    Ref[ValidatorSet]
+    cur_next    Ref[ValidatorSet]
+    prev_bid    BlockID
+    tip_blk     Block
+    tip_cm      Commit
+    tip_d_res   []ResponseDeliverTx
+    tx_replayed i64
+    restored_h  i64
+}
+
+func gnoland_bft_restore_init(nd Ref[GnoLandNode]) Ref[BftRestoreState] {
+    base_ver := store.rms_last_commit_id(nd.app.base.rms).version
+    st := nd.cs.state
+    return new(BftRestoreState{
+        base_ver: base_ver,
+        cur_last: st.last_validators,
+        cur_vals: st.validators,
+        cur_next: st.next_validators,
+        prev_bid: types.zero_block_id(),
+        tip_blk: consensus.empty_block_val(),
+        tip_cm: types.empty_commit(),
+        tip_d_res: make([]ResponseDeliverTx, 0),
+        tx_replayed: 0,
+        restored_h: 0,
+    })
+}
+
+func gnoland_bft_restore_apply(mut nd Ref[GnoLandNode], mut rs Ref[BftRestoreState], blk Block, cm_h Commit, sync_line str, store_in_mem bool) str {
+    if is_nil(nd) || is_nil(rs) {
+        return "nil node or restore state"
+    }
+    h := rs.restored_h + 1
+    if blk.header.height != h {
+        return "disk restore height mismatch at height " + i64_to_str(h)
+    }
+    if blk.header.chain_id != nd.cs.state.chain_id {
+        return "disk restore chain_id mismatch at height " + i64_to_str(h)
+    }
+    if h > 1 && !types.block_id_equals(blk.header.last_block_id, rs.prev_bid) {
+        return "disk restore last_block_id mismatch at height " + i64_to_str(h)
+    }
+    parts_h := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
+    bid_h := BlockID{hash: types.block_hash(blk), parts_header: types.part_set_header(parts_h)}
+    // Verify stored commit +2/3 Ed25519 signatures against active validator set at height h!
+    if len(cm_h.precommits) == 0 {
+        return "disk restore missing commit signatures at height " + i64_to_str(h)
+    }
+    cerr := types.verify_commit(rs.cur_vals, nd.cs.state.chain_id, bid_h, h, cm_h)
+    if cerr != "" {
+        return "disk restore invalid commit at height " + i64_to_str(h) + ": " + cerr
+    }
+    if len(blk.header.app_hash) > 0 && len(nd.app.app_hash) > 0 && !crypto.bytes_eq_ct(blk.header.app_hash, nd.app.app_hash) {
+        return "disk restore app_hash mismatch at height " + i64_to_str(h)
+    }
+    if store_in_mem {
+        var bs_nd Ref[BlockStore] = nd.block_store
+        bserr := blockstore.bs_save_block(mut bs_nd, blk, parts_h, cm_h)
+        if bserr != "" {
+            return "blockstore restore error at height " + i64_to_str(h) + ": " + bserr
+        }
+    }
+    var val_updates []ValidatorUpdate = make([]ValidatorUpdate, 0)
+    var cur_d_res []ResponseDeliverTx = make([]ResponseDeliverTx, 0)
+    if len(blk.txs) > 0 {
+        var rms_pre Ref[RootMultiStore] = nd.app.base.rms
+        fast_forward_rms_version(mut rms_pre, rs.base_ver + h - 1, nd.app.app_hash)
+        d_res, e_resp, _, eerr := gnoland_execute_block_app(mut nd, blk)
+        if eerr != "" {
+            return "tx replay error at height " + i64_to_str(h) + ": " + eerr
+        }
+        var env Ref[Environment] = nd.rpc_env
+        rpc.env_index_block_results(mut env, blk.header.height, blk.txs, d_res, e_resp)
+        cur_d_res = d_res
+        val_updates = e_resp.validator_updates
+        rs.tx_replayed = rs.tx_replayed + 1
+    }
+    var next_vals Ref[ValidatorSet] = types.valset_copy(rs.cur_next)
+    if len(val_updates) > 0 {
+        nv_u, uerr := types.valset_update_with_changes(next_vals, val_updates)
+        if uerr != "" {
+            return "validator update error at height " + i64_to_str(h) + ": " + uerr
+        }
+        next_vals = nv_u
+    }
+    types.valset_increment_proposer_priority(mut next_vals, 1)
+    rs.cur_last = rs.cur_vals
+    rs.cur_vals = rs.cur_next
+    rs.cur_next = next_vals
+
+    var pw str = ""
+    var pcw str = ""
+    if len(sync_line) > 0 {
+        sep := str_find(sync_line, "@@")
+        if sep > 0 {
+            pw = unescape_wire_nl(str_slice(sync_line, 0, sep))
+            pcw = unescape_wire_nl(str_slice(sync_line, sep + 2, len(sync_line)))
+        }
+    }
+    push(mut nd.committed_blocks, CommittedBlockRecord{
+        height: blk.header.height,
+        round: 0,
+        ts_sec: blk.header.time_sec,
+        tx_count: len(blk.txs),
+        quorum_cnt: len(rs.cur_last.validators),
+        app_hash_hex: bytes_to_hex(nd.app.app_hash),
+        block_hash_hex: bytes_to_hex(bid_h.hash),
+        prop_wire: pw,
+        precommits_wire: pcw,
+    })
+    rs.prev_bid = bid_h
+    rs.tip_blk = blk
+    rs.tip_cm = cm_h
+    rs.tip_d_res = cur_d_res
+    rs.restored_h = h
+    return ""
+}
+
+func gnoland_bft_restore_finish(mut nd Ref[GnoLandNode], rs Ref[BftRestoreState]) (i64, i64, str) {
+    if is_nil(nd) || is_nil(rs) {
+        return 0, 0, "nil node or restore state"
+    }
+    tip_h := rs.restored_h
+    if tip_h < 1 {
+        return 0, 0, ""
+    }
+    var rms_tip Ref[RootMultiStore] = nd.app.base.rms
+    fast_forward_rms_version(mut rms_tip, rs.base_ver + tip_h, nd.app.app_hash)
+    // Ensure nd.block_store has at least the tip block if streaming skipped intermediate in-memory saves
+    var bs_nd Ref[BlockStore] = nd.block_store
+    if blockstore.bs_height(bs_nd) < tip_h {
+        ps_tip := types.block_make_part_set(rs.tip_blk, types.BLOCK_PART_SIZE_BYTES)
+        bserr := blockstore.bs_save_block(mut bs_nd, rs.tip_blk, ps_tip, rs.tip_cm)
+        if bserr != "" {
+            return 0, 0, "tip blockstore save error: " + bserr
+        }
+    }
+    var cs Ref[ConsensusState] = nd.cs
+    var st State = cs.state
+    st.last_block_height = tip_h
+    st.last_block_total_txs = rs.tip_blk.header.total_txs
+    st.last_block_id = rs.prev_bid
+    st.last_block_time_sec = rs.tip_blk.header.time_sec
+    st.last_validators = rs.cur_last
+    st.validators = rs.cur_vals
+    st.next_validators = rs.cur_next
+    st.last_results_hash = state.deliver_results_hash(rs.tip_d_res)
+    st.app_hash = nd.app.app_hash
+    cs.state = st
+    cs.height = tip_h + 1
+    cs.round = 0
+    cs.step = consensus.ROUND_STEP_NEW_HEIGHT
+    cs.last_commit = rs.tip_cm
+    cs.has_proposal = false
+    cs.has_proposal_block = false
+    cs.votes = consensus.new_height_vote_set(st.chain_id, cs.height, st.validators)
+    var app_ref Ref[GnoLandApp] = nd.app
+    app_ref.height = tip_h
+    var env_ref Ref[Environment] = nd.rpc_env
+    env_ref.state = st
+    return tip_h, rs.tx_replayed, ""
+}
+
 // O(1)-height DiskBlockStore + Tx-Only Fast Recovery:
-// Restores full chain history from a persisted CRC32C DiskBlockStore without re-executing empty blocks!
-// Replays ONLY blocks with len(blk.txs) > 0 into GnoLandApp/GnoVM (fast-forwarding IAVL+ versions in O(1)
-// so every leaf version & AppHash is bit-for-bit identical to full replay!), then fast-forwards ConsensusState
-// & BlockStore directly to tip height H! Returns (tip_height, tx_blocks_replayed, err).
+// Restores full chain history from a persisted CRC32C DiskBlockStore verifying every block's commit
+// signatures and applying validator updates without re-executing empty blocks.
 func gnoland_bft_restore_from_disk_store(mut nd Ref[GnoLandNode], dbs_bs Ref[BlockStore], sync_lines []str) (i64, i64, str) {
     if is_nil(nd) || is_nil(dbs_bs) {
         return 0, 0, "nil node or disk blockstore"
@@ -763,10 +1064,7 @@ func gnoland_bft_restore_from_disk_store(mut nd Ref[GnoLandNode], dbs_bs Ref[Blo
     if tip_h < 1 {
         return 0, 0, ""
     }
-    base_ver := store.rms_last_commit_id(nd.app.base.rms).version
-    var bs_nd Ref[BlockStore] = nd.block_store
-    var tip_d_res []ResponseDeliverTx = make([]ResponseDeliverTx, 0)
-    var tx_replayed i64 = 0
+    var rs Ref[BftRestoreState] = gnoland_bft_restore_init(nd)
     var h i64 = 1
     for h <= tip_h {
         blk, ok_b := blockstore.bs_load_block(dbs_bs, h)
@@ -777,108 +1075,43 @@ func gnoland_bft_restore_from_disk_store(mut nd Ref[GnoLandNode], dbs_bs Ref[Blo
         if !ok_cm {
             return 0, 0, "missing persisted commit at height " + i64_to_str(h)
         }
-        parts_h := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
-        bserr := blockstore.bs_save_block(mut bs_nd, blk, parts_h, cm_h)
-        if bserr != "" {
-            return 0, 0, "blockstore restore error at height " + i64_to_str(h) + ": " + bserr
-        }
-        if len(blk.txs) > 0 {
-            var rms_pre Ref[RootMultiStore] = nd.app.base.rms
-            fast_forward_rms_version(mut rms_pre, base_ver + h - 1, nd.app.app_hash)
-            d_res, e_resp, _, eerr := gnoland_execute_block_app(mut nd, blk)
-            if eerr != "" {
-                return 0, 0, "tx replay error at height " + i64_to_str(h) + ": " + eerr
-            }
-            var env Ref[Environment] = nd.rpc_env
-            rpc.env_index_block_results(mut env, blk.header.height, blk.txs, d_res, e_resp)
-            if h == tip_h {
-                tip_d_res = d_res
-            }
-            tx_replayed++
-        }
-        // Keep Fast-Sync / Explorer metadata aligned for every persisted block
-        var pw str = ""
-        var pcw str = ""
+        var sl str = ""
         if h - 1 < len(sync_lines) {
-            sl := sync_lines[h - 1]
-            sep := str_find(sl, "@@")
-            if sep > 0 {
-                pw = unescape_wire_nl(str_slice(sl, 0, sep))
-                pcw = unescape_wire_nl(str_slice(sl, sep + 2, len(sl)))
-            }
+            sl = sync_lines[h - 1]
         }
-        push(mut nd.committed_blocks, CommittedBlockRecord{
-            height: blk.header.height,
-            round: 0,
-            ts_sec: blk.header.time_sec,
-            tx_count: len(blk.txs),
-            quorum_cnt: len(nd.cs.state.validators.validators),
-            app_hash_hex: bytes_to_hex(nd.app.app_hash),
-            block_hash_hex: bytes_to_hex(types.block_hash(blk)),
-            prop_wire: pw,
-            precommits_wire: pcw,
-        })
+        aerr := gnoland_bft_restore_apply(mut nd, mut rs, blk, cm_h, sl, true)
+        if aerr != "" {
+            return 0, 0, aerr
+        }
         h++
     }
-    var rms_tip Ref[RootMultiStore] = nd.app.base.rms
-    fast_forward_rms_version(mut rms_tip, base_ver + tip_h, nd.app.app_hash)
-    tip_blk, ok_tb := blockstore.bs_load_block(dbs_bs, tip_h)
-    tip_cm, ok_tc := blockstore.bs_load_seen_commit(dbs_bs, tip_h)
-    if !ok_tb || !ok_tc {
-        return 0, 0, "missing tip block or commit at height " + i64_to_str(tip_h)
-    }
-    // Mirror exact state.update_state validator set rotation for tip_h blocks
-    var cs Ref[ConsensusState] = nd.cs
-    var st State = cs.state
-    var cur_last Ref[ValidatorSet] = st.last_validators
-    var cur_vals Ref[ValidatorSet] = st.validators
-    var cur_next Ref[ValidatorSet] = st.next_validators
-    var step_i i64 = 0
-    for step_i < tip_h {
-        cur_last = cur_vals
-        cur_vals = cur_next
-        var nv Ref[ValidatorSet] = types.valset_copy(cur_next)
-        types.valset_increment_proposer_priority(mut nv, 1)
-        cur_next = nv
-        step_i++
-    }
-    ps := types.block_make_part_set(tip_blk, types.BLOCK_PART_SIZE_BYTES)
-    st.last_block_height = tip_h
-    st.last_block_total_txs = tip_blk.header.total_txs
-    st.last_block_id = BlockID{hash: types.block_hash(tip_blk), parts_header: types.part_set_header(ps)}
-    st.last_block_time_sec = tip_blk.header.time_sec
-    st.last_validators = cur_last
-    st.validators = cur_vals
-    st.next_validators = cur_next
-    st.last_results_hash = state.deliver_results_hash(tip_d_res)
-    st.app_hash = nd.app.app_hash
-    cs.state = st
-    cs.height = tip_h + 1
-    cs.round = 0
-    cs.step = consensus.ROUND_STEP_NEW_HEIGHT
-    cs.last_commit = tip_cm
-    cs.has_proposal = false
-    cs.has_proposal_block = false
-    cs.votes = consensus.new_height_vote_set(st.chain_id, cs.height, st.validators)
-    var app_ref Ref[GnoLandApp] = nd.app
-    app_ref.height = tip_h
-    var env_ref Ref[Environment] = nd.rpc_env
-    env_ref.state = st
-    return tip_h, tx_replayed, ""
+    return gnoland_bft_restore_finish(mut nd, rs)
 }
 
 // =========================================================================
 // 5. Async BFT2 Polka-Unlock (ProposalPOL / prevote-nil / precommit-nil) & EvidencePool
 // =========================================================================
 
-// Records an observed vote in the node's EvidencePool and detects equivocation
+// Records an Ed25519-verified vote in the node's EvidencePool and detects equivocation
 // (two conflicting BlockIDs signed by the same validator at identical Height/Round/Type).
 func gnoland_bft_record_vote_evidence(mut nd Ref[GnoLandNode], v Vote) (bool, GnoEvidenceRecord) {
     empty := GnoEvidenceRecord{
         height: 0, round: 0, vote_type: 0, validator_addr: "",
         block_hash_a: "", block_hash_b: "", ts_sec: 0,
     }
-    if is_nil(nd) { return false, empty }
+    if is_nil(nd) || is_nil(nd.cs) { return false, empty }
+    vals := nd.cs.state.validators.validators
+    if v.validator_index < 0 || v.validator_index >= len(vals) {
+        return false, empty
+    }
+    val := vals[v.validator_index]
+    if !crypto.address_equals(v.validator_address, val.address) {
+        return false, empty
+    }
+    sb, sberr := types.vote_sign_bytes(nd.cs.state.chain_id, v)
+    if sberr != "" || !crypto.ed25519_pubkey_verify(val.pub_key, sb, v.signature) {
+        return false, empty
+    }
     vaddr := crypto.address_to_bech32(v.validator_address)
     key := i64_to_str(v.height) + ":" + i64_to_str(v.round) + ":" + i64_to_str(v.vote_type) + ":" + vaddr
     var bh str = bytes_to_hex(v.block_id.hash)
@@ -886,6 +1119,14 @@ func gnoland_bft_record_vote_evidence(mut nd Ref[GnoLandNode], v Vote) (bool, Gn
     if map_has(nd.seen_votes, key) {
         prev_bh := map_get(nd.seen_votes, key)
         if prev_bh != bh {
+            var ei i64 = 0
+            for ei < len(nd.evidence_pool) {
+                cur := nd.evidence_pool[ei]
+                if cur.height == v.height && cur.round == v.round && cur.vote_type == v.vote_type && cur.validator_addr == vaddr {
+                    return false, cur
+                }
+                ei++
+            }
             ev := GnoEvidenceRecord{
                 height: v.height,
                 round: v.round,
@@ -951,21 +1192,22 @@ func gnoland_bft_sign_nil_vote(mut nd Ref[GnoLandNode], round i64, vote_type i64
     return encode_vote_wire(signed_v), ""
 }
 
-// Polka-unlock (ProposalPOL): if a >2/3 prevote polka exists at `pol_round > cs.locked_round`
+// Polka-unlock (ProposalPOL): if a >2/3 prevote polka exists at `cs.locked_round < pol_round <= cs.round`
 // (whether for a different block or nil), safely unlocks `cs.locked_round` via the formally
 // verified `bft_lock_safety_can_prevote` predicate!
 func gnoland_bft_polka_unlock(mut nd Ref[GnoLandNode], pol_round i64, prevotes_wire str) (bool, str) {
-    if is_nil(nd) { return false, "nil node" }
-    pvs, derr := decode_votes_bundle(prevotes_wire)
-    if derr != "" { return false, derr }
+    if is_nil(nd) || is_nil(nd.cs) { return false, "nil node" }
+    pvs := decode_votes_bundle_tolerant(prevotes_wire)
     var cs Ref[ConsensusState] = nd.cs
     var i i64 = 0
     for i < len(pvs) {
-        _, _ = gnoland_bft_record_vote_evidence(mut nd, pvs[i])
-        _, _, _ = consensus.cs_add_vote(mut cs, pvs[i])
+        added, conf, _ := consensus.cs_add_vote(mut cs, pvs[i])
+        if added || conf {
+            _, _ = gnoland_bft_record_vote_evidence(mut nd, pvs[i])
+        }
         i++
     }
-    if pol_round < 0 { return false, "" }
+    if pol_round < 0 || pol_round > cs.round { return false, "pol_round out of bounds" }
     var hvs Ref[HeightVoteSet] = cs.votes
     pvs_set := consensus.hvs_prevotes(mut hvs, pol_round)
     _, has_maj := types.vote_set_two_thirds_majority(pvs_set)
@@ -982,6 +1224,8 @@ func gnoland_bft_polka_unlock(mut nd Ref[GnoLandNode], pol_round i64, prevotes_w
     if consensus.bft_lock_safety_can_prevote(lr, pol_round, 0) {
         cs.locked_round = -1
         cs.has_locked_block = false
+        cs.locked_block = consensus.empty_block_val()
+        cs.locked_parts = nil
         return true, ""
     }
     return false, ""

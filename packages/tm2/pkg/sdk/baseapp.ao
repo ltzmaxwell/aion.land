@@ -335,8 +335,11 @@ func baseapp_run_tx(mut app Ref[BaseApp], tx_bytes []u8, is_check bool) (Respons
         return abci.response_ok(make([]u8, 0)), gw, store.gas_consumed_to_limit(gm)
     }
 
-    // DeliverTx Phase 1: AnteHandler on ante_branch, checkpointed immediately on success!
-    var ante_branch Ref[CacheMultiStore] = store.rms_cache_multi_store(app.rms)
+    // DeliverTx Phase 1: AnteHandler on isolated branch over deliver_cms, checkpointed into deliver_cms on success!
+    if is_nil(app.deliver_cms) {
+        app.deliver_cms = store.rms_cache_multi_store(app.rms)
+    }
+    var ante_branch Ref[CacheMultiStore] = store.cms_branch(app.deliver_cms)
     var ante_ctx Ref[Context] = new(Context{
         chain_id: app.chain_id,
         block_height: app.deliver_height,
@@ -350,11 +353,11 @@ func baseapp_run_tx(mut app Ref[BaseApp], tx_bytes []u8, is_check bool) (Respons
     if ante_err != "" {
         return abci.response_err(4, ante_err), gw, store.gas_consumed_to_limit(gm)
     }
-    // Checkpoint AnteHandler (fee deduction -> fee_collector + sequence++ survive msg failure!)
+    // Checkpoint AnteHandler into deliver_cms (fee deduction -> fee_collector + sequence++ survive msg failure!)
     store.cms_write(mut ante_branch)
 
-    // DeliverTx Phase 2: Message execution on an isolated msg_branch!
-    var msg_branch Ref[CacheMultiStore] = store.rms_cache_multi_store(app.rms)
+    // DeliverTx Phase 2: Message execution on an isolated msg_branch over deliver_cms!
+    var msg_branch Ref[CacheMultiStore] = store.cms_branch(app.deliver_cms)
     var msg_ctx Ref[Context] = new(Context{
         chain_id: app.chain_id,
         block_height: app.deliver_height,
@@ -394,6 +397,10 @@ func baseapp_end_block(mut app Ref[BaseApp], req RequestEndBlock) ResponseEndBlo
 func baseapp_commit(mut app Ref[BaseApp]) ResponseCommit {
     if is_nil(app) {
         return ResponseCommit{base: abci.response_err(1, "nil BaseApp"), data: make([]u8, 0)}
+    }
+    if !is_nil(app.deliver_cms) {
+        var dcms Ref[CacheMultiStore] = app.deliver_cms
+        store.cms_write(mut dcms)
     }
     var rms Ref[RootMultiStore] = app.rms
     cid, _, err := store.rms_commit(mut rms)

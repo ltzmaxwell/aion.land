@@ -528,3 +528,90 @@ func test_go_tm2_exact_wire_and_hash_parity() {
     nvb_bz := encode_new_valid_block_any(1, 0, psh, ba, false)
     assert(crypto.bytes_to_hex(nvb_bz) == "0a182f746d2e4e657756616c6964426c6f636b4d657373616765122f08021a2408021220c673514110e9d03e73e831a94c44afbaec58a46de80771a9f6079a2b93ec393222050802120101")
 }
+
+func test_hardening_partset_spoof_and_commit_minority_nil_and_neg_round() {
+    // A-C5: PartSetHeader OOM cap + part_set_add_part index spoofing rejection
+    big_ps := new_part_set_from_header(PartSetHeader{total: 99999999, hash: str_to_bytes("01234567890123456789012345678901")})
+    assert(big_ps.total == 0, "oversized PartSetHeader rejected")
+
+    var data []u8 = make([]u8, 80)
+    var i i64 = 0
+    for i < 80 {
+        data[i] = u8((i * 13 + 7) % 251)
+        i++
+    }
+    ps_src := new_part_set_from_data(data, 32) // 3 parts
+    assert(ps_src.total == 3)
+    var ps_rx Ref[PartSet] = new_part_set_from_header(part_set_header(ps_src))
+    // Spoof Part 0 proof into slot index 1 -> MUST be rejected!
+    var spoof Part = ps_src.parts[0]
+    spoof.index = 1
+    added_sp, serr_sp := part_set_add_part(mut ps_rx, spoof)
+    assert(!added_sp && serr_sp != "", "index-spoofed part must be rejected")
+    // Genuine parts 0, 1, 2 succeed
+    var pi i64 = 0
+    for pi < 3 {
+        ok_p, pe := part_set_add_part(mut ps_rx, ps_src.parts[pi])
+        assert(ok_p && pe == "", "genuine part accepted")
+        pi++
+    }
+    assert(part_set_is_complete(ps_rx), "partset complete")
+
+    // A-H5: verify_commit accepts minority nil precommits (upstream Go interop) & rejects negative rounds!
+    pv1 := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("h5-val-1"))
+    pv2 := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("h5-val-2"))
+    pv3 := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("h5-val-3"))
+    pv4 := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("h5-val-4"))
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, new_validator(crypto.ed25519_privkey_pubkey(pv1), 10))
+    push(mut vals, new_validator(crypto.ed25519_privkey_pubkey(pv2), 10))
+    push(mut vals, new_validator(crypto.ed25519_privkey_pubkey(pv3), 10))
+    push(mut vals, new_validator(crypto.ed25519_privkey_pubkey(pv4), 10))
+    vs, vse := new_validator_set(vals)
+    assert(vse == "")
+
+    var pvs []PrivKeyEd25519 = make([]PrivKeyEd25519, 0)
+    push(mut pvs, pv1)
+    push(mut pvs, pv2)
+    push(mut pvs, pv3)
+    push(mut pvs, pv4)
+
+    bid := BlockID{hash: str_to_bytes("12345678901234567890123456789012"), parts_header: part_set_header(ps_src)}
+    var vset Ref[VoteSet] = nil
+    vset0, _ := new_vote_set("h5-chain", 5, 0, PRECOMMIT_TYPE, vs)
+    vset = vset0
+    var k i64 = 0
+    for k < 4 {
+        pk := crypto.ed25519_privkey_pubkey(pvs[k])
+        addr := crypto.ed25519_pubkey_address(pk)
+        vidx, _, _ := valset_get_by_address(vs, addr)
+        var vbid BlockID = bid
+        if k == 3 { vbid = zero_block_id() } // 1/4 minority nil precommit!
+        var vt Vote = Vote{
+            vote_type: PRECOMMIT_TYPE, height: 5, round: 0, block_id: vbid,
+            timestamp_sec: 1700000005, validator_address: addr, validator_index: vidx, signature: make([]u8, 0),
+        }
+        sb, _ := vote_sign_bytes("h5-chain", vt)
+        sig, _ := crypto.ed25519_privkey_sign(pvs[k], sb)
+        vt.signature = sig
+        added, _, ae := vote_set_add_vote(mut vset, vt)
+        assert(added && ae == "")
+        k++
+    }
+    cm, cme := vote_set_make_commit(vset)
+    assert(cme == "")
+    assert(verify_commit(vs, "h5-chain", bid, 5, cm) == "", "3/4 block + 1/4 nil commit MUST verify")
+
+    // Negative round precommit MUST be rejected!
+    var neg_cm Commit = cm
+    var neg_pcs []Vote = make([]Vote, len(cm.precommits))
+    var ni i64 = 0
+    for ni < len(cm.precommits) {
+        var nv Vote = cm.precommits[ni]
+        nv.round = -1
+        neg_pcs[ni] = nv
+        ni++
+    }
+    neg_cm.precommits = neg_pcs
+    assert(verify_commit(vs, "h5-chain", bid, 5, neg_cm) != "", "negative round commit MUST be rejected")
+}

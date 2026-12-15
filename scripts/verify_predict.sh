@@ -97,7 +97,16 @@ for p in 26657 26667 26677 26687; do
     h="$(echo "$st" | sed -n 's/.*"latest_block_height":\([0-9]*\).*/\1/p')"
     ah="$(echo "$st" | sed -n 's/.*"latest_app_hash":"\([^"]*\)".*/\1/p')"
     echo "  val(:$p) height=$h app_hash=${ah:0:16}..."
-    if [ -z "$ah0" ]; then h0="$h"; ah0="$ah"; fi
+    if [ -z "$ah" ]; then
+        echo "FAIL: empty app_hash on node :$p" >&2
+        exit 1
+    fi
+    if [ -z "$ah0" ]; then
+        h0="$h"; ah0="$ah"
+    elif [ "$ah" != "$ah0" ]; then
+        echo "FAIL: AppHash mismatch on node :$p ($ah != $ah0)" >&2
+        exit 1
+    fi
 done
 
 echo "[7/7] PASS — All E2E Verifiable AI Judge & Prediction Market checks succeeded!"

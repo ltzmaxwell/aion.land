@@ -30,6 +30,8 @@ type GnoVal struct {
     target_cell    i64
     field_names    []str
     field_cells    Map[str, i64]
+    field_tags     Map[str, str]
+    field_embedded Map[str, i64]
     map_entries    Map[str, i64]
     map_key_cells  Map[str, i64]
     map_keys       []str
@@ -185,6 +187,8 @@ func make_val(kind i64, tname str) Ref[GnoVal] {
         target_cell: -1,
         field_names: make([]str, 0),
         field_cells: make(Map[str, i64]),
+        field_tags: make(Map[str, str]),
+        field_embedded: make(Map[str, i64]),
         map_entries: make(Map[str, i64]),
         map_key_cells: make(Map[str, i64]),
         map_keys: make([]str, 0),
@@ -564,6 +568,12 @@ func val_copy(mut m Ref[GnoMachine], v Ref[GnoVal]) Ref[GnoVal] {
             fv.owner_pkg = cp.owner_pkg
             fv.alloc_gen = cp.alloc_gen
             map_set(mut cp.field_cells, fnm, heap_alloc(mut m, fv))
+            if map_has(v.field_tags, fnm) == 1 {
+                map_set(mut cp.field_tags, fnm, map_get(v.field_tags, fnm))
+            }
+            if map_has(v.field_embedded, fnm) == 1 {
+                map_set(mut cp.field_embedded, fnm, map_get(v.field_embedded, fnm))
+            }
             i++
         }
         return cp

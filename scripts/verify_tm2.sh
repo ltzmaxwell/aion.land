@@ -62,7 +62,7 @@ echo " TM2 1:1 Pure-Aion Full Verification Gate (Phases 1-5 + Legacy Facade)"
 echo "========================================================================="
 
 # -------------------------------------------------------------------------
-# Phase 1: Foundation, Wire & Crypto (8 packages)
+# Phase 1: Foundation, Wire & Crypto (9 packages)
 # -------------------------------------------------------------------------
 verify_pkg packages/tm2/pkg/overflow "$CERTS/tm2_overflow.cert.json" yes
 verify_pkg packages/tm2/pkg/bitarray "$CERTS/tm2_bitarray.cert.json" yes
@@ -428,10 +428,10 @@ if [[ "$facade_out" != *"status=proven"* ]] || [[ "$facade_out" != *"unknown=0"*
 fi
 
 # -------------------------------------------------------------------------
-# Live Multi-Process 5-Node TCP Cluster + Go STS Interop + Crash/Restart Gate
+# Live Multi-Process 5-Node TCP Cluster + Optional Upstream Go Interop Gate
 # -------------------------------------------------------------------------
 bash scripts/verify_tm2_cluster.sh
 
 echo "========================================================================="
-echo "OK: ALL 29 TM2 packages + bin/tm2d + 5-process live cluster + Go interop passed!"
+echo "OK: ALL 29 TM2 packages + bin/tm2d + 5-process live cluster passed!"
 echo "========================================================================="

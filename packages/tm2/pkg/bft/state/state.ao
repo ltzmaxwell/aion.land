@@ -189,6 +189,9 @@ func validate_block(st State, blk Block) str {
     if !types.block_id_equals(h.last_block_id, st.last_block_id) {
         return "wrong last_block_id"
     }
+    if !crypto.bytes_eq_ct(h.last_commit_hash, types.commit_hash(blk.last_commit)) {
+        return "wrong last_commit_hash"
+    }
     if !crypto.bytes_eq_ct(h.data_hash, types.txs_hash(blk.txs)) {
         return "wrong data_hash"
     }
@@ -197,6 +200,9 @@ func validate_block(st State, blk Block) str {
     }
     if !crypto.bytes_eq_ct(h.next_validators_hash, types.valset_hash(st.next_validators)) {
         return "wrong next_validators_hash"
+    }
+    if len(h.consensus_hash) > 0 && !crypto.bytes_eq_ct(h.consensus_hash, types.consensus_params_hash(st.consensus_params)) {
+        return "wrong consensus_hash"
     }
     if !crypto.bytes_eq_ct(h.app_hash, st.app_hash) {
         return "wrong app_hash"
@@ -208,8 +214,12 @@ func validate_block(st State, blk Block) str {
     if !has_prop {
         return "block proposer not in validator set"
     }
-    // Verify LastCommit for height > 1
-    if h.height > 1 {
+    // Verify LastCommit: empty for height 1, valid +2/3 commit for height > 1
+    if h.height == 1 {
+        if len(blk.last_commit.precommits) != 0 || !types.block_id_is_zero(blk.last_commit.block_id) {
+            return "block at height 1 must have empty LastCommit"
+        }
+    } else if h.height > 1 {
         cerr := types.verify_commit(st.last_validators, st.chain_id, st.last_block_id, st.last_block_height, blk.last_commit)
         if cerr != "" {
             return "invalid LastCommit: " + cerr

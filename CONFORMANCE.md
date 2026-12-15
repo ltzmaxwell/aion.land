@@ -1,6 +1,6 @@
 # Aion Conformance & Verification Report (`v0.8.0-dev`)
 
-Generated live from `eval/ledger_manifest.json`, `./bin/gnovm`, and `./bin/aionc` (`aion-lia-smt-v2`).
+Generated from `eval/ledger_manifest.json`, `./bin/gnovm`, and `../aion/bin/aionc` (`aion-lia-smt-v2`).
 Every number below is measured directly against the **FULL** upstream test suite (`3,251` non-extern GnoVM filetests + `1,229` upstream-Clean `#6344` Go corpus files = `4,480` files) under strict multi-section oracles (`// Output:`, full multi-line `// Error:`, `// TypeCheckError:`, `// Realm:`, `// Gas:`, `// Stacktrace:`).
 
 ## 1. Full-Denominator Upstream GnoVM / Go Conformance Ledger (`4,480` Files)
@@ -35,32 +35,28 @@ Every number below is measured directly against the **FULL** upstream test suite
 
 ## 2. Transparent Proof & Trust Audit (`trust_summary`)
 
-Per `DESIGN.md` Law 5, every certificate explicitly separates:
-- **`proven_fns`**: functions with machine-checked `requires`/`ensures`/`invariant` obligations discharged by `aion-lia-smt-v2` (native `bool`, fixed-width `i8..u64` bounds, QF_LIA + bitmask bounds, optional Z3 Tier-2).
+Per [`aion`](https://github.com/ltzmaxwell/aion) `DESIGN.md` Law 5 (in sibling repo `../aion`), every certificate explicitly separates:
+- **`proven_fns`**: functions with machine-checked `requires`/`ensures`/`invariant` obligations discharged by `aion-lia-smt-v2` (native `bool`, fixed-width `i8..u64` bounds, QF_LIA + bitmask bounds, Z3 SMT).
 - **`runtime_checked_fns`**: normal functions without static contracts, still memory-safe via Perceus RC + bounds/null checks at runtime.
 - **`unsafe_fns`**: functions using `extern "C"` / raw FFI.
 
-| Package | Cert Status | Proven Obligations | `proven_fns` | `runtime_checked_fns` | `unsafe_fns` | SMT-LIB2 Queries |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `std/strings` | `proven` | 18/18 | 7 | 24 | 0 | 18 |
-| `std/strconv` | `proven` | 19/19 | 5 | 12 | 0 | 19 |
-| `std/fmt` | `proven` | 16/16 | 8 | 10 | 0 | 10 |
-| `std/sort` | `proven` | 11/11 | 4 | 8 | 0 | 8 |
-| `std/bigint` | `proven` | 11/11 | 9 | 13 | 0 | 12 |
-| `std/hex` | `proven` | 5/5 | 4 | 2 | 0 | 7 |
-| `std/base64` | `proven` | 12/12 | 4 | 2 | 0 | 12 |
-| `std/time` | `proven` | 18/18 | 14 | 14 | 0 | 27 |
-| `std/binary` | `proven` | 12/12 | 7 | 3 | 0 | 2 |
-| `std/crypto` | `proven` | 20/20 | 12 | 58 | 0 | 16 |
-| `std/avl` | `proven` | 2/2 | 1 | 20 | 0 | 4 |
-| `packages/gnovm` | `proven` | 758/758 | 191 | 491 | 0 | 1259 |
-| `packages/tm2` | `proven` | 49/49 | 12 | 57 | 0 | 19 |
-| `packages/aionland` | `proven` | 47/47 | 9 | 12 | 0 | 15 |
-| **TOTAL** | — | **998/998** | **287** | **726** | **0** | **1428** |
+### 2a. Full `aion.land` Certified Package Summary (Live `bin/.certs/*.cert.json`)
 
-## 3. Anti-Fraud Mutation Testing (Gate 148, `eval/ref_m47.py`)
+All 44 `aion.land` packages certify with `status=proven unknown=0` purely via `../aion/bin/aionc` + Z3 (no Docker/Silicon container required; optional `GNOPROVE=1`):
 
-5 real security bugs are injected directly into live production guards and compiled with `aionc check`; all 5 must be rejected with sound counterexamples:
+| Package Group | Certified Packages | Cert Status | Proven Obligations | Solver Breakdown | `proven_fns` | `runtime_checked_fns` | `unsafe_fns` |
+| :--- | ---: | :--- | ---: | :--- | ---: | ---: | ---: |
+| `packages/gnovm` | 1 | `proven` | 762/762 | 755 builtin + 7 Z3 | 195 | 580 | 0 |
+| `packages/tm2` (`tm2` + 28 subpackages) | 29 | `proven` | 752/752 | 752 builtin | 255 | 912 | 0 |
+| `packages/aionland` (`aionland` + 13 subpackages) | 14 | `proven` | 203/203 | 203 builtin | 59 | 328 | 0 |
+| **TOTAL (`aion.land`)** | **44** | **`proven`** | **1,717/1,717** | **1,710 builtin + 7 Z3 (`unknown=0`)** | **509** | **1,820** | **0** |
+| `../aion/packages/llm` *(AI precompile dep)* | 1 | `proven` | 189/189 | 189 builtin | 102 | 152 | 0 |
+
+*(Top-level facade breakdown: `packages/tm2` facade = `49/49` [12 `proven_fns`, 57 `runtime_checked_fns`, 0 `unsafe_fns`]; `packages/aionland` facade = `47/47` [9 `proven_fns`, 12 `runtime_checked_fns`, 0 `unsafe_fns`].)*
+
+## 3. Anti-Fraud Mutation Testing (Gate 148, `../aion/eval/ref_m47.py`)
+
+In the sibling [`aion`](https://github.com/ltzmaxwell/aion) repository (`../aion/eval/ref_m47.py`), 5 real security bugs are injected directly into live production guards and compiled with `aionc check`; all 5 must be rejected with sound counterexamples:
 
 1. **`packages/gnovm/lend.ao` (`lend_loan_is_live`):** drop `!view_only` guard -> rejected (`E302_POSTCONDITION_UNPROVEN`)
 2. **`packages/gnovm/callstart.ao` (`ro_write_permitted`):** allow write when `ro_mode == true` -> rejected (`E302_POSTCONDITION_UNPROVEN`)

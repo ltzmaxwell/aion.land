@@ -31,7 +31,7 @@ jobs:
       - name: Checkout aion compiler
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository_owner }}/aion
+          repository: ${{ vars.AION_REPO || 'ltzmaxwell/aion' }}
           path: aion
 
       - name: Set up Go
@@ -51,7 +51,7 @@ jobs:
         working-directory: aion
         run: make aionc
 
-      - name: "[1/5] GnoVM Certification (--gnoprove) + Interrealm (226/226) + Core (19/19) + Natives"
+      - name: "[1/5] GnoVM Certification (Z3) + Interrealm (226/226) + Core (19/19) + Natives + Hardening"
         working-directory: aion.land
         run: |
           make gnovm
@@ -66,6 +66,9 @@ jobs:
           assert "modexp_3_5_13: 09" in out
           assert 'json_marshal: {"user_name":"alice","bio":"builder"} err: <nil>' in out
           print("MILESTONE_D_NATIVES_OK")
+          h_out = subprocess.check_output(["./bin/gnovm", "packages/gnovm/tests/files/hardening_audit_v2.gno"]).decode()
+          assert "hardening_audit_v2: ALL_PASS" in h_out
+          print("HARDENING_AUDIT_V2_OK")
           PY
 
       - name: "[2/5] TM2 1:1 Verification Gate (29 packages incl. bptree + bin/tm2d + 5-process cluster)"
@@ -106,7 +109,7 @@ jobs:
       - name: Checkout aion compiler
         uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository_owner }}/aion
+          repository: ${{ vars.AION_REPO || 'ltzmaxwell/aion' }}
           path: aion
 
       - name: Checkout upstream gnolang/gno (master)
@@ -120,12 +123,15 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: upstream_gno/go.mod
 
       - name: Install Z3 SMT solver
         run: sudo apt-get update && sudo apt-get install -y z3
 
       - name: Build aionc & Pure-Aion aion.land binaries
+        env:
+          GNOROOT_DIR: ${{ github.workspace }}/upstream_gno
+          REQUIRE_GO_INTEROP: "1"
         run: |
           make -C aion aionc
           cd aion.land
@@ -136,8 +142,8 @@ jobs:
       - name: Build upstream Go gnoland & gnokey
         working-directory: upstream_gno
         run: |
-          go build -o /tmp/upstream_gnoland ./gno.land/cmd/gnoland
-          go build -o /tmp/upstream_gnokey  ./gno.land/cmd/gnokey
+          CGO_ENABLED=0 go build -o /tmp/upstream_gnoland ./gno.land/cmd/gnoland
+          CGO_ENABLED=0 go build -o /tmp/upstream_gnokey  ./gno.land/cmd/gnokey
 
       - name: Run Live Go <-> Pure-Aion Differential, P2P, Mixed BFT2 Consensus (2-Node & 4-Node) & Concurrent RPC Gates
         working-directory: aion.land

@@ -424,6 +424,12 @@ func zero_val_for_type(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType]) 
                         sv.has_unexported = 1
                     }
                     push(mut sv.field_names, fld.name)
+                    if len(fld.tag) > 0 {
+                        map_set(mut sv.field_tags, fld.name, fld.tag)
+                    }
+                    if fld.is_embedded == 1 {
+                        map_set(mut sv.field_embedded, fld.name, 1)
+                    }
                     var fv Ref[GnoVal] = zero_val_for_type(mut m, tpkg, fld.ty)
                     fv.owner_pkg = own
                     fv.alloc_gen = m.frame_alloc_gen
@@ -592,6 +598,12 @@ func zero_val_for_type(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType]) 
                 sv.has_unexported = 1
             }
             push(mut sv.field_names, fld.name)
+            if len(fld.tag) > 0 {
+                map_set(mut sv.field_tags, fld.name, fld.tag)
+            }
+            if fld.is_embedded == 1 {
+                map_set(mut sv.field_embedded, fld.name, 1)
+            }
             var fv Ref[GnoVal] = zero_val_for_type(mut m, pkg, fld.ty)
             fv.owner_pkg = m.cur_pkg
             fv.alloc_gen = m.frame_alloc_gen
@@ -5461,8 +5473,12 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
                 return fv
             }
         }
-        if is_stdlib_alias(e.x.name) == 1 && env_lookup(m, env_id, e.x.name) < 0 {
-            if e.x.name == "math" {
+        var std_sel str = ""
+        if env_lookup(m, env_id, e.x.name) < 0 {
+            std_sel = stdlib_canon_alias(pkg, e.x.name)
+        }
+        if len(std_sel) > 0 {
+            if std_sel == "math" {
                 var mc Ref[GnoVal] = nil
                 switch e.name {
                 case "MaxInt8":
@@ -5507,21 +5523,21 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
                     return mc
                 }
             }
-            if e.x.name == "keccak256" || e.x.name == "sha256" {
+            if std_sel == "keccak256" || std_sel == "sha256" {
                 if e.name == "Size" {
                     var kc Ref[GnoVal] = val_int(32, "int")
                     kc.is_const = 1
                     return kc
                 }
             }
-            if e.x.name == "modexp" {
+            if std_sel == "modexp" {
                 if e.name == "MaxOperandLen" {
                     var mc2 Ref[GnoVal] = val_int(1024, "int")
                     mc2.is_const = 1
                     return mc2
                 }
             }
-            if e.x.name == "time" {
+            if std_sel == "time" {
                 switch e.name {
                 case "Nanosecond": return val_int(1, "time.Duration")
                 case "Microsecond": return val_int(1000, "time.Duration")
@@ -5545,13 +5561,13 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
                 case "Local": return val_str("Local")
                 }
             }
-            if e.x.name == "io" && e.name == "EOF" {
+            if std_sel == "io" && e.name == "EOF" {
                 return val_str("EOF")
             }
-            if e.x.name == "strconv" && e.name == "IntSize" {
+            if std_sel == "strconv" && e.name == "IntSize" {
                 return val_int(64, "int")
             }
-            if e.x.name == "binary" {
+            if std_sel == "binary" {
                 if e.name == "BigEndian" {
                     var bv Ref[GnoVal] = make_val(6, "binary.ByteOrder")
                     bv.ival = 1
@@ -5563,7 +5579,7 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
                     return bv
                 }
             }
-            if e.x.name == "base64" {
+            if std_sel == "base64" {
                 if e.name == "StdEncoding" {
                     var bv Ref[GnoVal] = make_val(6, "base64.Encoding")
                     bv.ival = 0
@@ -5585,13 +5601,13 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
                     return bv
                 }
             }
-            if e.x.name == "utf8" {
+            if std_sel == "utf8" {
                 if e.name == "RuneError" { return val_int(65533, "int32") }
                 if e.name == "RuneSelf" { return val_int(128, "int") }
                 if e.name == "UTFMax" { return val_int(4, "int") }
             }
             var fv Ref[GnoVal] = make_val(9, "stdlib:" + e.name)
-            fv.pkg_name = e.x.name
+            fv.pkg_name = std_sel
             fv.fn_id = m.next_fn_id
             m.next_fn_id = m.next_fn_id + 1
             fv.maker_pkg = m.cur_pkg
@@ -7439,10 +7455,14 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
         }
     }
 
-    // Stdlib package call: fmt, ufmt, chain, runtime, testing, strings, strconv, errors, sort, math, bytes, bufio
+    // Stdlib package call: resolve renamed imports and avoid shadowing local variables
     if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 {
         alias := e.x.x.name
-        if alias == "fmt" || alias == "ufmt" || alias == "chain" || alias == "runtime" || alias == "unsafe" || alias == "testing" || alias == "banker" || alias == "strings" || alias == "strconv" || alias == "errors" || alias == "sort" || alias == "math" || alias == "bytes" || alias == "bufio" || alias == "io" || alias == "overflow" || alias == "time" || alias == "hex" || alias == "utf8" || alias == "binary" || alias == "base64" || alias == "sha256" || alias == "keccak256" || alias == "modexp" || alias == "bech32" || alias == "url" || alias == "regexp" || alias == "params" || alias == "markdown" || alias == "html" || alias == "json" || alias == "path" {
+        var std_canon str = ""
+        if env_lookup(m, env_id, alias) < 0 {
+            std_canon = stdlib_canon_alias(pkg, alias)
+        }
+        if len(std_canon) > 0 {
             var args []Ref[GnoVal] = make([]Ref[GnoVal], 0)
             var i i64 = 0
             for i < len(e.args) {
@@ -7484,7 +7504,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
             if m.oog == 1 || m.panicking == 1 {
                 return val_nil()
             }
-            res, handled := eval_pkg_stdlib_call(mut m, alias, e.x.name, args)
+            res, handled := eval_pkg_stdlib_call(mut m, std_canon, e.x.name, args)
             if handled == 1 {
                 return res
             }
@@ -9513,7 +9533,6 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
                 map_set(mut pkg.methods, rname + "." + fn.name, fn)
             } else if fn.name == "init" {
                 push(mut init_fns, fn)
-                map_set(mut pkg.funcs, fn.name, fn)
             } else {
                 if len(files) > 1 && fn.name != "_" {
                     if map_has(seen_prev_decls, fn.name) == 1 {

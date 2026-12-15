@@ -456,6 +456,12 @@ func bc_snap_copy_memo(mut m Ref[GnoMachine], v Ref[GnoVal], mut cmap Map[i64, i
             push(mut c.field_names, fnm)
             fc := map_get(v.field_cells, fnm)
             map_set(mut c.field_cells, fnm, bc_snap_clone_cell(mut m, fc, mut cmap, depth + 1))
+            if map_has(v.field_tags, fnm) == 1 {
+                map_set(mut c.field_tags, fnm, map_get(v.field_tags, fnm))
+            }
+            if map_has(v.field_embedded, fnm) == 1 {
+                map_set(mut c.field_embedded, fnm, map_get(v.field_embedded, fnm))
+            }
             i++
         }
         return c

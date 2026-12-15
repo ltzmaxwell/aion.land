@@ -1,5 +1,5 @@
 FROM golang:1.23-bookworm AS builder
-RUN apt-get update && apt-get install -y --no-install-recommends clang make git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends clang make git ca-certificates z3 python3 curl && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 https://github.com/ltzmaxwell/aion.git /aion && make -C /aion aionc
 WORKDIR /aion.land
 COPY . .

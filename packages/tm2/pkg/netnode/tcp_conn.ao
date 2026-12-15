@@ -191,6 +191,59 @@ func tcp_secret_write(fd i64, mut sc Ref[SecretConnection], data []u8) str {
     return ""
 }
 
+// Stateful lossless MConnection stream reader preserving partial 1044B STS frames,
+// coalesced decrypted bytes, and per-channel reassembly buffers across non-blocking timeouts.
+type MConnStreamState struct {
+    raw_buf []u8
+    rx_buf  []u8
+    ch_bufs Map[i64, []u8]
+}
+
+func new_mconn_stream_state() Ref[MConnStreamState] {
+    return new(MConnStreamState{
+        raw_buf: make([]u8, 0),
+        rx_buf: make([]u8, 0),
+        ch_bufs: make(Map[i64, []u8]),
+    })
+}
+
+// Reads one decrypted chunk (<= 1024B) preserving partial STS frame bytes in `raw_buf` on timeout.
+func tcp_secret_read_chunk_buffered(fd i64, mut sc Ref[SecretConnection], mut raw_buf []u8) ([]u8, str) {
+    if fd < 0 {
+        return make([]u8, 0), "invalid socket fd"
+    }
+    want := p2p.SECRET_MAX_WIRE_FRAME
+    for len(raw_buf) < want {
+        rem := want - len(raw_buf)
+        chunk_s := tcp_read(fd, rem)
+        chunk := str_to_bytes(chunk_s)
+        if len(chunk) == 0 {
+            return make([]u8, 0), "tcp eof or timeout"
+        }
+        var i i64 = 0
+        for i < len(chunk) {
+            push(mut raw_buf, chunk[i])
+            i++
+        }
+    }
+    var sealed []u8 = make([]u8, want)
+    var i i64 = 0
+    for i < want {
+        sealed[i] = raw_buf[i]
+        i++
+    }
+    rem_n := len(raw_buf) - want
+    var rest []u8 = make([]u8, rem_n)
+    i = 0
+    for i < rem_n {
+        rest[i] = raw_buf[want + i]
+        i++
+    }
+    raw_buf = rest
+    plain, oerr := p2p.secret_open_chunk(mut sc, sealed)
+    return plain, oerr
+}
+
 // Reads one decrypted chunk (<= 1024B) from an established TCP SecretConnection (1044-byte frame).
 func tcp_secret_read_chunk(fd i64, mut sc Ref[SecretConnection]) ([]u8, str) {
     sealed, rerr := tcp_read_exact(fd, p2p.SECRET_MAX_WIRE_FRAME)
@@ -336,12 +389,127 @@ func tcp_mconn_read_raw_packet(fd i64, mut sc Ref[SecretConnection], mut rx_buf 
     return pkt, ""
 }
 
+func tcp_mconn_read_raw_packet_stateful(fd i64, mut sc Ref[SecretConnection], mut st Ref[MConnStreamState]) ([]u8, str) {
+    var pkt_len i64 = 0
+    var hdr_n i64 = 0
+    var rx_buf []u8 = st.rx_buf
+    var raw_buf []u8 = st.raw_buf
+    for true {
+        if len(rx_buf) > 0 {
+            u, n, err := amino.decode_uvarint_at(rx_buf, 0)
+            if err == "" {
+                pkt_len = i64(u)
+                hdr_n = n
+                break
+            }
+            if len(rx_buf) >= 10 {
+                st.rx_buf = rx_buf
+                st.raw_buf = raw_buf
+                return make([]u8, 0), "invalid MConnection packet length prefix: " + err
+            }
+        }
+        plain, rerr := tcp_secret_read_chunk_buffered(fd, mut sc, mut raw_buf)
+        if rerr != "" {
+            st.rx_buf = rx_buf
+            st.raw_buf = raw_buf
+            return make([]u8, 0), rerr
+        }
+        var i i64 = 0
+        for i < len(plain) {
+            push(mut rx_buf, plain[i])
+            i++
+        }
+    }
+    if pkt_len < 0 || pkt_len > MAX_P2P_MSG_BYTES {
+        st.rx_buf = rx_buf
+        st.raw_buf = raw_buf
+        return make([]u8, 0), "MConnection packet exceeds max limit"
+    }
+    total := hdr_n + pkt_len
+    for len(rx_buf) < total {
+        plain, rerr := tcp_secret_read_chunk_buffered(fd, mut sc, mut raw_buf)
+        if rerr != "" {
+            st.rx_buf = rx_buf
+            st.raw_buf = raw_buf
+            return make([]u8, 0), rerr
+        }
+        var i i64 = 0
+        for i < len(plain) {
+            push(mut rx_buf, plain[i])
+            i++
+        }
+    }
+    var pkt []u8 = make([]u8, total)
+    var i i64 = 0
+    for i < total {
+        pkt[i] = rx_buf[i]
+        i++
+    }
+    rem := len(rx_buf) - total
+    var rest []u8 = make([]u8, rem)
+    i = 0
+    for i < rem {
+        rest[i] = rx_buf[total + i]
+        i++
+    }
+    st.rx_buf = rest
+    st.raw_buf = raw_buf
+    return pkt, ""
+}
+
+// Lossless per-channel MConnection packet receiver: preserves partial STS frames, coalesced packets,
+// and interleaved per-channel chunks across poll timeouts, while rejecting 0-byte non-EOF DoS chunks.
+func tcp_mconn_recv_packet_stateful(fd i64, mut sc Ref[SecretConnection], mut st Ref[MConnStreamState]) (i64, u8, []u8, str) {
+    var steps i64 = 0
+    for steps < 64 {
+        steps++
+        pkt, rerr := tcp_mconn_read_raw_packet_stateful(fd, mut sc, mut st)
+        if rerr != "" {
+            return 0, 0, make([]u8, 0), rerr
+        }
+        kind, pm, _, derr := p2p.decode_mconn_packet_at(pkt, 0)
+        if derr != "" {
+            return 0, 0, make([]u8, 0), derr
+        }
+        if kind == p2p.PACKET_KIND_PING || kind == p2p.PACKET_KIND_PONG {
+            return kind, 0, make([]u8, 0), ""
+        }
+        if !pm.eof && len(pm.bytes) == 0 {
+            return 0, 0, make([]u8, 0), "invalid empty non-eof MConnection chunk"
+        }
+        ch_key := i64(pm.channel_id)
+        var acc []u8 = make([]u8, 0)
+        if map_has(st.ch_bufs, ch_key) == 1 {
+            acc = map_get(st.ch_bufs, ch_key)
+        } else if len(map_keys(st.ch_bufs)) >= 16 {
+            return 0, 0, make([]u8, 0), "too many active MConnection channels"
+        }
+        if len(acc) + len(pm.bytes) > MAX_P2P_MSG_BYTES {
+            map_del(mut st.ch_bufs, ch_key)
+            return 0, 0, make([]u8, 0), "incoming P2P message exceeds 4 MiB limit"
+        }
+        var i i64 = 0
+        for i < len(pm.bytes) {
+            push(mut acc, pm.bytes[i])
+            i++
+        }
+        if pm.eof {
+            map_del(mut st.ch_bufs, ch_key)
+            return p2p.PACKET_KIND_MSG, pm.channel_id, acc, ""
+        }
+        map_set(mut st.ch_bufs, ch_key, acc)
+    }
+    return 0, 0, make([]u8, 0), "tcp eof or timeout"
+}
+
 // Reads and reassembles one complete upstream Go MConnection message (or Ping/Pong) from a live TCP SecretConnection.
 func tcp_mconn_recv_packet_stream(fd i64, mut sc Ref[SecretConnection], mut rx_buf []u8) (i64, u8, []u8, str) {
     var acc []u8 = make([]u8, 0)
     var cur_ch u8 = 0
     var has_ch bool = false
-    for true {
+    var ctrl_cnt i64 = 0
+    var chunk_cnt i64 = 0
+    for chunk_cnt < 4096 {
         pkt, rerr := tcp_mconn_read_raw_packet(fd, mut sc, mut rx_buf)
         if rerr != "" {
             return 0, 0, make([]u8, 0), rerr
@@ -354,11 +522,20 @@ func tcp_mconn_recv_packet_stream(fd i64, mut sc Ref[SecretConnection], mut rx_b
             if !has_ch {
                 return kind, 0, make([]u8, 0), ""
             }
+            ctrl_cnt++
+            if ctrl_cnt > 16 {
+                return 0, 0, make([]u8, 0), "too many control packets mid-message"
+            }
             continue
+        }
+        if !pm.eof && len(pm.bytes) == 0 {
+            return 0, 0, make([]u8, 0), "invalid empty non-eof MConnection chunk"
         }
         if !has_ch {
             cur_ch = pm.channel_id
             has_ch = true
+        } else if pm.channel_id != cur_ch {
+            return 0, 0, make([]u8, 0), "interleaved MConnection channel mid-message"
         }
         if len(acc) + len(pm.bytes) > MAX_P2P_MSG_BYTES {
             return 0, 0, make([]u8, 0), "incoming P2P message exceeds 4 MiB limit"
@@ -368,11 +545,12 @@ func tcp_mconn_recv_packet_stream(fd i64, mut sc Ref[SecretConnection], mut rx_b
             push(mut acc, pm.bytes[i])
             i++
         }
+        chunk_cnt++
         if pm.eof {
             return p2p.PACKET_KIND_MSG, cur_ch, acc, ""
         }
     }
-    return 0, 0, make([]u8, 0), "unreachable"
+    return 0, 0, make([]u8, 0), "MConnection chunk count exceeded"
 }
 
 // Single-shot wrapper for callers without a persistent rx_buf.
@@ -383,7 +561,8 @@ func tcp_mconn_recv_packet(fd i64, mut sc Ref[SecretConnection]) (i64, u8, []u8,
 
 // Convenience wrapper that skips Ping/Pong control packets and returns the next channel message.
 func tcp_mconn_recv_msg(fd i64, mut sc Ref[SecretConnection]) (u8, []u8, str) {
-    for true {
+    var ctrl i64 = 0
+    for ctrl < 16 {
         kind, ch_id, msg, err := tcp_mconn_recv_packet(fd, mut sc)
         if err != "" {
             return 0, make([]u8, 0), err
@@ -391,8 +570,9 @@ func tcp_mconn_recv_msg(fd i64, mut sc Ref[SecretConnection]) (u8, []u8, str) {
         if kind == p2p.PACKET_KIND_MSG {
             return ch_id, msg, ""
         }
+        ctrl++
     }
-    return 0, make([]u8, 0), "unreachable"
+    return 0, make([]u8, 0), "too many MConnection control packets"
 }
 
 // =========================================================================

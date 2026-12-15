@@ -229,12 +229,45 @@ type MsgRejectPackage struct {
     reason   str
 }
 
+func str_lex_gt(a str, b str) bool {
+    na := len(a)
+    nb := len(b)
+    var n i64 = na
+    if nb < n { n = nb }
+    var i i64 = 0
+    for i < n {
+        ca := str_byte(a, i)
+        cb := str_byte(b, i)
+        if ca > cb { return true }
+        if ca < cb { return false }
+        i++
+    }
+    return na > nb
+}
+
 // Computes deterministic SHA-256 hash over sorted MemPackage files (mirrors pkghash.go).
 func mem_package_hash(mp MemPackage) str {
+    var sorted []MemFile = make([]MemFile, 0)
+    var si i64 = 0
+    for si < len(mp.files) {
+        push(mut sorted, mp.files[si])
+        si++
+    }
+    var i i64 = 1
+    for i < len(sorted) {
+        cur := sorted[i]
+        var j i64 = i - 1
+        for j >= 0 && str_lex_gt(sorted[j].name, cur.name) {
+            sorted[j + 1] = sorted[j]
+            j--
+        }
+        sorted[j + 1] = cur
+        i++
+    }
     var acc str = mp.path + "\n" + mp.name + "\n"
-    var i i64 = 0
-    for i < len(mp.files) {
-        f := mp.files[i]
+    i = 0
+    for i < len(sorted) {
+        f := sorted[i]
         acc = acc + f.name + "\n" + i64_to_str(len(f.body)) + "\n" + f.body + "\n"
         i++
     }
@@ -381,6 +414,18 @@ func msg_run_validate(m VMMsgRun) str {
     }
     if m.pkg.name != "main" {
         return "MsgRun package name must be main"
+    }
+    if len(m.send) > 0 {
+        serr := std.coins_validate(m.send)
+        if serr != "" {
+            return "invalid send coins: " + serr
+        }
+    }
+    if len(m.max_deposit) > 0 {
+        derr := std.coins_validate(m.max_deposit)
+        if derr != "" {
+            return "invalid max_deposit coins: " + derr
+        }
     }
     return ""
 }

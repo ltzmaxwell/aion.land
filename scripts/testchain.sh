@@ -72,6 +72,7 @@ kill_one_val() {
 
 cmd_down() {
     echo "Stopping 4-node Aion.land testchain..."
+    local pids=()
     if [ -d "$PID_DIR" ]; then
         for pf in "$PID_DIR"/*.pid; do
             [ -f "$pf" ] || continue
@@ -79,6 +80,7 @@ cmd_down() {
             name="$(basename "$pf" .pid)"
             if kill -0 "$pid" 2>/dev/null; then
                 kill "$pid" 2>/dev/null || true
+                pids+=("$pid")
                 echo "  stopped $name (pid $pid)"
             fi
             rm -f "$pf"
@@ -89,7 +91,20 @@ cmd_down() {
     done
     curl -s --max-time 1 "http://127.0.0.1:${GNOWEB_PORT}/__shutdown" >/dev/null 2>&1 || true
     curl -s --max-time 1 "http://127.0.0.1:8899/__shutdown" >/dev/null 2>&1 || true
-    sleep 0.3
+    # Wait up to 3s for graceful exit, then escalate to SIGKILL
+    for _ in $(seq 1 15); do
+        local alive=0
+        for pid in "${pids[@]:-}"; do
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then alive=1; fi
+        done
+        [ "$alive" -eq 0 ] && break
+        sleep 0.2
+    done
+    for pid in "${pids[@]:-}"; do
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    done
     echo "Testchain stopped."
 }
 
@@ -110,17 +125,23 @@ cmd_up() {
     done
 
     echo -n "Waiting for 4 validators to boot..."
-    for _ in $(seq 1 50); do
+    local vals_ready=0
+    for _ in $(seq 1 60); do
         ok=0
         for rp in "${RPC_PORTS[@]}"; do
             if curl -sf --max-time 1 "http://127.0.0.1:${rp}/health" >/dev/null 2>&1; then
                 ok=$((ok + 1))
             fi
         done
-        if [ "$ok" -eq 4 ]; then break; fi
+        if [ "$ok" -eq 4 ]; then vals_ready=1; break; fi
         sleep 0.25
         echo -n "."
     done
+    if [ "$vals_ready" -ne 1 ]; then
+        echo " TIMEOUT!" >&2
+        for i in 0 1 2 3; do echo "--- val${i}.log ---" >&2; tail -n 20 "$LOG_DIR/val${i}.log" >&2 || true; done
+        exit 1
+    fi
     echo " ready!"
 
     nohup ./bin/gnoweb \
@@ -150,12 +171,18 @@ cmd_up() {
     fi
 
     echo -n "Waiting for first 4-validator BFT2 block..."
-    for _ in $(seq 1 40); do
+    local blk_ready=0
+    for _ in $(seq 1 60); do
         h="$(get_height 26657)"
-        if [ -n "$h" ] && [ "$h" -ge 1 ]; then break; fi
+        if [ -n "$h" ] && [ "$h" -ge 1 ]; then blk_ready=1; break; fi
         sleep 0.3
         echo -n "."
     done
+    if [ "$blk_ready" -ne 1 ]; then
+        echo " TIMEOUT!" >&2
+        for i in 0 1 2 3; do echo "--- val${i}.log ---" >&2; tail -n 20 "$LOG_DIR/val${i}.log" >&2 || true; done
+        exit 1
+    fi
     echo " committed!"
     echo ""
     cmd_status
@@ -201,9 +228,15 @@ print_cheatsheet() {
     echo "  bob     secret=aion-dev-bob      addr=$BOB_ADDR"
     echo ""
     echo "=== Quick Commands ==="
-    echo "  open http://127.0.0.1:${GNOWEB_PORT}/explorer      # Live 4-Node Explorer + Faucet"
-    echo "  open http://127.0.0.1:${GNOWEB_PORT}/playground    # Live Gno Playground + gnoprove Verifier"
-    echo "  open http://127.0.0.1:${GNOWEB_PORT}/r/demo/vault  # Formally Verified Vault Realm"
+    if [ "$(uname -s)" = "Darwin" ]; then
+        echo "  open http://127.0.0.1:${GNOWEB_PORT}/explorer      # Live 4-Node Explorer + Faucet"
+        echo "  open http://127.0.0.1:${GNOWEB_PORT}/playground    # Live Gno Playground + gnoprove Verifier"
+        echo "  open http://127.0.0.1:${GNOWEB_PORT}/r/demo/vault  # Formally Verified Vault Realm"
+    else
+        echo "  Explorer URL:   http://127.0.0.1:${GNOWEB_PORT}/explorer"
+        echo "  Playground URL: http://127.0.0.1:${GNOWEB_PORT}/playground"
+        echo "  Vault URL:      http://127.0.0.1:${GNOWEB_PORT}/r/demo/vault"
+    fi
     echo "  bash scripts/testchain.sh demo                     # Full Realms + gnoprove Reject/Accept Demo"
     echo "  bash scripts/testchain.sh chaos                    # Live Proposer-Kill Failover + Fast-Sync Chaos Test"
     echo "  bash scripts/testchain.sh bench                    # Live 4-Node TPS & Latency Benchmark"
@@ -234,60 +267,72 @@ func UnsafeWithdraw(bal int, amt int) int {
 	return bal - amt
 }
 EOF
+    wait_next_block() {
+        local h0
+        h0="$(get_height 26657)"
+        for _ in $(seq 1 60); do
+            local hc
+            hc="$(get_height 26657)"
+            if [ -n "$hc" ] && [ "$hc" -gt "${h0:-0}" ]; then return 0; fi
+            sleep 0.15
+        done
+        echo "FAIL: timed out waiting for next block after height ${h0:-0}" >&2
+        return 1
+    }
+
     echo "  Verifying buggy contract via POST /vm/verify:"
-    echo "    $(curl -sf -X POST "http://127.0.0.1:26657/vm/verify" --data-binary @"$BUGGY_GNO")"
+    VERIFY_BUGGY="$(curl -sf -X POST "http://127.0.0.1:26657/vm/verify" --data-binary @"$BUGGY_GNO")"
+    echo "    $VERIFY_BUGGY"
+    echo "$VERIFY_BUGGY" | grep -q '"status":"failed"' || { echo "FAIL: /vm/verify did not reject buggy_vault.gno!" >&2; exit 1; }
     echo "  Attempting MsgAddPackage of buggy contract (MUST fail in DeliverTx!):"
     BUGGY_RES="$(./bin/gnokey maketx addpkg --remote 127.0.0.1:26657 --broadcast aion-dev-charlie "$CHAIN_ID" gno.land/r/demo/buggy "$BUGGY_GNO")"
     echo "    broadcast: $BUGGY_RES"
     BUGGY_HASH="$(echo "$BUGGY_RES" | sed -n 's/.*"hash":"\([^"]*\)".*/\1/p')"
-    sleep 1.8
-    echo "    deliver_tx: $(curl -sf "http://127.0.0.1:26657/tx?hash=${BUGGY_HASH}")"
+    wait_next_block
+    wait_next_block
+    BUGGY_DELIVER="$(curl -sf "http://127.0.0.1:26657/tx?hash=${BUGGY_HASH}")"
+    echo "    deliver_tx: $BUGGY_DELIVER"
+    if echo "$BUGGY_DELIVER" | grep -q '"code":0'; then
+        echo "FAIL: buggy_vault.gno unexpectedly passed DeliverTx!" >&2
+        exit 1
+    fi
 
     echo ""
     echo "=== 3. Live Cross-Validator Txs: GRC20 Transfer + Vault Deposit + GovDAO + Interactive gnoweb POST ==="
-    wait_next_block() {
-        local h0
-        h0="$(get_height 26657)"
-        for _ in $(seq 1 40); do
-            local hc
-            hc="$(get_height 26657)"
-            if [ -n "$hc" ] && [ "$hc" -gt "$h0" ]; then break; fi
-            sleep 0.15
-        done
-    }
     ./bin/gnokey maketx call --remote 127.0.0.1:26657 --broadcast aion-dev-alice   "$CHAIN_ID" gno.land/r/demo/grc20 Transfer "alice,bob,50000"
     ./bin/gnokey maketx call --remote 127.0.0.1:26657 --broadcast aion-dev-charlie "$CHAIN_ID" gno.land/r/demo/vault Deposit "250"
     ./bin/gnokey maketx call --remote 127.0.0.1:26657 --broadcast aion-dev-bob     "$CHAIN_ID" gno.land/r/gov/dao Propose "2,Enable_FastSync_V2"
     echo "  Triggering interactive gnoweb POST /action/call (boards.Post):"
-    curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/action/call" \
-        -d "signer=faucet&pkg_path=gno.land/r/demo/boards&func_name=Post&args=gnoweb,Sent_from_Interactive_Browser_Form" \
-        | grep -o "Tx Broadcasted:[^<]*" || true
+    CALL_HTML="$(curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/action/call" \
+        -d "signer=faucet&pkg_path=gno.land/r/demo/boards&func_name=Post&args=gnoweb,Sent_from_Interactive_Browser_Form")"
+    echo "$CALL_HTML" | grep -o "Tx Broadcasted:[^<]*" || { echo "FAIL: gnoweb /action/call did not broadcast tx!" >&2; exit 1; }
     wait_next_block
     wait_next_block
 
     echo ""
     echo "=== 4. Track 2 Interactive gnoweb (Faucet + Playground Verify/Deploy) & Track 4 Base64 JSON-RPC 2.0 ==="
     echo "  gnoweb POST /action/faucet -> bob:"
-    curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/action/faucet" -d "to=${BOB_ADDR}" | grep -o "Faucet Result[^<]*" || true
+    FAUCET_HTML="$(curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/action/faucet" -d "to=${BOB_ADDR}")"
+    echo "$FAUCET_HTML" | grep -o "Faucet Result[^<]*" || { echo "FAIL: gnoweb /action/faucet failed!" >&2; exit 1; }
     wait_next_block
     echo "  gnoweb POST /playground/verify (valid proven contract):"
-    curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/playground/verify" \
+    PVER_HTML="$(curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/playground/verify" \
         --data-urlencode "pkg_path=gno.land/r/demo/play_demo" \
         --data-urlencode "code=package play_demo
 // @requires x >= 0
 // @ensures result == x + 1
 func Next(x int) int { return x + 1 }
-func Render(p string) string { return \"# Deployed from Playground!\" }" \
-        | grep -o "gnoprove result (proven)[^<]*" || true
+func Render(p string) string { return \"# Deployed from Playground!\" }")"
+    echo "$PVER_HTML" | grep -o "gnoprove result (proven)[^<]*" || { echo "FAIL: gnoweb /playground/verify did not return proven!" >&2; exit 1; }
     echo "  gnoweb POST /playground/deploy (live MsgAddPackage from Playground):"
-    curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/playground/deploy" \
+    PDEP_HTML="$(curl -sf -X POST "http://127.0.0.1:${GNOWEB_PORT}/playground/deploy" \
         --data-urlencode "pkg_path=gno.land/r/demo/play_demo" \
         --data-urlencode "code=package play_demo
 // @requires x >= 0
 // @ensures result == x + 1
 func Next(x int) int { return x + 1 }
-func Render(p string) string { return \"# Deployed from Playground!\" }" \
-        | grep -o "Deploy Broadcasted:[^<]*" || true
+func Render(p string) string { return \"# Deployed from Playground!\" }")"
+    echo "$PDEP_HTML" | grep -o "Deploy Broadcasted:[^<]*" || { echo "FAIL: gnoweb /playground/deploy failed!" >&2; exit 1; }
     wait_next_block
     wait_next_block
     echo "  Track 4 Tendermint JSON-RPC 2.0 POST / with BASE64-encoded tx:"

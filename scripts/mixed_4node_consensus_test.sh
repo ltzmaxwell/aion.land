@@ -97,12 +97,22 @@ init_go_node() {
         -log-level error \
         >"$d/init.log" 2>&1 &
     local pid=$!
-    for _ in $(seq 1 50); do
-        [[ -f "$d/genesis.json" && -f "$d/secrets/priv_validator_key.json" && -f "$d/secrets/node_key.json" ]] && break
+    local init_ok=0
+    for _ in $(seq 1 150); do
+        if python3 -c 'import json,sys; json.load(open(sys.argv[1])); json.load(open(sys.argv[2])); json.load(open(sys.argv[3]))' \
+            "$d/genesis.json" "$d/secrets/priv_validator_key.json" "$d/secrets/node_key.json" 2>/dev/null; then
+            init_ok=1
+            break
+        fi
         sleep 0.1
     done
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+    if [[ "$init_ok" -ne 1 ]]; then
+        echo "ERROR: upstream gnoland lazy init failed in $d within 15s" >&2
+        cat "$d/init.log" >&2 || true
+        exit 1
+    fi
     rm -rf "$d/db" "$d/wal"
 }
 
@@ -220,6 +230,7 @@ done
     --rpc-port "$AO2_RPC" \
     --data-dir "$AO2_DATA" \
     --moniker "aion-val2" \
+    --allow-foreign-app-hash \
     >"$TMP_DIR/ao2.log" 2>&1 &
 AO2_PID=$!
 
@@ -231,6 +242,7 @@ AO2_PID=$!
     --rpc-port "$AO3_RPC" \
     --data-dir "$AO3_DATA" \
     --moniker "aion-val3" \
+    --allow-foreign-app-hash \
     >"$TMP_DIR/ao3.log" 2>&1 &
 AO3_PID=$!
 
@@ -359,6 +371,7 @@ echo "[6/6] Restarting Pure-Aion val2 & val3 -> verifying 4/4 resumption & block
     --rpc-port "$AO2_RPC" \
     --data-dir "$AO2_DATA" \
     --moniker "aion-val2" \
+    --allow-foreign-app-hash \
     >>"$TMP_DIR/ao2.log" 2>&1 &
 AO2_PID=$!
 
@@ -370,6 +383,7 @@ AO2_PID=$!
     --rpc-port "$AO3_RPC" \
     --data-dir "$AO3_DATA" \
     --moniker "aion-val3" \
+    --allow-foreign-app-hash \
     >>"$TMP_DIR/ao3.log" 2>&1 &
 AO3_PID=$!
 

@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 TM2D="$ROOT/bin/tm2d"
-CLUSTER_DIR="/tmp/tm2_live_cluster"
+CLUSTER_DIR="$(mktemp -d /tmp/tm2_live_cluster.XXXXXX)"
 PIDS=()
 
 cleanup() {
@@ -20,6 +20,7 @@ cleanup() {
             kill -9 "$pid" 2>/dev/null || true
         fi
     done
+    rm -rf "$CLUSTER_DIR"
 }
 trap cleanup EXIT
 
@@ -28,21 +29,32 @@ if [ ! -x "$TM2D" ]; then
     exit 1
 fi
 
+GO_BIN="$(command -v go || true)"
+if [ -z "$GO_BIN" ] && [ -x "/usr/local/go/bin/go" ]; then GO_BIN="/usr/local/go/bin/go"; fi
+if [ -z "$GO_BIN" ] && [ -x "/opt/homebrew/bin/go" ]; then GO_BIN="/opt/homebrew/bin/go"; fi
+UPSTREAM_GNO=""
+for cand in "${GNOROOT_DIR:-}" "$ROOT/../upstream_gno" "$ROOT/../aion/.upstream_gno" "$ROOT/.upstream_gno"; do
+    if [ -n "$cand" ] && [ -f "$cand/go.mod" ] && [ -d "$cand/tm2" ]; then
+        UPSTREAM_GNO="$(cd "$cand" && pwd)"
+        break
+    fi
+done
+GO_INTEROP_RAN=0
+
 echo "========================================================================="
-echo " [1/5] LIVE Aion bin/tm2d <-> Upstream Go TM2 SecretConnection TCP Interop"
+echo " [1/7] LIVE Aion bin/tm2d <-> Upstream Go TM2 SecretConnection TCP Interop"
 echo "========================================================================="
-GO_BIN="/usr/local/go/bin/go"
-if [ -x "$GO_BIN" ] && [ -d ".upstream_gno/tm2" ]; then
+if [ -n "$GO_BIN" ] && [ -n "$UPSTREAM_GNO" ]; then
     SEED="0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
-    "$TM2D" sts-interop-server 27998 "$SEED" > /tmp/tm2_sts_interop.log 2>&1 &
+    "$TM2D" sts-interop-server 27998 "$SEED" > "$CLUSTER_DIR/tm2_sts_interop.log" 2>&1 &
     STS_PID=$!
     PIDS+=("$STS_PID")
     for _ in $(seq 1 50); do
-        grep -q "STS_READY" /tmp/tm2_sts_interop.log 2>/dev/null && break
+        grep -q "STS_READY" "$CLUSTER_DIR/tm2_sts_interop.log" 2>/dev/null && break
         sleep 0.1
     done
 
-    cat > /tmp/tm2_go_sts_client.go <<'EOF'
+    cat > "$CLUSTER_DIR/tm2_go_sts_client.go" <<'EOF'
 package main
 
 import (
@@ -90,19 +102,19 @@ func main() {
 	fmt.Printf("  OK: Go<->Aion X25519+ChaCha20-Poly1305 STS verified (aion_pub=%s)\n", hex.EncodeToString(sc.RemotePubKey().Bytes()))
 }
 EOF
-    (cd .upstream_gno/tm2 && "$GO_BIN" run /tmp/tm2_go_sts_client.go)
+    (cd "$UPSTREAM_GNO" && "$GO_BIN" run "$CLUSTER_DIR/tm2_go_sts_client.go")
     wait "$STS_PID"
 
     echo "--- [1b] LIVE 4-Layer Go <-> Aion SecretConnection + NodeInfo + MConnection + Consensus NewRoundStep ---"
-    "$TM2D" mconn-interop-server 27997 "$SEED" > /tmp/tm2_mconn_interop.log 2>&1 &
+    "$TM2D" mconn-interop-server 27997 "$SEED" > "$CLUSTER_DIR/tm2_mconn_interop.log" 2>&1 &
     MC_PID=$!
     PIDS+=("$MC_PID")
     for _ in $(seq 1 50); do
-        grep -q "MCONN_READY" /tmp/tm2_mconn_interop.log 2>/dev/null && break
+        grep -q "MCONN_READY" "$CLUSTER_DIR/tm2_mconn_interop.log" 2>/dev/null && break
         sleep 0.1
     done
 
-    cat > /tmp/tm2_go_mconn_client.go <<'EOF'
+    cat > "$CLUSTER_DIR/tm2_go_mconn_client.go" <<'EOF'
 package main
 
 import (
@@ -207,15 +219,20 @@ func main() {
 	}
 }
 EOF
-    (cd .upstream_gno/tm2 && "$GO_BIN" run /tmp/tm2_go_mconn_client.go)
+    (cd "$UPSTREAM_GNO" && "$GO_BIN" run "$CLUSTER_DIR/tm2_go_mconn_client.go")
     wait "$MC_PID"
-    cat /tmp/tm2_mconn_interop.log
+    cat "$CLUSTER_DIR/tm2_mconn_interop.log"
+    GO_INTEROP_RAN=1
 else
-    echo "  SKIP: Go binary or .upstream_gno/tm2 not found"
+    if [ "${REQUIRE_GO_INTEROP:-0}" = "1" ]; then
+        echo "FAIL: REQUIRE_GO_INTEROP=1 but Go ($GO_BIN) or upstream_gno ($UPSTREAM_GNO) not found!" >&2
+        exit 1
+    fi
+    echo "  SKIP: Go binary or upstream gnolang/gno checkout not found (set GNOROOT_DIR to enable)"
 fi
 
 echo "========================================================================="
-echo " [2/5] Booting 4 Separate OS tm2d Validator Processes over Loopback TCP"
+echo " [2/7] Booting 4 Separate OS tm2d Validator Processes over Loopback TCP"
 echo "========================================================================="
 rm -rf "$CLUSTER_DIR"
 INIT_OUT="$("$TM2D" init-cluster "$CLUSTER_DIR" gnoland-live 4)"
@@ -272,7 +289,7 @@ echo "  val0 /net_info: $(curl -sf http://127.0.0.1:27666/net_info)"
 echo "  val0 /status:   $(curl -sf http://127.0.0.1:27666/status)"
 
 echo "========================================================================="
-echo " [3/5] Submitting Real Ed25519 Signed Bank MsgSend Txs via HTTP JSON-RPC"
+echo " [3/7] Submitting Real Ed25519 Signed Bank MsgSend Txs via HTTP JSON-RPC"
 echo "========================================================================="
 TX1_RESP="$("$TM2D" tx-send --rpc-host 127.0.0.1 --rpc-port 27666 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 0 --to "$BOB_ADDR" --amount 250000ugnot --fee 1000ugnot --memo "live-tx1" --mode commit)"
 echo "  TX1 commit resp: $(echo "$TX1_RESP" | tail -n 1)"
@@ -291,7 +308,7 @@ echo "$QA_RESP" | grep -q '"proof_ok":true' || { echo "FAIL: Alice IAVL proof fa
 echo "$QB_RESP" | grep -q '"proof_ok":true' || { echo "FAIL: Bob IAVL proof failed" >&2; exit 1; }
 
 echo "========================================================================="
-echo " [3b/5] Deploying & Executing Real GnoVM Realm (gno.land/r/demo/counter)"
+echo " [3b/7] Deploying & Executing Real GnoVM Realm (gno.land/r/demo/counter)"
 echo "========================================================================="
 cat > "$CLUSTER_DIR/counter.gno" <<'EOF'
 package counter
@@ -331,7 +348,7 @@ echo "$QV_RESP" | grep -q '"value_hex":"3432"' || { echo "FAIL: expected Get()==
 echo "$QR_RESP" | grep -q '"proof_ok":true' || { echo "FAIL: vm/root IAVL proof failed" >&2; exit 1; }
 
 echo "========================================================================="
-echo " [4/5] LIVE kill -9 Crash Test (val3) -> 3/4 Quorum Round-Change -> Reboot"
+echo " [4/7] LIVE kill -9 Crash Test (val3) -> 3/4 Quorum Round-Change -> Reboot"
 echo "========================================================================="
 H_BEFORE="$(get_height 27666)"
 echo "  Killing val3 (pid=$VAL3_PID) at height $H_BEFORE..."
@@ -350,7 +367,7 @@ wait_height 27669 "$TARGET_OFFLINE"
 echo "  OK: restarted val3 replayed disk + fast-synced to height $(get_height 27669)!"
 
 echo "========================================================================="
-echo " [5/5] Booting 5th Fresh Full Node (sync0) -> Fast-Sync & AppHash Convergence"
+echo " [5/7] Booting 5th Fresh Full Node (sync0) -> Fast-Sync & AppHash Convergence"
 echo "========================================================================="
 "$TM2D" start --home "$CLUSTER_DIR/sync0" --moniker sync0 --p2p-port 27660 --rpc-port 27670 --peers "127.0.0.1:27656,127.0.0.1:27657" > "$CLUSTER_DIR/sync0.log" 2>&1 &
 SYNC0_PID=$!; PIDS+=("$SYNC0_PID")
@@ -388,15 +405,15 @@ echo "$QV3_RESP" | grep -q '"value_hex":"3432"' || { echo "FAIL: restarted val3 
 echo "$QSV_RESP" | grep -q '"value_hex":"3432"' || { echo "FAIL: fast-synced sync0 GnoVM Get()!=42" >&2; exit 1; }
 
 TX3_H="$(echo "$TX3_RESP" | tail -n 1 | python3 -c "import sys,json; print(json.load(sys.stdin)['result']['height'])")"
-if [ -x "$GO_BIN" ] && [ -d ".upstream_gno/tm2" ]; then
+if [ -n "$GO_BIN" ] && [ -n "$UPSTREAM_GNO" ]; then
     echo "========================================================================="
-    echo " [6/6] LIVE MIXED GO PEER <-> LIVE AION CLUSTER (Full Block Sync +"
+    echo " [6/7] LIVE MIXED GO PEER <-> LIVE AION CLUSTER (Full Block Sync +"
     echo "       ValidateBasic + Header.Hash + Ed25519 Commit + Live Consensus)"
     echo "========================================================================="
     TX3_BLK_HASH="$(curl -sf "http://127.0.0.1:27666/block?height=$TX3_H" | python3 -c "import sys,json; print(json.load(sys.stdin)['result']['block_id']['hash'])")"
     echo "  Target GnoVM deploy block on val0: height=$TX3_H hash=$TX3_BLK_HASH"
 
-    cat > /tmp/tm2_go_live_peer.go <<'EOF'
+    cat > "$CLUSTER_DIR/tm2_go_live_peer.go" <<'EOF'
 package main
 
 import (
@@ -679,7 +696,11 @@ func main() {
 	fmt.Printf("      - Live Go-decoded consensus gossip: NRS=%d Prop=%d Part=%d(ok=%d) Vote=%d(sig_ok=%d)\n", nNRS, nProp, nPart, nPartsOK, nVote, nVSigs)
 }
 EOF
-    (cd .upstream_gno/tm2 && "$GO_BIN" run /tmp/tm2_go_live_peer.go "127.0.0.1:27656" "$CLUSTER_DIR/val0/config/genesis.json" "$TX3_H" "$TX3_BLK_HASH")
+    (cd "$UPSTREAM_GNO" && "$GO_BIN" run "$CLUSTER_DIR/tm2_go_live_peer.go" "127.0.0.1:27656" "$CLUSTER_DIR/val0/config/genesis.json" "$TX3_H" "$TX3_BLK_HASH")
+else
+    echo "========================================================================="
+    echo " [6/7] SKIPPED: Upstream Go Live Peer Interop (set GNOROOT_DIR to enable)"
+    echo "========================================================================="
 fi
 
 echo "========================================================================="
@@ -768,8 +789,13 @@ echo "$KEYS_ADD" | grep -q "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5" || { echo 
 echo "$KEYS_SHOW" | grep -q "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5" || { echo "FAIL: keys show address mismatch!" >&2; exit 1; }
 echo "$KEYS_LIST" | grep -q '"name":"test1"' || { echo "FAIL: keys list missing test1!" >&2; exit 1; }
 
+if [ "$GO_INTEROP_RAN" -eq 1 ]; then
+    GO_STATUS="Go STS+MConn+Live Peer Interop: VERIFIED"
+else
+    GO_STATUS="Go Interop: SKIPPED (set GNOROOT_DIR to enable)"
+fi
 echo "========================================================================="
-echo "OK: REAL 5-PROCESS TM2 CLUSTER PASSED (Go STS+Live BlockSync/Consensus"
-echo "    Interop + Live TCP BFT2 + GnoVM Realms + IAVL Proofs + kill -9 +"
+echo "OK: REAL 5-PROCESS TM2 CLUSTER PASSED ($GO_STATUS"
+echo "    + Live TCP BFT2 + GnoVM Realms + IAVL Proofs + kill -9 +"
 echo "    5th Node Fast-Sync + Live /websocket + /tx_search + BIP39/secp256k1)"
 echo "========================================================================="

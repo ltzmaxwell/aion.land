@@ -174,3 +174,30 @@ func test_bptree_depth_and_verified_kernels() {
     assert(bptree_inner_split_point(32) == 16)
     _ = tmhash.SIZE
 }
+
+func test_hardening_bptree_committed_proofs_and_key_bounds() {
+    var t Ref[BPTree] = new_bptree()
+    // B-H8: empty key MUST be rejected
+    _, empty_err := bp_set_checked(mut t, make([]u8, 0), str_to_bytes("bad"))
+    assert(empty_err != "", "empty key must be rejected")
+    // B-H6: proof on uncommitted tree (version == 0) MUST fail
+    assert(bp_set(mut t, str_to_bytes("a"), str_to_bytes("1")) == false)
+    _, e0 := bp_get_membership_proof(t, str_to_bytes("a"))
+    assert(e0 != "", "proof before first save_version must fail")
+
+    // Save v1, then dirty working tree with uncommitted key "b"
+    h1, v1, se1 := bp_save_version_checked(mut t)
+    assert(se1 == "" && v1 == 1 && len(h1) == 32)
+    _ = bp_set(mut t, str_to_bytes("b"), str_to_bytes("2"))
+    // bp_hash(t) is still h1; proof for "a" MUST prove against last_saved (h1), NOT dirty root!
+    pa, epa := bp_get_membership_proof(t, str_to_bytes("a"))
+    assert(epa == "", "committed key 'a' proof succeeds")
+    assert(bp_verify_membership(bp_hash(t), pa, str_to_bytes("a"), str_to_bytes("1")), "proof verifies against bp_hash(t)")
+    // Uncommitted key "b" MUST NOT have a membership proof yet!
+    _, epb := bp_get_membership_proof(t, str_to_bytes("b"))
+    assert(epb != "", "uncommitted key 'b' must not verify in committed proof")
+    // bp_rollback discards uncommitted "b"
+    bp_rollback(mut t)
+    assert(!bp_has(t, str_to_bytes("b")), "rollback discards uncommitted writes")
+    assert(bp_has(t, str_to_bytes("a")), "rollback preserves committed state")
+}

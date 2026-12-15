@@ -15,10 +15,10 @@ GNOROOT_DIR="${GNOROOT_DIR:-$ROOT_DIR/../aion/.upstream_gno}"
 
 CONCURRENCY="${CONCURRENCY:-50}"
 TOTAL_REQS="${TOTAL_REQS:-2000}"
-GO_RPC_PORT=39157
-GO_P2P_PORT=39156
-AION_RPC_PORT=39257
-AION_P2P_PORT=39256
+GO_RPC_PORT=39357
+GO_P2P_PORT=39356
+AION_RPC_PORT=39457
+AION_P2P_PORT=39456
 
 for bin in "$AION_GNOLAND" "$UPSTREAM_GNOLAND"; do
     if [[ ! -x "$bin" ]]; then
@@ -133,25 +133,43 @@ ln -s "$GNOROOT_DIR/gnovm" "$CLEAN_GNOROOT/gnovm"
 
 "$UPSTREAM_GNOLAND" start -lazy -chainid dev -data-dir "$GO_DATA" -genesis "$GO_DATA/genesis.json" -gnoroot-dir "$CLEAN_GNOROOT" \
     -genesis-balances-file "$UPSTREAM_GENESIS_DIR/genesis_balances.txt" -genesis-txs-file "$TMP_DIR/empty.jsonl" \
-    -skip-genesis-sig-verification -log-level error >/dev/null 2>&1 &
+    -skip-genesis-sig-verification -log-level error >"$TMP_DIR/go_init.log" 2>&1 &
 IPID=$!
-for _ in $(seq 1 40); do [[ -f "$GO_DATA/genesis.json" ]] && break; sleep 0.1; done
+INIT_OK=0
+for _ in $(seq 1 150); do
+    if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$GO_DATA/genesis.json" 2>/dev/null; then
+        INIT_OK=1
+        break
+    fi
+    sleep 0.1
+done
 kill "$IPID" 2>/dev/null || true; wait "$IPID" 2>/dev/null || true
+if [[ "$INIT_OK" -ne 1 ]]; then
+    echo "ERROR: upstream Go lazy init did not write valid genesis.json within 15s" >&2
+    cat "$TMP_DIR/go_init.log" >&2 || true
+    exit 1
+fi
 rm -rf "$GO_DATA/db" "$GO_DATA/wal"
 
 "$UPSTREAM_GNOLAND" start -chainid dev -data-dir "$GO_DATA" -genesis "$GO_DATA/genesis.json" -gnoroot-dir "$CLEAN_GNOROOT" \
     -skip-genesis-sig-verification -log-level error >"$TMP_DIR/go.log" 2>&1 &
 CUR_PID=$!
-for _ in $(seq 1 60); do
+GO_READY=0
+for _ in $(seq 1 80); do
     H="$(curl -sf "http://127.0.0.1:${GO_RPC_PORT}/status" 2>/dev/null | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["result"]["sync_info"]["latest_block_height"]))' 2>/dev/null || echo 0)"
-    [[ "$H" -ge 1 ]] && break
+    if [[ "$H" -ge 1 ]]; then GO_READY=1; break; fi
     sleep 0.2
 done
+if [[ "$GO_READY" -ne 1 ]]; then
+    echo "ERROR: upstream Go gnoland failed to reach height >= 1!" >&2
+    tail -n 30 "$TMP_DIR/go.log" >&2 || true
+    exit 1
+fi
 run_hammer "Go gnoland" "$GO_RPC_PORT" "$CUR_PID"
 kill "$CUR_PID" 2>/dev/null || true; wait "$CUR_PID" 2>/dev/null || true; CUR_PID=""
 
-# 2. Benchmark Pure-Aion gnoland (Multi-Threaded Snapshot-Isolated 4-Worker RpcPool)
-echo "[2/2] Benchmarking Pure-Aion gnoland (4-thread Snapshot-Isolated RpcPool)..."
+# 2. Benchmark Pure-Aion gnoland (Multi-Threaded Snapshot-Isolated RpcPool)
+echo "[2/2] Benchmarking Pure-Aion gnoland (Snapshot-Isolated RpcPool)..."
 AION_DATA="$TMP_DIR/aion_data"
 mkdir -p "$AION_DATA"
 "$AION_GNOLAND" start \
@@ -165,12 +183,18 @@ mkdir -p "$AION_DATA"
     --genesis-balances "$UPSTREAM_GENESIS_DIR/genesis_balances.txt" \
     >"$TMP_DIR/aion.log" 2>&1 &
 CUR_PID=$!
-for _ in $(seq 1 60); do
+AION_READY=0
+for _ in $(seq 1 80); do
     H="$(curl -sf "http://127.0.0.1:${AION_RPC_PORT}/status" 2>/dev/null | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["result"]["sync_info"]["latest_block_height"]))' 2>/dev/null || echo 0)"
-    [[ "$H" -ge 1 ]] && break
+    if [[ "$H" -ge 1 ]]; then AION_READY=1; break; fi
     sleep 0.2
 done
-run_hammer "Pure-Aion gnoland (4-thread RpcPool)" "$AION_RPC_PORT" "$CUR_PID"
+if [[ "$AION_READY" -ne 1 ]]; then
+    echo "ERROR: Pure-Aion gnoland failed to reach height >= 1!" >&2
+    tail -n 30 "$TMP_DIR/aion.log" >&2 || true
+    exit 1
+fi
+run_hammer "Pure-Aion gnoland (RpcPool)" "$AION_RPC_PORT" "$CUR_PID"
 kill "$CUR_PID" 2>/dev/null || true; wait "$CUR_PID" 2>/dev/null || true; CUR_PID=""
 
 echo "========================================================================="

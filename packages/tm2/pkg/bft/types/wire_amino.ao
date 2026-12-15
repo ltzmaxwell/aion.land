@@ -440,14 +440,19 @@ func decode_proposal_amino(buf []u8) (Proposal, str) {
         block_id: zero_block_id(), timestamp_sec: 0, timestamp_nsec: 0, signature: make([]u8, 0),
     }
     var p Proposal = empty
+    var has_type bool = false
     var off i64 = 0
     for off < len(buf) {
         fn, tp, hl, err := amino.decode_field_key_at(buf, off)
         if err != "" { return empty, err }
         off = off + hl
         if fn == 1 && tp == amino.TYP3_VARINT {
-            _, n, e := amino.decode_uvarint_at(buf, off)
+            pt, n, e := amino.decode_uvarint_at(buf, off)
             if e != "" { return empty, e }
+            if pt != u64(PROPOSAL_TYPE) {
+                return empty, "invalid Proposal.Type"
+            }
+            has_type = true
             off = off + n
         } else if fn == 2 && tp == amino.TYP3_VARINT {
             x, n, e := amino.decode_varint_at(buf, off)
@@ -487,6 +492,9 @@ func decode_proposal_amino(buf []u8) (Proposal, str) {
         } else {
             return empty, "unexpected field in Proposal"
         }
+    }
+    if !has_type {
+        return empty, "missing Proposal.Type"
     }
     return p, ""
 }
@@ -748,6 +756,9 @@ func decode_commit_amino(buf []u8) (Commit, str) {
             bid = b
             off = off + n
         } else if fn == 2 && tp == amino.TYP3_BYTE_LENGTH {
+            if len(precommits) >= MAX_VOTES_COUNT {
+                return empty, "Commit precommits exceed MAX_VOTES_COUNT"
+            }
             bs, n, e := amino.decode_byte_slice_at(buf, off)
             if e != "" { return empty, e }
             if len(bs) == 0 {
@@ -863,22 +874,30 @@ func decode_proposal_msg_value(val []u8) (Proposal, str) {
         height: 0, round: 0, pol_round: 0,
         block_id: zero_block_id(), timestamp_sec: 0, timestamp_nsec: 0, signature: make([]u8, 0),
     }
+    var out Proposal = empty
+    var found bool = false
     var off i64 = 0
     for off < len(val) {
         fn, tp, hl, err := amino.decode_field_key_at(val, off)
         if err != "" { return empty, err }
         off = off + hl
         if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            if found { return empty, "duplicate proposal field in ProposalMessage" }
             bs, n, e := amino.decode_byte_slice_at(val, off)
             if e != "" { return empty, e }
             p, pe := decode_proposal_amino(bs)
             if pe != "" { return empty, pe }
-            return p, ""
+            out = p
+            found = true
+            off = off + n
         } else {
             return empty, "unexpected field in ProposalMessage"
         }
     }
-    return empty, "missing proposal in ProposalMessage"
+    if !found {
+        return empty, "missing proposal in ProposalMessage"
+    }
+    return out, ""
 }
 
 func decode_proposal_msg_any(buf []u8) (Proposal, str) {
@@ -966,22 +985,30 @@ func encode_vote_msg_any(v Vote) []u8 {
 
 func decode_vote_msg_value(val []u8) (Vote, str) {
     empty := empty_vote()
+    var out Vote = empty
+    var found bool = false
     var off i64 = 0
     for off < len(val) {
         fn, tp, hl, err := amino.decode_field_key_at(val, off)
         if err != "" { return empty, err }
         off = off + hl
         if fn == 1 && tp == amino.TYP3_BYTE_LENGTH {
+            if found { return empty, "duplicate vote field in VoteMessage" }
             bs, n, e := amino.decode_byte_slice_at(val, off)
             if e != "" { return empty, e }
             v, ve := decode_vote_amino(bs)
             if ve != "" { return empty, ve }
-            return v, ""
+            out = v
+            found = true
+            off = off + n
         } else {
             return empty, "unexpected field in VoteMessage"
         }
     }
-    return empty, "missing vote in VoteMessage"
+    if !found {
+        return empty, "missing vote in VoteMessage"
+    }
+    return out, ""
 }
 
 func decode_vote_msg_any(buf []u8) (Vote, str) {

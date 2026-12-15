@@ -17,7 +17,7 @@ echo " Aion.land Unified Upstream Drift Gate (Full Monorepo + Live Go Interop)"
 echo "========================================================================="
 
 echo ""
-echo "=== [1/10] GnoVM Certification (--gnoprove) + Interrealm (226/226) + Core (19/19) + Milestone D Natives ==="
+echo "=== [1/10] GnoVM Certification (Z3) + Interrealm (226/226) + Core (19/19) + Natives + Hardening ==="
 make gnovm
 python3 scripts/gnovm_test.py interrealm
 python3 scripts/gnovm_test.py core_
@@ -40,6 +40,9 @@ json_unmarshal: bob 42  true err: <nil>
 """
 assert out == expected, f"MILESTONE_D_NATIVES MISMATCH:\n{out}"
 print("MILESTONE_D_NATIVES_OK (keccak256 + modexp + encoding/json struct tags)")
+h_out = subprocess.check_output(["./bin/gnovm", "packages/gnovm/tests/files/hardening_audit_v2.gno"]).decode()
+assert "hardening_audit_v2: ALL_PASS" in h_out, f"HARDENING_AUDIT_V2 MISMATCH:\n{h_out}"
+print("HARDENING_AUDIT_V2_OK (C-C2/C-C3/C-C4/C-H1/C-H2/C-H6/C-H7/C-M1/C-M2/C-M3)")
 PY
 
 echo ""
@@ -76,8 +79,8 @@ bash scripts/bench_storage_scale.sh
 
 echo ""
 echo "=== [10/10] Local 4-Validator Testchain Lifecycle + Demo + Chaos Failover ==="
-bash scripts/testchain.sh up
 trap 'bash scripts/testchain.sh down >/dev/null 2>&1 || true' EXIT
+bash scripts/testchain.sh up
 bash scripts/testchain.sh demo
 bash scripts/testchain.sh chaos
 bash scripts/testchain.sh down

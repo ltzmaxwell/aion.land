@@ -11,8 +11,10 @@ import "../../packages/tm2/pkg/amino"
 import "../../packages/tm2/pkg/bft/abci"
 import "../../packages/tm2/pkg/bft/blockchain"
 import "../../packages/tm2/pkg/bft/blockstore"
+import "../../packages/tm2/pkg/bft/consensus"
 import "../../packages/tm2/pkg/bft/mempool"
 import "../../packages/tm2/pkg/bft/rpc"
+import "../../packages/tm2/pkg/bft/state"
 import "../../packages/tm2/pkg/bft/types"
 import "../../packages/tm2/pkg/bitarray"
 import "../../packages/tm2/pkg/crypto"
@@ -31,52 +33,143 @@ import "../../packages/tm2/pkg/storage"
 
 const GNOLAND_VERSION str = "aionland-v1.2.0 (1:1 gno.land pure-Aion BFT2 + STS P2P + DiskBlockStore)"
 
-func parse_content_length(hdrs str) i64 {
-    idx := str_find(hdrs, "Content-Length:")
-    var pos i64 = -1
-    if idx >= 0 {
-        pos = idx + 15
-    } else {
-        idx2 := str_find(hdrs, "content-length:")
-        if idx2 >= 0 { pos = idx2 + 15 }
+const MAX_HTTP_HEADER_BYTES i64 = 65536
+const MAX_HTTP_BODY_BYTES   i64 = 4194304 // 4 MiB
+const HTTP_READ_DEADLINE_MS i64 = 3000
+
+func ascii_lower_byte(b i64) i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32
     }
-    if pos < 0 { return 0 }
-    for pos < len(hdrs) && (str_byte(hdrs, pos) == 32 || str_byte(hdrs, pos) == 9) {
-        pos++
-    }
-    var end i64 = pos
-    for end < len(hdrs) && str_byte(hdrs, end) >= 48 && str_byte(hdrs, end) <= 57 {
-        end++
-    }
-    if end == pos { return 0 }
-    return str_to_i64(str_slice(hdrs, pos, end))
+    return b
 }
 
-func read_http_full(fd i64) str {
-    var raw str = tcp_read(fd, 2097152)
-    if len(raw) == 0 { return "" }
-    var sep i64 = str_find(raw, "\r\n\r\n")
-    var tries i64 = 0
-    for sep < 0 && tries < 16 {
+func hdr_line_has_prefix_ci(s str, off i64, pref str) bool {
+    plen := len(pref)
+    if off + plen > len(s) {
+        return false
+    }
+    var i i64 = 0
+    for i < plen {
+        if ascii_lower_byte(str_byte(s, off + i)) != ascii_lower_byte(str_byte(pref, i)) {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+// Strict RFC 7230 Content-Length parser: case-insensitive at header-line starts only,
+// overflow-safe, rejecting malformed values (status 400) or bodies > MAX_HTTP_BODY_BYTES (status 413).
+// Returns (content_length, http_err_code) where http_err_code == 0 means OK.
+func parse_content_length_checked(hdrs str) (i64, i64) {
+    var pos i64 = str_find(hdrs, "\r\n")
+    if pos < 0 {
+        return 0, 0
+    }
+    pos = pos + 2
+    n := len(hdrs)
+    var found bool = false
+    var cl_val i64 = 0
+    for pos < n {
+        var line_end i64 = pos
+        for line_end < n && str_byte(hdrs, line_end) != 13 && str_byte(hdrs, line_end) != 10 {
+            line_end++
+        }
+        if hdr_line_has_prefix_ci(hdrs, pos, "content-length:") {
+            var vp i64 = pos + 15
+            for vp < line_end && (str_byte(hdrs, vp) == 32 || str_byte(hdrs, vp) == 9) {
+                vp++
+            }
+            var ve i64 = line_end
+            for ve > vp && (str_byte(hdrs, ve - 1) == 32 || str_byte(hdrs, ve - 1) == 9) {
+                ve--
+            }
+            if vp >= ve {
+                return 0, 400
+            }
+            var parsed i64 = 0
+            var k i64 = vp
+            for k < ve {
+                b := str_byte(hdrs, k)
+                if b < 48 || b > 57 {
+                    return 0, 400
+                }
+                d := b - 48
+                if parsed > (MAX_HTTP_BODY_BYTES - d) / 10 {
+                    return 0, 413
+                }
+                parsed = parsed * 10 + d
+                k++
+            }
+            if found && parsed != cl_val {
+                return 0, 400
+            }
+            found = true
+            cl_val = parsed
+        }
+        pos = line_end
+        if pos < n && str_byte(hdrs, pos) == 13 { pos++ }
+        if pos < n && str_byte(hdrs, pos) == 10 { pos++ }
+    }
+    return cl_val, 0
+}
+
+// Monotonic-deadline bounded HTTP reader resistant to Slowloris & Content-Length overflow.
+// Returns (raw_request, http_err_code) where http_err_code == 0 means complete request.
+func read_http_full(fd i64) (str, i64) {
+    deadline := time_ms() + HTTP_READ_DEADLINE_MS
+    var raw str = ""
+    var sep i64 = -1
+    for sep < 0 {
+        rem := deadline - time_ms()
+        if rem <= 0 {
+            if len(raw) == 0 { return "", 0 }
+            return "", 408
+        }
+        var wait_t i64 = rem
+        if wait_t > 500 { wait_t = 500 }
+        _ = tcp_set_timeout(fd, wait_t)
         chunk := tcp_read(fd, 65536)
-        if len(chunk) == 0 { break }
+        if len(chunk) == 0 {
+            if len(raw) == 0 { return "", 0 }
+            return "", 400
+        }
         raw = raw + chunk
         sep = str_find(raw, "\r\n\r\n")
-        tries++
-    }
-    if sep >= 0 {
-        cl := parse_content_length(str_slice(raw, 0, sep))
-        var want i64 = sep + 4 + cl
-        if want > 4194304 { want = 4194304 }
-        tries = 0
-        for len(raw) < want && tries < 32 {
-            chunk := tcp_read(fd, 262144)
-            if len(chunk) == 0 { break }
-            raw = raw + chunk
-            tries++
+        if sep < 0 && len(raw) > MAX_HTTP_HEADER_BYTES {
+            return "", 431
         }
     }
-    return raw
+    if sep > MAX_HTTP_HEADER_BYTES {
+        return "", 431
+    }
+    cl, cl_err := parse_content_length_checked(str_slice(raw, 0, sep))
+    if cl_err != 0 {
+        return "", cl_err
+    }
+    want := sep + 4 + cl
+    for len(raw) < want {
+        rem := deadline - time_ms()
+        if rem <= 0 {
+            return "", 408
+        }
+        var wait_t i64 = rem
+        if wait_t > 500 { wait_t = 500 }
+        _ = tcp_set_timeout(fd, wait_t)
+        need := want - len(raw)
+        var take i64 = need
+        if take > 65536 { take = 65536 }
+        chunk := tcp_read(fd, take)
+        if len(chunk) == 0 {
+            return "", 400
+        }
+        raw = raw + chunk
+    }
+    if len(raw) > want {
+        raw = str_slice(raw, 0, want)
+    }
+    return raw, 0
 }
 
 func parse_http_req(raw str) (str, str, str) {
@@ -120,12 +213,16 @@ func http_resp(code i64, reason str, ct str, body str) str {
 }
 
 type PeerEndpoint struct {
-    host str
-    port i64
+    node_id str
+    host    str
+    port    i64
 }
 
-func is_self_peer(p PeerEndpoint, my_p2p_port i64) bool {
-    return (p.host == "127.0.0.1" || p.host == "localhost") && p.port == my_p2p_port
+func is_self_peer(p PeerEndpoint, my_p2p_port i64, my_node_id str) bool {
+    if len(p.node_id) > 0 && len(my_node_id) > 0 && p.node_id == my_node_id {
+        return true
+    }
+    return (p.host == "127.0.0.1" || p.host == "localhost" || p.host == "0.0.0.0") && p.port == my_p2p_port
 }
 
 func http_peer_req(peer PeerEndpoint, method str, path str, body str) (i64, str) {
@@ -174,6 +271,11 @@ func p2p_peer_call(transport str, loc_nk NodeKey, peer PeerEndpoint, method str,
     _ = tcp_set_timeout(fd, 1500)
     sc0, serr := netnode.tcp_make_secret_connection(fd, loc_nk)
     if serr != "" {
+        _ = tcp_close(fd)
+        return 0, ""
+    }
+    // Reject accidental self-dial on multi-host clusters (by authenticated Ed25519 NodeKey)
+    if crypto.bytes_eq_ct(sc0.rem_pubkey.data, p2p.node_key_pubkey(loc_nk).data) {
         _ = tcp_close(fd)
         return 0, ""
     }
@@ -269,38 +371,101 @@ func decode_tx_wire_auto(raw str) []u8 {
     return decode_base64_bytes(s)
 }
 
-func json_extract_str(js str, key str) str {
-    needle := "\"" + key + "\":\""
-    idx := str_find(js, needle)
-    if idx < 0 {
-        needle2 := "\"" + key + "\": \""
-        idx2 := str_find(js, needle2)
-        if idx2 < 0 { return "" }
-        pos2 := idx2 + len(needle2)
-        var e2 i64 = pos2
-        for e2 < len(js) && str_byte(js, e2) != 34 { e2++ }
-        return str_slice(js, pos2, e2)
-    }
-    pos := idx + len(needle)
-    var end i64 = pos
-    for end < len(js) && str_byte(js, end) != 34 {
-        end++
-    }
-    return str_slice(js, pos, end)
+func is_json_ws(b i64) bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
 }
 
-// Extracts raw JSON token for `"id"` preserving numeric (e.g. `1`) vs string (e.g. `"abc"`) vs `null`.
+func json_find_key_value_pos(js str, key str) i64 {
+    pat := "\"" + key + "\""
+    n := len(js)
+    plen := len(pat)
+    var search_from i64 = 0
+    for search_from + plen <= n {
+        rel := str_find(str_slice(js, search_from, n), pat)
+        if rel < 0 {
+            return -1
+        }
+        idx := search_from + rel
+        // Ensure quote isn't escaped
+        if idx > 0 && str_byte(js, idx - 1) == 92 {
+            search_from = idx + 1
+            continue
+        }
+        var pos i64 = idx + plen
+        for pos < n && is_json_ws(str_byte(js, pos)) {
+            pos++
+        }
+        if pos < n && str_byte(js, pos) == 58 { // ':'
+            pos++
+            for pos < n && is_json_ws(str_byte(js, pos)) {
+                pos++
+            }
+            return pos
+        }
+        search_from = idx + plen
+    }
+    return -1
+}
+
+// Extracts JSON string value for `"key"`, supporting arbitrary whitespace around `:`
+// and unescaping `\"`, `\\`, `\/`, `\n`, `\r`, `\t`.
+func json_extract_str(js str, key str) str {
+    pos := json_find_key_value_pos(js, key)
+    if pos < 0 || pos >= len(js) || str_byte(js, pos) != 34 {
+        return ""
+    }
+    var i i64 = pos + 1
+    n := len(js)
+    var out str = ""
+    for i < n {
+        b := str_byte(js, i)
+        if b == 34 {
+            return out
+        }
+        if b == 92 && i + 1 < n {
+            nb := str_byte(js, i + 1)
+            if nb == 34 { out = out + "\"" }
+            else if nb == 92 { out = out + "\\" }
+            else if nb == 47 { out = out + "/" }
+            else if nb == 110 { out = out + "\n" }
+            else if nb == 114 { out = out + "\r" }
+            else if nb == 116 { out = out + "\t" }
+            else { out = out + str_slice(js, i + 1, i + 2) }
+            i = i + 2
+            continue
+        }
+        out = out + str_slice(js, i, i + 1)
+        i++
+    }
+    return ""
+}
+
+func is_strict_json_int_token(tok str) bool {
+    if len(tok) == 0 || len(tok) > 20 {
+        return false
+    }
+    var i i64 = 0
+    if str_byte(tok, 0) == 45 {
+        if len(tok) == 1 { return false }
+        i = 1
+    }
+    for i < len(tok) {
+        b := str_byte(tok, i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i++
+    }
+    return true
+}
+
+// Extracts raw JSON token for `"id"` preserving numeric (strict integer) vs string vs `null`,
+// rejecting malformed/injected unquoted tokens.
 func json_extract_raw_id(js str) str {
-    needle := "\"id\":"
-    idx := str_find(js, needle)
-    if idx < 0 {
+    pos := json_find_key_value_pos(js, "id")
+    if pos < 0 || pos >= len(js) {
         return "null"
     }
-    var pos i64 = idx + len(needle)
-    for pos < len(js) && (str_byte(js, pos) == 32 || str_byte(js, pos) == 9 || str_byte(js, pos) == 10 || str_byte(js, pos) == 13) {
-        pos++
-    }
-    if pos >= len(js) { return "null" }
     if str_byte(js, pos) == 34 {
         var end i64 = pos + 1
         for end < len(js) {
@@ -312,6 +477,9 @@ func json_extract_raw_id(js str) str {
             if b == 34 {
                 return str_slice(js, pos, end + 1)
             }
+            if b < 32 {
+                return "null"
+            }
             end++
         }
         return "null"
@@ -319,13 +487,17 @@ func json_extract_raw_id(js str) str {
     var end i64 = pos
     for end < len(js) {
         b := str_byte(js, end)
-        if b == 44 || b == 125 || b == 32 || b == 10 || b == 13 || b == 9 {
+        if b == 44 || b == 125 || is_json_ws(b) {
             break
         }
         end++
     }
     if end == pos { return "null" }
-    return str_slice(js, pos, end)
+    tok := str_slice(js, pos, end)
+    if tok == "null" || is_strict_json_int_token(tok) {
+        return tok
+    }
+    return "null"
 }
 
 func format_response_base_amino_json(rb ResponseBase) str {
@@ -377,15 +549,21 @@ func parse_peer_endpoints(csv str) []PeerEndpoint {
     parts := gnoland.split_char(csv, 44)
     var i i64 = 0
     for i < len(parts) {
-        tok := parts[i]
+        var tok str = parts[i]
+        var nid str = ""
+        at := str_find(tok, "@")
+        if at > 0 {
+            nid = str_slice(tok, 0, at)
+            tok = str_slice(tok, at + 1, len(tok))
+        }
         c := str_find(tok, ":")
         if c > 0 {
             h := str_slice(tok, 0, c)
             p := str_to_i64(str_slice(tok, c + 1, len(tok)))
-            if p > 0 { push(mut out, PeerEndpoint{host: h, port: p}) }
+            if p > 0 { push(mut out, PeerEndpoint{node_id: nid, host: h, port: p}) }
         } else {
             p := str_to_i64(tok)
-            if p > 0 { push(mut out, PeerEndpoint{host: "127.0.0.1", port: p}) }
+            if p > 0 { push(mut out, PeerEndpoint{node_id: nid, host: "127.0.0.1", port: p}) }
         }
         i++
     }
@@ -432,16 +610,15 @@ func persist_last_block_wal(wal_file str, nd Ref[GnoLandNode]) {
 
 // Persists every committed block atomically to:
 // 1. `blocks.wal` (fsynced sync-wire log for Fast-Sync)
-// 2. `blockstore.db` (CRC32C-framed DiskBlockStore for O(1)-height boot)
-// 3. `state.db` (CRC32C-framed DiskKV storing latest height & app_hash)
+// 2. `blockstore.db` + `blockstore.db.idx` (O(1) indexed CRC32C DiskBlockStore without RAM duplication)
+// 3. `state.db` (CRC32C-framed DiskKV storing latest height & app_hash with error reporting)
 func persist_committed_block_all(wal_file str, mut dbs Ref[DiskBlockStore], mut dkv Ref[DiskKV], nd Ref[GnoLandNode]) {
     if !is_nil(nd) {
         persist_last_block_wal(wal_file, nd)
         if !is_nil(dbs) {
             blk, seen, ok := gnoland.gnoland_bft_tip_block_commit(nd)
-            if ok && blk.header.height > blockstore.bs_height(dbs.bs) {
-                parts := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
-                berr := storage.disk_bs_save_block(mut dbs, blk, parts, seen)
+            if ok && blk.header.height > dbs.indexed_height {
+                berr := storage.disk_bs_save_block_indexed_only(mut dbs, blk, seen, true)
                 if berr != "" {
                     print_str("[disk_bs] ERROR: " + berr + "\n")
                     _ = flush_stdout()
@@ -450,8 +627,16 @@ func persist_committed_block_all(wal_file str, mut dbs Ref[DiskBlockStore], mut 
         }
         if !is_nil(dkv) {
             h := gnoland.gnoland_node_height(nd)
-            _ = storage.disk_kv_set(mut dkv, str_to_bytes("latest_height"), str_to_bytes(i64_to_str(h)))
-            _ = storage.disk_kv_set(mut dkv, str_to_bytes("latest_app_hash"), nd.app.app_hash)
+            kerr1 := storage.disk_kv_set(mut dkv, str_to_bytes("latest_height"), str_to_bytes(i64_to_str(h)))
+            if kerr1 != "" {
+                print_str("[disk_kv] ERROR setting latest_height: " + kerr1 + "\n")
+                _ = flush_stdout()
+            }
+            kerr2 := storage.disk_kv_set(mut dkv, str_to_bytes("latest_app_hash"), nd.app.app_hash)
+            if kerr2 != "" {
+                print_str("[disk_kv] ERROR setting latest_app_hash: " + kerr2 + "\n")
+                _ = flush_stdout()
+            }
         }
     }
 }
@@ -490,7 +675,13 @@ func replay_disk_wal(mut nd Ref[GnoLandNode], wal_file str) i64 {
     return replayed
 }
 
-// Fast-Sync Catchup: queries peers over STS (or HTTP) for tip height and syncs missing committed blocks H+1..max_peer_h!
+type FastSyncPeerCand struct {
+    peer   PeerEndpoint
+    height i64
+}
+
+// Fast-Sync Catchup: queries all peers over STS (or HTTP), ranks candidates by claimed height,
+// and falls back across peers if a malicious/stalled peer lies or serves invalid blocks!
 func fast_sync_from_peers(
     mut nd Ref[GnoLandNode],
     p2p_transport str,
@@ -504,51 +695,69 @@ func fast_sync_from_peers(
         return 0
     }
     loc_nk := nd.node_key
-    var best_peer PeerEndpoint = PeerEndpoint{host: "", port: 0}
-    var best_h i64 = gnoland.gnoland_node_height(nd)
+    my_nid := p2p.node_key_id(loc_nk)
+    base_h := gnoland.gnoland_node_height(nd)
+    var cands []FastSyncPeerCand = make([]FastSyncPeerCand, 0)
     var i i64 = 0
     for i < len(peers) {
-        if !is_self_peer(peers[i], my_p2p_port) {
+        if !is_self_peer(peers[i], my_p2p_port, my_nid) {
             c, rb := p2p_get_peer(p2p_transport, loc_nk, peers[i], "/p2p/height")
             if c == 200 && len(rb) > 0 {
                 ph := str_to_i64(rb)
-                if ph > best_h {
-                    best_h = ph
-                    best_peer = peers[i]
+                if ph > base_h {
+                    push(mut cands, FastSyncPeerCand{peer: peers[i], height: ph})
                 }
             }
         }
         i++
     }
-    if best_peer.port == 0 {
+    if len(cands) == 0 {
         return 0
     }
+    // Sort candidates descending by height
+    var si i64 = 1
+    for si < len(cands) {
+        key := cands[si]
+        var sj i64 = si - 1
+        for sj >= 0 && cands[sj].height < key.height {
+            cands[sj + 1] = cands[sj]
+            sj--
+        }
+        cands[sj + 1] = key
+        si++
+    }
     var synced i64 = 0
-    var next_h i64 = gnoland.gnoland_node_height(nd) + 1
-    for next_h <= best_h {
-        c, frame := p2p_get_peer(p2p_transport, loc_nk, best_peer, "/p2p/block?height=" + i64_to_str(next_h))
-        if c != 200 || len(frame) == 0 {
-            break
-        }
-        ah, err := gnoland.gnoland_bft_apply_sync_block(mut nd, frame)
-        if err != "" {
-            print_str("[fastsync] failed at height=" + i64_to_str(next_h) + ": " + err + "\n")
+    var ci i64 = 0
+    for ci < len(cands) {
+        cand := cands[ci]
+        var next_h i64 = gnoland.gnoland_node_height(nd) + 1
+        for next_h <= cand.height {
+            c, frame := p2p_get_peer(p2p_transport, loc_nk, cand.peer, "/p2p/block?height=" + i64_to_str(next_h))
+            if c != 200 || len(frame) == 0 {
+                break
+            }
+            ah, err := gnoland.gnoland_bft_apply_sync_block(mut nd, frame)
+            if err != "" {
+                print_str("[fastsync] peer failed at height=" + i64_to_str(next_h) + ": " + err + " (trying fallback peer)\n")
+                _ = flush_stdout()
+                break
+            }
+            persist_committed_block_all(wal_file, mut dbs, mut dkv, nd)
+            synced = synced + 1
+            print_str("[fastsync] caught up height=" + i64_to_str(next_h) + " app_hash=" + str_slice(ah, 0, 16) + "...\n")
             _ = flush_stdout()
-            break
+            next_h = next_h + 1
         }
-        persist_committed_block_all(wal_file, mut dbs, mut dkv, nd)
-        synced = synced + 1
-        print_str("[fastsync] caught up height=" + i64_to_str(next_h) + " app_hash=" + str_slice(ah, 0, 16) + "...\n")
-        _ = flush_stdout()
-        next_h = next_h + 1
+        ci++
     }
     return synced
 }
 
 func gossip_tx_to_peers(p2p_transport str, loc_nk NodeKey, peers []PeerEndpoint, my_p2p_port i64, tx_hex str) {
+    my_nid := p2p.node_key_id(loc_nk)
     var i i64 = 0
     for i < len(peers) {
-        if !is_self_peer(peers[i], my_p2p_port) {
+        if !is_self_peer(peers[i], my_p2p_port, my_nid) {
             _, _ = p2p_post_peer(p2p_transport, loc_nk, peers[i], "/p2p/tx", tx_hex)
         }
         i++
@@ -607,6 +816,7 @@ func handle_rpc_http(
     my_p2p_port i64,
     val_count i64,
     wal_file str,
+    pv_state_file str,
     mut dbs Ref[DiskBlockStore],
     mut dkv Ref[DiskKV],
     raw str
@@ -725,14 +935,18 @@ func handle_rpc_http(
     }
 
     if path == "/abci_query" {
-        qpath := weburl.url_decode_basic(weburl.url_query_get(query, "path"))
-        qdata := weburl.url_decode_basic(weburl.url_query_get(query, "data"))
-        resp := gnoland.gnoland_rpc_dispatch(mut nd, RPCRequest{
-            jsonrpc: "2.0", id: "1", method: "abci_query",
-            height: 0, min_height: 0, max_height: 0, page: 0, per_page: 0,
-            path: qpath, data: str_to_bytes(qdata), tx_bytes: make([]u8, 0), hash_hex: "", prove: false,
+        qpath := strip_outer_quotes(weburl.url_decode_basic(weburl.url_query_get(query, "path")))
+        qdata := strip_outer_quotes(weburl.url_decode_basic(weburl.url_query_get(query, "data")))
+        var qh i64 = 0
+        qhs := weburl.url_query_get(query, "height")
+        if qhs != "" { qh = str_to_i64(qhs) }
+        qprove := weburl.url_query_get(query, "prove") == "true"
+        var app_g Ref[GnoLandApp] = nd.app
+        qr := gnoland.gnoland_query(mut app_g, RequestQuery{
+            path: qpath, data: str_to_bytes(qdata), height: qh, prove: qprove,
         })
-        return http_resp(200, "OK", "application/json", rpc.rpc_response_to_json(resp)), false
+        res_js := format_abci_query_result_amino_json(qr)
+        return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":" + res_js + "}"), false
     }
 
     // Broadcast signed Tx (accepts hex or standard Tendermint base64!)
@@ -760,6 +974,7 @@ func handle_rpc_http(
             if berr != "" {
                 return http_resp(200, "OK", "application/json", "{\"code\":1,\"log\":\"" + vm.vm_json_escape(berr) + "\",\"hash\":\"" + txh + "\"}"), false
             }
+            _ = persist_pv_state(pv_state_file, nd)
             persist_committed_block_all(wal_file, mut dbs, mut dkv, nd)
             var dcode i64 = 0
             var dlog str = ""
@@ -775,7 +990,10 @@ func handle_rpc_http(
     }
 
     if path == "/tx" {
-        hx := weburl.url_query_get(query, "hash")
+        var hx str = weburl.url_query_get(query, "hash")
+        if len(hx) >= 2 && str_slice(hx, 0, 2) == "0x" {
+            hx = str_slice(hx, 2, len(hx))
+        }
         if map_has(nd.tx_res_idx, hx) {
             e := nd.tx_res_list[map_get(nd.tx_res_idx, hx)]
             js := "{\"hash\":\"" + e.hash_hex + "\",\"height\":" + i64_to_str(e.height) + ",\"index\":" + i64_to_str(e.index) + ",\"tx_result\":{\"code\":" + i64_to_str(e.code) + ",\"log\":\"" + vm.vm_json_escape(e.log) + "\",\"data\":\"" + vm.vm_json_escape(e.data) + "\"}}"
@@ -792,10 +1010,16 @@ func handle_rpc_http(
     var rpc_path str = ""
     var rpc_data []u8 = make([]u8, 0)
     var rpc_tx []u8 = make([]u8, 0)
-    if method == "POST" && path == "/" && len(body) > 0 {
-        m := json_extract_str(body, "method")
-        if m != "" { rpc_method = m }
+    if method == "POST" && path == "/" {
         rpc_raw_id = json_extract_raw_id(body)
+        if len(body) == 0 {
+            return http_resp(400, "Bad Request", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"empty JSON-RPC body\"}}"), false
+        }
+        m := json_extract_str(body, "method")
+        if m == "" {
+            return http_resp(400, "Bad Request", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"error\":{\"code\":-32600,\"message\":\"missing JSON-RPC method\"}}"), false
+        }
+        rpc_method = m
         id_s := json_extract_str(body, "id")
         if id_s != "" { rpc_id = id_s }
         if rpc_method == "abci_query" {
@@ -805,12 +1029,16 @@ func handle_rpc_http(
                 // Upstream Go sends standard Base64 for []byte `data`; support base64 cleanly!
                 rpc_data = decode_base64_bytes(d_raw)
             }
+            q_h := json_extract_str_or_i64(body, "height", 0)
+            q_p := str_find(body, "\"prove\":true") >= 0 || str_find(body, "\"prove\": true") >= 0
             var app_q Ref[GnoLandApp] = nd.app
             qr := gnoland.gnoland_query(mut app_q, RequestQuery{
-                path: rpc_path, data: rpc_data, height: 0, prove: false,
+                path: rpc_path, data: rpc_data, height: q_h, prove: q_p,
             })
             res_js := format_abci_query_result_amino_json(qr)
             return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"result\":" + res_js + "}"), false
+        } else if rpc_method == "block" {
+            rpc_h = json_extract_str_or_i64(body, "height", 0)
         } else if rpc_method == "consensus_params" {
             cur_h := gnoland.gnoland_node_height(nd)
             cp_js := "{\"block_height\":\"" + i64_to_str(cur_h) + "\",\"consensus_params\":{\"Block\":{\"MaxTxBytes\":\"1000000\",\"MaxDataBytes\":\"2000000\",\"MaxBlockBytes\":\"0\",\"MaxGas\":\"3000000000\",\"TimeIotaMS\":\"100\"},\"Validator\":{\"PubKeyTypeURLs\":[\"/tm.PubKeyEd25519\"]}}}"
@@ -854,8 +1082,11 @@ func handle_rpc_http(
                 _, dres, berr := gnoland.gnoland_node_produce_block(mut nd, ts)
                 if berr != "" {
                     del_resp = ResponseDeliverTx{base: abci.response_err(1, berr), gas_wanted: chk.gas_wanted, gas_used: 0}
-                } else if len(dres) > 0 {
-                    del_resp = dres[len(dres) - 1]
+                } else {
+                    _ = persist_pv_state(pv_state_file, nd)
+                    if len(dres) > 0 {
+                        del_resp = dres[len(dres) - 1]
+                    }
                     persist_committed_block_all(wal_file, mut dbs, mut dkv, nd)
                 }
             }
@@ -881,6 +1112,20 @@ func handle_rpc_http(
         height: rpc_h, min_height: 0, max_height: 0, page: 1, per_page: 30,
         path: rpc_path, data: rpc_data, tx_bytes: rpc_tx, hash_hex: "", prove: false,
     })
+    // O(1) DiskBlockStore fallback for historical heights not kept in RAM nd.block_store!
+    if rpc_method == "block" && resp.has_error && !is_nil(dbs) {
+        var want_h i64 = rpc_h
+        if want_h <= 0 { want_h = dbs.indexed_height }
+        if want_h >= 1 && want_h <= dbs.indexed_height {
+            dblk, _, derr := storage.disk_bs_load_block_indexed(dbs, want_h)
+            if derr == "" {
+                dps := types.block_make_part_set(dblk, types.BLOCK_PART_SIZE_BYTES)
+                dbid := BlockID{hash: types.block_hash(dblk), parts_header: types.part_set_header(dps)}
+                bjs := format_tm2_block_result_json(dblk, dbid)
+                return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"result\":" + bjs + "}"), false
+            }
+        }
+    }
     if method == "POST" && path == "/" && !resp.has_error {
         return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"result\":" + resp.result_json + "}"), false
     }
@@ -1042,15 +1287,20 @@ func run_proposer_bft2_round(
     }
 
     loc_nk := nd.node_key
+    my_nid := p2p.node_key_id(loc_nk)
     var prevotes_str str = gnoland.encode_vote_wire(po.self_prevote)
     var pv_cnt i64 = 1
     var i i64 = 0
     for i < len(peers) {
-        if !is_self_peer(peers[i], my_p2p_port) {
+        if !is_self_peer(peers[i], my_p2p_port, my_nid) {
             c, rb := p2p_post_peer(p2p_transport, loc_nk, peers[i], "/p2p/propose", po.prop_wire)
             if c == 200 && len(rb) > 0 {
-                prevotes_str = prevotes_str + "\n" + rb
-                pv_cnt = pv_cnt + 1
+                // Validate single Ed25519-signed prevote before appending (isolates Byzantine peer responses!)
+                _, vok := gnoland.gnoland_bft_verify_single_vote(nd, rb, types.PREVOTE_TYPE, round)
+                if vok {
+                    prevotes_str = prevotes_str + "\n" + rb
+                    pv_cnt = pv_cnt + 1
+                }
             }
         }
         i++
@@ -1062,7 +1312,7 @@ func run_proposer_bft2_round(
         return false
     }
 
-    med_ts := gnoland.gnoland_bft_median_time(prevotes_str, ts_sec)
+    med_ts := gnoland.gnoland_bft_verified_median_time(nd, prevotes_str, ts_sec)
     self_pc, spc_err := gnoland.gnoland_bft_handle_precommit(mut nd, prevotes_str, med_ts)
     if spc_err != "" {
         return false
@@ -1077,11 +1327,14 @@ func run_proposer_bft2_round(
     var pc_cnt i64 = 1
     i = 0
     for i < len(peers) {
-        if !is_self_peer(peers[i], my_p2p_port) {
+        if !is_self_peer(peers[i], my_p2p_port, my_nid) {
             c, rb := p2p_post_peer(p2p_transport, loc_nk, peers[i], "/p2p/precommit?ts=" + i64_to_str(med_ts), prevotes_str)
             if c == 200 && len(rb) > 0 {
-                precommits_str = precommits_str + "\n" + rb
-                pc_cnt = pc_cnt + 1
+                _, vok := gnoland.gnoland_bft_verify_single_vote(nd, rb, types.PRECOMMIT_TYPE, round)
+                if vok {
+                    precommits_str = precommits_str + "\n" + rb
+                    pc_cnt = pc_cnt + 1
+                }
             }
         }
         i++
@@ -1103,7 +1356,7 @@ func run_proposer_bft2_round(
 
     i = 0
     for i < len(peers) {
-        if !is_self_peer(peers[i], my_p2p_port) {
+        if !is_self_peer(peers[i], my_p2p_port, my_nid) {
             _, _ = p2p_post_peer(p2p_transport, loc_nk, peers[i], "/p2p/commit", precommits_str)
         }
         i++
@@ -1157,12 +1410,15 @@ type RpcReadSnapshot struct {
     render_html_cache      Map[str, str]
 }
 
+type RpcSlowWork struct {
+    raw   str
+    reply Chan[str]
+}
+
 type RpcPool struct {
-    snap_mu   Mutex[RpcReadSnapshot]
-    slow_mu   Mutex[i64]
-    slow_req  Chan[str]
-    slow_resp Chan[str]
-    stop_mu   Mutex[i64]
+    snap_mu  Mutex[RpcReadSnapshot]
+    slow_req Chan[RpcSlowWork]
+    stop_mu  Mutex[i64]
 }
 
 func empty_rpc_read_snapshot(chain_id str, moniker str, node_id str) RpcReadSnapshot {
@@ -1193,9 +1449,7 @@ func empty_rpc_read_snapshot(chain_id str, moniker str, node_id str) RpcReadSnap
 func new_rpc_pool(init_snap RpcReadSnapshot) RpcPool {
     return RpcPool{
         snap_mu: make(Mutex[RpcReadSnapshot], init_snap),
-        slow_mu: make(Mutex[i64], 0),
-        slow_req: make(Chan[str], 32),
-        slow_resp: make(Chan[str], 32),
+        slow_req: make(Chan[RpcSlowWork], 64),
         stop_mu: make(Mutex[i64], 0),
     }
 }
@@ -1206,6 +1460,12 @@ func rpc_pool_publish(pool RpcPool, snap RpcReadSnapshot) {
 
 func rpc_pool_stop(pool RpcPool) {
     _ = mutex_set(pool.stop_mu, 1)
+    _ = chan_close(pool.slow_req)
+}
+
+func rpc_reply_slow(work RpcSlowWork, resp str) {
+    _ = chan_try_send(work.reply, resp)
+    _ = chan_close(work.reply)
 }
 
 // Fast-path lock-free snapshot handler executed directly on concurrent OS worker threads!
@@ -1265,7 +1525,8 @@ func try_serve_rpc_from_snapshot(snap RpcReadSnapshot, raw str) (str, bool) {
         if map_has(snap.txs_by_hash, hx) {
             return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":" + map_get(snap.txs_by_hash, hx) + "}"), true
         }
-        return http_resp(404, "Not Found", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"error\":{\"code\":-32603,\"message\":\"tx not found\"}}"), true
+        // Cache miss -> fall back to main thread for historical tx lookup!
+        return "", false
     }
     if path == "/abci_query_raw" {
         qpath := weburl.url_decode_basic(weburl.url_query_get(query, "path"))
@@ -1277,6 +1538,11 @@ func try_serve_rpc_from_snapshot(snap RpcReadSnapshot, raw str) (str, bool) {
         return "", false
     }
     if path == "/abci_query" {
+        qhs := weburl.url_query_get(query, "height")
+        qpr := weburl.url_query_get(query, "prove")
+        if (qhs != "" && str_to_i64(qhs) > 0) || qpr == "true" {
+            return "", false
+        }
         qpath := strip_outer_quotes(weburl.url_decode_basic(weburl.url_query_get(query, "path")))
         qdata := strip_outer_quotes(weburl.url_decode_basic(weburl.url_query_get(query, "data")))
         ckey := qpath + "\n" + qdata
@@ -1304,10 +1570,18 @@ func try_serve_rpc_from_snapshot(snap RpcReadSnapshot, raw str) (str, bool) {
     if method == "POST" && path == "/" {
         rpc_method = json_extract_str(body, "method")
         rpc_raw_id = json_extract_raw_id(body)
+        if rpc_method == "" {
+            return http_resp(400, "Bad Request", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"error\":{\"code\":-32600,\"message\":\"missing JSON-RPC method\"}}"), true
+        }
         if rpc_method == "broadcast_tx_sync" || rpc_method == "broadcast_tx_async" || rpc_method == "broadcast_tx_commit" {
             return "", false
         }
         if rpc_method == "abci_query" {
+            q_h := json_extract_str_or_i64(body, "height", 0)
+            q_p := str_find(body, "\"prove\":true") >= 0 || str_find(body, "\"prove\": true") >= 0
+            if q_h > 0 || q_p {
+                return "", false
+            }
             qpath := json_extract_str(body, "path")
             d_raw := json_extract_str(body, "data")
             var d_dec str = ""
@@ -1368,29 +1642,31 @@ func try_serve_rpc_from_snapshot(snap RpcReadSnapshot, raw str) (str, bool) {
             bjs := map_get(snap.blocks_by_height, want_h)
             return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"result\":" + bjs + "}"), true
         }
+        // Historical height outside the 32-block hot cache -> fall back to main thread / DiskBlockStore!
+        if want_h >= 1 && want_h <= snap.height {
+            return "", false
+        }
         return http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rpc_raw_id + ",\"error\":{\"code\":-32603,\"message\":\"block not found for height " + i64_to_str(want_h) + "\"}}"), true
     }
     return "", false
 }
 
-// Routes a slow/write HTTP request safely to the main app thread via RpcPool's typed channels.
+// Routes a slow/write HTTP request safely to the main app thread with a dedicated per-request
+// one-shot reply channel (eliminates cross-client response desync & consensus deadlocks on timeout!).
 func forward_rpc_to_main(pool RpcPool, raw str) str {
-    req_ch := pool.slow_req
-    resp_ch := pool.slow_resp
-    mu := pool.slow_mu
-    with mut lock_v := mu {
-        lock_v = lock_v + 1
-        sent := chan_send(req_ch, raw)
-        if sent < 0 {
-            return http_resp(503, "Service Unavailable", "application/json", "{\"error\":\"rpc channel closed\"}")
-        }
-        resp, ok := chan_recv_timeout(resp_ch, 10000)
-        if !ok {
-            return http_resp(504, "Gateway Timeout", "application/json", "{\"error\":\"rpc main thread timeout\"}")
-        }
-        return resp
+    if mutex_get(pool.stop_mu) != 0 {
+        return http_resp(503, "Service Unavailable", "application/json", "{\"error\":\"rpc server shutting down\"}")
     }
-    return http_resp(500, "Internal Server Error", "application/json", "{\"error\":\"slow_mu unreachable\"}")
+    reply := make(Chan[str], 1)
+    sent := chan_try_send(pool.slow_req, RpcSlowWork{raw: raw, reply: reply})
+    if sent <= 0 {
+        return http_resp(503, "Service Unavailable", "application/json", "{\"error\":\"rpc slow queue full or closed\"}")
+    }
+    resp, ok := chan_recv_timeout(reply, 10000)
+    if !ok {
+        return http_resp(504, "Gateway Timeout", "application/json", "{\"error\":\"rpc main thread timeout\"}")
+    }
+    return resp
 }
 
 // Spawns 1 TCP acceptor thread + `num_workers` concurrent OS worker threads!
@@ -1399,16 +1675,15 @@ func spawn_rpc_worker_pool(rpc_fd i64, num_workers i64, pool RpcPool) []i64 {
     ch_fds := make(Chan[i64], 256)
     var tids []i64 = make([]i64, 0)
 
-    // Acceptor OS thread
+    // Acceptor OS thread (strict non-blocking overload shedding — never blocks shutdown!)
     acc_tid := thread_spawn(func() i64 {
         for mutex_get(pool.stop_mu) == 0 {
             cfd := tcp_accept_timeout(rpc_fd, 150)
             if cfd >= 0 {
-                if chan_try_send(ch_fds, cfd) == 0 {
-                    // Queue full: apply brief backpressure then close if still full
-                    if chan_send(ch_fds, cfd) < 0 {
-                        _ = tcp_close(cfd)
-                    }
+                if chan_try_send(ch_fds, cfd) <= 0 {
+                    _ = tcp_set_timeout(cfd, 200)
+                    _ = tcp_write(cfd, http_resp(503, "Service Unavailable", "application/json", "{\"error\":\"rpc worker queue full\"}"))
+                    _ = tcp_close(cfd)
                 }
             }
         }
@@ -1426,35 +1701,88 @@ func spawn_rpc_worker_pool(rpc_fd i64, num_workers i64, pool RpcPool) []i64 {
                 if !ok {
                     break
                 }
-                _ = tcp_set_timeout(cfd, 2000)
-                raw := read_http_full(cfd)
-                if len(raw) > 0 {
+                raw, rcode := read_http_full(cfd)
+                if rcode != 0 {
+                    if rcode == 413 {
+                        _ = tcp_write(cfd, http_resp(413, "Payload Too Large", "application/json", "{\"error\":\"request body exceeds 4 MiB limit\"}"))
+                    } else if rcode == 431 {
+                        _ = tcp_write(cfd, http_resp(431, "Request Header Fields Too Large", "application/json", "{\"error\":\"request headers exceed limit\"}"))
+                    } else if rcode == 408 {
+                        _ = tcp_write(cfd, http_resp(408, "Request Timeout", "application/json", "{\"error\":\"request read deadline exceeded\"}"))
+                    } else {
+                        _ = tcp_write(cfd, http_resp(400, "Bad Request", "application/json", "{\"error\":\"malformed or incomplete HTTP request\"}"))
+                    }
+                } else if len(raw) > 0 {
                     ws_key, is_ws := netnode.ws_is_upgrade_request(raw)
                     if is_ws {
                         _ = tcp_write(cfd, netnode.ws_format_handshake_response(ws_key))
-                        _ = tcp_set_timeout(cfd, 1500)
+                        ws_deadline := time_ms() + 10000
+                        var ws_rx []u8 = make([]u8, 0)
                         var ws_turns i64 = 0
-                        for ws_turns < 16 {
-                            wframe := tcp_read(cfd, 262144)
-                            if len(wframe) == 0 { break }
-                            wop, wpay, _, werr := netnode.ws_decode_frame(str_to_bytes(wframe))
-                            if werr != "" || wop == netnode.WS_OP_CLOSE { break }
-                            if wop == netnode.WS_OP_PING {
-                                _ = tcp_write(cfd, bytes_to_str(netnode.ws_encode_frame(netnode.WS_OP_PONG, wpay)))
-                            } else if wop == netnode.WS_OP_TEXT {
-                                wreq := "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n" + bytes_to_str(wpay)
-                                snap := mutex_get(pool.snap_mu)
-                                whttp0, fast_ok := try_serve_rpc_from_snapshot(snap, wreq)
-                                var whttp str = whttp0
-                                if !fast_ok {
-                                    whttp = forward_rpc_to_main(pool, wreq)
+                        var ws_closed bool = false
+                        for ws_turns < 16 && !ws_closed && mutex_get(pool.stop_mu) == 0 {
+                            rem_ws := ws_deadline - time_ms()
+                            if rem_ws <= 0 { break }
+                            // Decode any complete buffered WebSocket frames before reading more bytes
+                            var decoded_any bool = false
+                            for ws_turns < 16 && len(ws_rx) >= 2 && !ws_closed {
+                                wop, wpay, used, werr := netnode.ws_decode_frame(ws_rx)
+                                if werr != "" {
+                                    if str_find(werr, "truncated") >= 0 || str_find(werr, "short") >= 0 {
+                                        break
+                                    }
+                                    ws_closed = true
+                                    break
                                 }
-                                wsep := str_find(whttp, "\r\n\r\n")
-                                var wbody str = whttp
-                                if wsep >= 0 { wbody = str_slice(whttp, wsep + 4, len(whttp)) }
-                                _ = tcp_write(cfd, bytes_to_str(netnode.ws_encode_text_frame(wbody)))
+                                if used <= 0 || used > len(ws_rx) {
+                                    ws_closed = true
+                                    break
+                                }
+                                // Advance ws_rx by `used` bytes (preserves coalesced next frame!)
+                                rem_len := len(ws_rx) - used
+                                var next_rx []u8 = make([]u8, rem_len)
+                                var ri i64 = 0
+                                for ri < rem_len {
+                                    next_rx[ri] = ws_rx[used + ri]
+                                    ri++
+                                }
+                                ws_rx = next_rx
+                                decoded_any = true
+                                if wop == netnode.WS_OP_CLOSE {
+                                    ws_closed = true
+                                    break
+                                } else if wop == netnode.WS_OP_PING {
+                                    _ = tcp_write(cfd, bytes_to_str(netnode.ws_encode_frame(netnode.WS_OP_PONG, wpay)))
+                                } else if wop == netnode.WS_OP_TEXT {
+                                    wreq := "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n" + bytes_to_str(wpay)
+                                    snap := mutex_get(pool.snap_mu)
+                                    whttp0, fast_ok := try_serve_rpc_from_snapshot(snap, wreq)
+                                    var whttp str = whttp0
+                                    if !fast_ok {
+                                        whttp = forward_rpc_to_main(pool, wreq)
+                                    }
+                                    wsep := str_find(whttp, "\r\n\r\n")
+                                    var wbody str = whttp
+                                    if wsep >= 0 { wbody = str_slice(whttp, wsep + 4, len(whttp)) }
+                                    _ = tcp_write(cfd, bytes_to_str(netnode.ws_encode_text_frame(wbody)))
+                                }
+                                ws_turns++
                             }
-                            ws_turns++
+                            if ws_closed || ws_turns >= 16 { break }
+                            if !decoded_any {
+                                var wt i64 = rem_ws
+                                if wt > 500 { wt = 500 }
+                                _ = tcp_set_timeout(cfd, wt)
+                                wchunk := tcp_read(cfd, 65536)
+                                if len(wchunk) == 0 { break }
+                                wbz := str_to_bytes(wchunk)
+                                if len(ws_rx) + len(wbz) > 1048576 + 16 { break }
+                                var wi2 i64 = 0
+                                for wi2 < len(wbz) {
+                                    push(mut ws_rx, wbz[wi2])
+                                    wi2++
+                                }
+                            }
                         }
                     } else {
                         snap := mutex_get(pool.snap_mu)
@@ -1734,23 +2062,40 @@ func cons_bool_str(b bool) str {
     return "false"
 }
 
-func load_cons_pv_state(path str) ConsPrivValState {
+const MAX_VOTE_TIME_SEC  i64 = 253402300799
+const MAX_VOTE_TIME_NSEC i64 = 999999999
+const MAX_INBOUND_PEERS  i64 = 32
+const MAX_PENDING_TXS    i64 = 5000
+
+// Fail-closed loader for priv_validator_state.json (supports both quoted & unquoted ints
+// and both `signbytes_hex`/`sig_hex` and `signbytes`/`signature` field names).
+func load_cons_pv_state(path str) (ConsPrivValState, str) {
     zero := ConsPrivValState{height: 0, round: 0, step: 0, signbytes_hex: "", sig_hex: ""}
     if path == "" || !file_exists(path) {
-        return zero
+        return zero, ""
     }
-    raw := file_read_text(path)
+    raw_bz, rerr := storage.read_file_all(path)
+    if rerr != "" {
+        return zero, "failed to read priv_validator_state.json: " + rerr
+    }
+    raw := bytes_to_str(raw_bz)
     if len(raw) == 0 {
-        return zero
+        return zero, "corrupt empty priv_validator_state.json"
     }
-    var h i64 = str_to_i64(json_extract_str(raw, "height"))
-    if h == 0 { h = json_extract_i64(raw, "height") }
-    var r i64 = str_to_i64(json_extract_str(raw, "round"))
-    if r == 0 { r = json_extract_i64(raw, "round") }
-    var s i64 = json_extract_i64(raw, "step")
-    sb := json_extract_str(raw, "signbytes_hex")
-    sg := json_extract_str(raw, "sig_hex")
-    return ConsPrivValState{height: h, round: r, step: s, signbytes_hex: sb, sig_hex: sg}
+    if str_find(raw, "\"height\"") < 0 || str_find(raw, "\"round\"") < 0 || str_find(raw, "\"step\"") < 0 {
+        return zero, "corrupt priv_validator_state.json: missing height/round/step"
+    }
+    h := json_extract_str_or_i64(raw, "height", -1)
+    r := json_extract_str_or_i64(raw, "round", -1)
+    s := json_extract_str_or_i64(raw, "step", -1)
+    if h < 0 || r < 0 || s < 0 || s > 3 {
+        return zero, "corrupt priv_validator_state.json: invalid HRS bounds"
+    }
+    var sb str = json_extract_str(raw, "signbytes_hex")
+    if len(sb) == 0 { sb = json_extract_str(raw, "signbytes") }
+    var sg str = json_extract_str(raw, "sig_hex")
+    if len(sg) == 0 { sg = json_extract_str(raw, "signature") }
+    return ConsPrivValState{height: h, round: r, step: s, signbytes_hex: sb, sig_hex: sg}, ""
 }
 
 func save_cons_pv_state(path str, st ConsPrivValState) str {
@@ -1765,7 +2110,55 @@ func save_cons_pv_state(path str, st ConsPrivValState) str {
     return storage.write_file_atomic(path, str_to_bytes(js))
 }
 
-// Crash-safe anti-double-sign Ed25519 signer (exact TM2 FilePV HRS monotonicity!)
+// Strips the Amino Timestamp field (`ts_field`: 5 for CanonicalVote, 6 for CanonicalProposal)
+// from length-prefixed canonical sign bytes so timestamp-only retries can safely reuse the stored signature!
+func strip_canonical_timestamp(sized_sb []u8, ts_field i64) ([]u8, bool) {
+    if len(sized_sb) == 0 {
+        return make([]u8, 0), false
+    }
+    u, n, e := amino.decode_uvarint_at(sized_sb, 0)
+    if e != "" || n + i64(u) != len(sized_sb) {
+        return make([]u8, 0), false
+    }
+    var out []u8 = make([]u8, 0)
+    var off i64 = n
+    end := len(sized_sb)
+    for off < end {
+        fstart := off
+        fn, tp, hl, fe := amino.decode_field_key_at(sized_sb, off)
+        if fe != "" {
+            return make([]u8, 0), false
+        }
+        off = off + hl
+        if tp == amino.TYP3_VARINT {
+            _, vn, ve := amino.decode_uvarint_at(sized_sb, off)
+            if ve != "" { return make([]u8, 0), false }
+            off = off + vn
+        } else if tp == amino.TYP3_8BYTE {
+            if off + 8 > end { return make([]u8, 0), false }
+            off = off + 8
+        } else if tp == amino.TYP3_4BYTE {
+            if off + 4 > end { return make([]u8, 0), false }
+            off = off + 4
+        } else if tp == amino.TYP3_BYTE_LENGTH {
+            _, bn, be := amino.decode_byte_slice_at(sized_sb, off)
+            if be != "" { return make([]u8, 0), false }
+            off = off + bn
+        } else {
+            return make([]u8, 0), false
+        }
+        if fn != ts_field {
+            var ci i64 = fstart
+            for ci < off {
+                push(mut out, sized_sb[ci])
+                ci++
+            }
+        }
+    }
+    return out, true
+}
+
+// Crash-safe anti-double-sign Ed25519 signer (exact TM2 FilePV HRS monotonicity + timestamp-only sig reuse!)
 func cons_pv_sign_hrs(
     priv PrivKeyEd25519,
     pv_path str,
@@ -1786,8 +2179,17 @@ func cons_pv_sign_hrs(
         return make([]u8, 0), st, "refusing regression step"
     }
     if h == st.height && r == st.round && step == st.step {
-        if st.signbytes_hex == sb_hex && len(st.sig_hex) == 128 {
-            return crypto.hex_to_bytes(st.sig_hex), st, ""
+        if len(st.sig_hex) == 128 {
+            if st.signbytes_hex == sb_hex {
+                return crypto.hex_to_bytes(st.sig_hex), st, ""
+            }
+            var ts_field i64 = 5
+            if step == 1 { ts_field = 6 }
+            s1, ok1 := strip_canonical_timestamp(sign_bytes, ts_field)
+            s2, ok2 := strip_canonical_timestamp(crypto.hex_to_bytes(st.signbytes_hex), ts_field)
+            if ok1 && ok2 && crypto.bytes_eq_ct(s1, s2) {
+                return crypto.hex_to_bytes(st.sig_hex), st, ""
+            }
         }
         return make([]u8, 0), st, "refusing double-sign at same (H,R,S)"
     }
@@ -1995,12 +2397,24 @@ func parse_genesis_consensus_params(raw str) ConsensusParams {
 }
 
 func compute_bft_vote_time(blk_sec i64, blk_nsec i64, time_iota_ms i64) (i64, i64) {
+    var iota i64 = time_iota_ms
+    if iota < 0 { iota = 0 }
+    if iota > 60000 { iota = 60000 }
     now_ms := time_ms()
-    now_sec := now_ms / 1000
-    now_nsec := (now_ms % 1000) * 1000000
-    var min_nsec i64 = blk_nsec + time_iota_ms * 1000000
+    var now_sec i64 = now_ms / 1000
+    var now_nsec i64 = (now_ms % 1000) * 1000000
+    if now_sec > MAX_VOTE_TIME_SEC {
+        now_sec = MAX_VOTE_TIME_SEC
+        now_nsec = MAX_VOTE_TIME_NSEC
+    }
+    var min_nsec i64 = blk_nsec + iota * 1000000
     var min_sec i64 = blk_sec + min_nsec / 1000000000
     min_nsec = min_nsec % 1000000000
+    if min_nsec < 0 { min_nsec = 0 }
+    if min_sec > MAX_VOTE_TIME_SEC {
+        min_sec = MAX_VOTE_TIME_SEC
+        min_nsec = MAX_VOTE_TIME_NSEC
+    }
     if now_sec > min_sec || (now_sec == min_sec && now_nsec > min_nsec) {
         return now_sec, now_nsec
     }
@@ -2038,12 +2452,12 @@ func cons_build_snapshot(
     last_time_sec i64,
     last_time_nsec i64,
     total_txs i64,
-    peer_connected bool,
-    peer_moniker str,
-    peer_id str,
+    peers []ConsPeerSlot,
+    listening bool,
     vs_cur Ref[ValidatorSet],
     blocks_by_height Map[i64, str],
     txs_by_hash Map[str, str],
+    recent_tx_hashes []str,
     tracked_addrs []str
 ) RpcReadSnapshot {
     bh_hex := crypto.bytes_to_hex(last_bid.hash)
@@ -2062,13 +2476,23 @@ func cons_build_snapshot(
         "\",\"pub_key\":{\"@type\":\"/tm.PubKeyEd25519\",\"value\":\"" + gnoland.gnoland_encode_base64(my_pub.data) +
         "\"},\"voting_power\":\"" + i64_to_str(my_power) + "\"}}"
 
-    var n_peers_s str = "0"
-    var peers_arr str = "[]"
-    if peer_connected {
-        n_peers_s = "1"
-        peers_arr = "[{\"node_info\":{\"net_address\":\"" + peer_id + "\",\"network\":\"" + vm.vm_json_escape(chain_id) + "\",\"moniker\":\"" + vm.vm_json_escape(peer_moniker) + "\"},\"is_outbound\":true}]"
+    var peer_cnt i64 = 0
+    var peers_arr str = "["
+    var pi i64 = 0
+    for pi < len(peers) {
+        p := peers[pi].conn
+        if !is_nil(p) && p.fd >= 0 {
+            if peer_cnt > 0 { peers_arr = peers_arr + "," }
+            peers_arr = peers_arr + "{\"node_info\":{\"net_address\":\"" + vm.vm_json_escape(p.peer_id) +
+                "\",\"network\":\"" + vm.vm_json_escape(chain_id) +
+                "\",\"moniker\":\"" + vm.vm_json_escape(p.moniker) +
+                "\"},\"is_outbound\":" + cons_bool_str(p.is_outbound) + "}"
+            peer_cnt++
+        }
+        pi++
     }
-    net_info_js := "{\"listening\":false,\"listeners\":[],\"n_peers\":\"" + n_peers_s + "\",\"peers\":" + peers_arr + "}"
+    peers_arr = peers_arr + "]"
+    net_info_js := "{\"listening\":" + cons_bool_str(listening) + ",\"listeners\":[],\"n_peers\":\"" + i64_to_str(peer_cnt) + "\",\"peers\":" + peers_arr + "}"
     vals_js := cons_format_validators_json(last_height, vs_cur)
     abci_info_js := "{\"response\":{\"data\":\"gnoland\",\"last_block_height\":\"" + i64_to_str(last_height) + "\",\"last_block_app_hash\":\"" + ah_b64 + "\"}}"
     cp_js := "{\"block_height\":\"" + i64_to_str(last_height) + "\",\"consensus_params\":{\"Block\":{\"MaxTxBytes\":\"1000000\",\"MaxDataBytes\":\"2000000\",\"MaxBlockBytes\":\"0\",\"MaxGas\":\"3000000000\",\"TimeIotaMS\":\"100\"},\"Validator\":{\"PubKeyTypeURLs\":[\"/tm.PubKeyEd25519\"]}}}"
@@ -2081,14 +2505,50 @@ func cons_build_snapshot(
         bp := "bank/balances/" + addr_s
         qr_b := gnoland.gnoland_query(mut app, RequestQuery{path: bp, data: make([]u8, 0), height: 0, prove: false})
         map_set(mut q_cache, bp + "\n", format_abci_query_result_amino_json(qr_b))
-        map_set(mut raw_cache, bp + "\n", bytes_to_str(qr_b.value))
+        if qr_b.base.code == 0 {
+            map_set(mut raw_cache, bp + "\n", bytes_to_str(qr_b.value))
+        }
 
         ap := "auth/accounts/" + addr_s
         qr_a := gnoland.gnoland_query(mut app, RequestQuery{path: ap, data: make([]u8, 0), height: 0, prove: false})
         map_set(mut q_cache, ap + "\n", format_abci_query_result_amino_json(qr_a))
-        map_set(mut raw_cache, ap + "\n", bytes_to_str(qr_a.value))
+        if qr_a.base.code == 0 {
+            map_set(mut raw_cache, ap + "\n", bytes_to_str(qr_a.value))
+        }
         ai++
     }
+
+    // Build real recent_blocks_json (last 20 heights) and recent_txs_json (last 30 txs)
+    var rblks str = "{\"height\":" + i64_to_str(last_height) + ",\"blocks\":["
+    var rb_start i64 = last_height - 19
+    if rb_start < 1 { rb_start = 1 }
+    var rb_h i64 = last_height
+    var rb_first bool = true
+    for rb_h >= rb_start {
+        if map_has(blocks_by_height, rb_h) {
+            if !rb_first { rblks = rblks + "," }
+            rb_first = false
+            rblks = rblks + map_get(blocks_by_height, rb_h)
+        }
+        rb_h = rb_h - 1
+    }
+    rblks = rblks + "]}"
+
+    var rtxs str = "{\"height\":" + i64_to_str(last_height) + ",\"txs\":["
+    var rt_start i64 = len(recent_tx_hashes) - 30
+    if rt_start < 0 { rt_start = 0 }
+    var rt_i i64 = len(recent_tx_hashes) - 1
+    var rt_first bool = true
+    for rt_i >= rt_start {
+        hx := recent_tx_hashes[rt_i]
+        if map_has(txs_by_hash, hx) {
+            if !rt_first { rtxs = rtxs + "," }
+            rt_first = false
+            rtxs = rtxs + map_get(txs_by_hash, hx)
+        }
+        rt_i = rt_i - 1
+    }
+    rtxs = rtxs + "]}"
 
     metrics := "# HELP gnoland_block_height Current committed block height\n# TYPE gnoland_block_height gauge\ngnoland_block_height " + i64_to_str(last_height) + "\n" +
         "# HELP gnoland_total_txs Total committed transactions\n# TYPE gnoland_total_txs counter\ngnoland_total_txs " + i64_to_str(total_txs) + "\n"
@@ -2106,8 +2566,8 @@ func cons_build_snapshot(
         validators_result_json: vals_js,
         abci_info_result_json: abci_info_js,
         cons_params_json: cp_js,
-        recent_blocks_json: "{\"height\":" + i64_to_str(last_height) + ",\"blocks\":[]}",
-        recent_txs_json: "{\"height\":" + i64_to_str(last_height) + ",\"txs\":[]}",
+        recent_blocks_json: rblks,
+        recent_txs_json: rtxs,
         metrics_prom: metrics,
         blocks_by_height: blocks_by_height,
         txs_by_hash: txs_by_hash,
@@ -2136,14 +2596,15 @@ func cons_track_addr(mut tracked []str, addr str) {
     }
 }
 
-// Executes a committed Block on Pure-Aion's real GnoLandApp, updating balances, accounts, and GnoVM state!
+// Executes a committed Block on Pure-Aion's real GnoLandApp, returning (app_hash, results_hash, validator_updates).
 func cons_apply_block_to_app(
     mut app Ref[GnoLandApp],
     chain_id str,
     blk Block,
     mut tracked_addrs []str,
-    mut txs_by_hash Map[str, str]
-) []u8 {
+    mut txs_by_hash Map[str, str],
+    mut recent_tx_hashes []str
+) ([]u8, []u8, []ValidatorUpdate) {
     _ = gnoland.gnoland_begin_block(mut app, RequestBeginBlock{
         hash: types.block_hash(blk),
         header: ABCIHeader{
@@ -2156,6 +2617,7 @@ func cons_apply_block_to_app(
             proposer_address: blk.header.proposer_address,
         },
     })
+    var d_res []ResponseDeliverTx = make([]ResponseDeliverTx, 0)
     var ti i64 = 0
     for ti < len(blk.txs) {
         tx_bz := blk.txs[ti].data
@@ -2194,34 +2656,42 @@ func cons_apply_block_to_app(
             }
         }
         dres := gnoland.gnoland_deliver_tx(mut app, RequestDeliverTx{tx: tx_bz})
+        push(mut d_res, dres)
         tx_hx := tmhash.sum_hex(tx_bz)
         var ok_s str = "true"
         if dres.base.code != 0 { ok_s = "false" }
         map_set(mut txs_by_hash, tx_hx, "{\"hash\":\"" + tx_hx + "\",\"height\":" + i64_to_str(blk.header.height) + ",\"ok\":" + ok_s + ",\"gas_used\":" + i64_to_str(dres.gas_used) + ",\"log\":\"" + vm.vm_json_escape(dres.base.log) + "\"}")
+        push(mut recent_tx_hashes, tx_hx)
         ti++
     }
-    _ = gnoland.gnoland_end_block(mut app, RequestEndBlock{height: blk.header.height})
+    eresp := gnoland.gnoland_end_block(mut app, RequestEndBlock{height: blk.header.height})
     cres := gnoland.gnoland_commit(mut app)
-    return cres.data
+    return cres.data, state.deliver_results_hash(d_res), eresp.validator_updates
 }
 
-// Validates a peer-proposed Block against Tendermint2 BFT2 consensus rules!
+// Validates a peer-proposed or catchup Block against ALL Tendermint2 BFT2 consensus rules!
 func cons_validate_proposal_block(
     blk Block,
     expected_hash []u8,
+    expected_parts_hdr PartSetHeader,
     chain_id str,
     cur_height i64,
     genesis_sec i64,
     genesis_nsec i64,
+    last_time_sec i64,
+    last_time_nsec i64,
     last_bid BlockID,
     last_total_txs i64,
+    last_app_hash []u8,
+    last_results_hash []u8,
     valset_last Ref[ValidatorSet],
     valset_cur Ref[ValidatorSet],
     valset_next Ref[ValidatorSet],
-    cp ConsensusParams
+    cp ConsensusParams,
+    allow_foreign_app_hash bool
 ) str {
     bh := types.block_hash(blk)
-    if !crypto.bytes_eq_ct(bh, expected_hash) {
+    if len(expected_hash) > 0 && !crypto.bytes_eq_ct(bh, expected_hash) {
         return "block hash mismatch with Proposal.BlockID.Hash"
     }
     if blk.header.version != "v1.0.0-rc.0" {
@@ -2236,8 +2706,17 @@ func cons_validate_proposal_block(
     if !types.block_id_equals(blk.header.last_block_id, last_bid) {
         return "wrong Block.Header.LastBlockID"
     }
+    if blk.header.num_txs != len(blk.txs) {
+        return "wrong Block.Header.NumTxs"
+    }
     if blk.header.total_txs != last_total_txs + len(blk.txs) {
         return "wrong Block.Header.TotalTxs"
+    }
+    if !crypto.bytes_eq_ct(blk.header.data_hash, types.txs_hash(blk.txs)) {
+        return "wrong Block.Header.DataHash"
+    }
+    if !crypto.bytes_eq_ct(blk.header.last_commit_hash, types.commit_hash(blk.last_commit)) {
+        return "wrong Block.Header.LastCommitHash"
     }
     if !crypto.bytes_eq_ct(blk.header.validators_hash, types.valset_hash(valset_cur)) {
         return "wrong Block.Header.ValidatorsHash"
@@ -2248,8 +2727,54 @@ func cons_validate_proposal_block(
     if !crypto.bytes_eq_ct(blk.header.consensus_hash, types.consensus_params_hash(cp)) {
         return "wrong Block.Header.ConsensusHash"
     }
+    if allow_foreign_app_hash {
+        if len(blk.header.app_hash) != 0 && len(blk.header.app_hash) != 32 {
+            return "invalid Block.Header.AppHash length"
+        }
+        if len(blk.header.last_results_hash) != 0 && len(blk.header.last_results_hash) != 32 {
+            return "invalid Block.Header.LastResultsHash length"
+        }
+    } else {
+        if !crypto.bytes_eq_ct(blk.header.app_hash, last_app_hash) {
+            return "wrong Block.Header.AppHash"
+        }
+        if !crypto.bytes_eq_ct(blk.header.last_results_hash, last_results_hash) {
+            return "wrong Block.Header.LastResultsHash"
+        }
+    }
+    _, _, has_prop := types.valset_get_by_address(valset_cur, blk.header.proposer_address)
+    if !has_prop {
+        return "Block.Header.ProposerAddress is not a validator"
+    }
+    // Enforce ConsensusParams.Block tx/data/block byte-size limits
+    var sum_tx_bytes i64 = 0
+    var ti i64 = 0
+    for ti < len(blk.txs) {
+        tlen := len(blk.txs[ti].data)
+        if cp.block.max_tx_bytes > 0 && tlen > cp.block.max_tx_bytes {
+            return "block tx exceeds MaxTxBytes"
+        }
+        sum_tx_bytes = sum_tx_bytes + tlen
+        if cp.block.max_data_bytes > 0 && sum_tx_bytes > cp.block.max_data_bytes {
+            return "block data exceeds MaxDataBytes"
+        }
+        ti++
+    }
+    if cp.block.max_block_bytes > 0 {
+        if len(types.encode_block_amino(blk)) > cp.block.max_block_bytes {
+            return "block exceeds MaxBlockBytes"
+        }
+    }
+    // Canonical PartSet header verification when validating a Proposal's PartSet
+    if expected_parts_hdr.total > 0 {
+        canon_ps := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
+        canon_hdr := types.part_set_header(canon_ps)
+        if canon_hdr.total != expected_parts_hdr.total || !crypto.bytes_eq_ct(canon_hdr.hash, expected_parts_hdr.hash) {
+            return "non-canonical Proposal PartSetHeader"
+        }
+    }
     if cur_height == 1 {
-        if len(blk.last_commit.precommits) != 0 {
+        if len(blk.last_commit.precommits) != 0 || !types.block_id_is_zero(blk.last_commit.block_id) {
             return "height 1 block must have empty LastCommit"
         }
         if blk.header.time_sec != genesis_sec || blk.header.time_nsec != genesis_nsec {
@@ -2259,6 +2784,9 @@ func cons_validate_proposal_block(
         verr := types.verify_commit(valset_last, chain_id, last_bid, cur_height - 1, blk.last_commit)
         if verr != "" {
             return "invalid LastCommit: " + verr
+        }
+        if blk.header.time_sec < last_time_sec || (blk.header.time_sec == last_time_sec && blk.header.time_nsec <= last_time_nsec) {
+            return "block time is not strictly greater than last_block_time"
         }
         msec, mnsec := types.commit_median_time(blk.last_commit, valset_last)
         if blk.header.time_sec != msec || blk.header.time_nsec != mnsec {
@@ -2276,16 +2804,17 @@ func cons_append_block_disk(db_file str, blk Block, commit Commit) {
 }
 
 type ConsPeerConn struct {
-    host         str
-    port         i64
-    is_outbound  bool
-    fd           i64
-    sc           Ref[SecretConnection]
-    rx_buf       []u8
-    moniker      str
-    peer_id      str
-    last_dial_ms i64
-    last_ping_ms i64
+    host              str
+    port              i64
+    is_outbound       bool
+    fd                i64
+    sc                Ref[SecretConnection]
+    mstream           Ref[MConnStreamState]
+    moniker           str
+    peer_id           str
+    last_dial_ms      i64
+    last_ping_ms      i64
+    last_nrs_reply_ms i64
 }
 
 type ConsPeerSlot struct {
@@ -2306,8 +2835,8 @@ func cons_parse_peers_csv(peers_csv str) []ConsPeerSlot {
                 push(mut out, ConsPeerSlot{
                     conn: new(ConsPeerConn{
                         host: h, port: p, is_outbound: true, fd: -1, sc: nil,
-                        rx_buf: make([]u8, 0), moniker: "", peer_id: "",
-                        last_dial_ms: 0, last_ping_ms: 0,
+                        mstream: netnode.new_mconn_stream_state(), moniker: "", peer_id: "",
+                        last_dial_ms: 0, last_ping_ms: 0, last_nrs_reply_ms: 0,
                     }),
                 })
             }
@@ -2322,8 +2851,47 @@ func cons_peer_close(mut p Ref[ConsPeerConn]) {
         _ = tcp_close(p.fd)
         p.fd = -1
         p.sc = nil
-        p.rx_buf = make([]u8, 0)
+        p.mstream = netnode.new_mconn_stream_state()
     }
+}
+
+func cons_count_inbound_open(peers []ConsPeerSlot) i64 {
+    var cnt i64 = 0
+    var i i64 = 0
+    for i < len(peers) {
+        p := peers[i].conn
+        if !is_nil(p) && !p.is_outbound && p.fd >= 0 {
+            cnt++
+        }
+        i++
+    }
+    return cnt
+}
+
+func cons_has_connected_peer_id(peers []ConsPeerSlot, pid str) bool {
+    if len(pid) == 0 { return false }
+    var i i64 = 0
+    for i < len(peers) {
+        p := peers[i].conn
+        if !is_nil(p) && p.fd >= 0 && p.peer_id == pid {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+func cons_compact_closed_inbound(peers []ConsPeerSlot) []ConsPeerSlot {
+    var out []ConsPeerSlot = make([]ConsPeerSlot, 0)
+    var i i64 = 0
+    for i < len(peers) {
+        p := peers[i].conn
+        if !is_nil(p) && (p.is_outbound || p.fd >= 0) {
+            push(mut out, peers[i])
+        }
+        i++
+    }
+    return out
 }
 
 func cons_peer_send_msg(mut p Ref[ConsPeerConn], ch u8, pay []u8) bool {
@@ -2414,6 +2982,54 @@ func cons_gossip_voteset_to_peer(mut p Ref[ConsPeerConn], vs Ref[VoteSet], cur_h
     }
 }
 
+// Loads independent P2P NodeKey from `node_key.json` if present, else derives a
+// domain-separated transport seed so P2P identity is decoupled from consensus PrivValidator key!
+func load_cons_node_key(data_dir str, pv_seed []u8) NodeKey {
+    var cand_path str = ""
+    if data_dir != "" {
+        if file_exists(data_dir + "/secrets/node_key.json") {
+            cand_path = data_dir + "/secrets/node_key.json"
+        } else if file_exists(data_dir + "/node_key.json") {
+            cand_path = data_dir + "/node_key.json"
+        }
+    }
+    if cand_path != "" {
+        raw_bz, rerr := storage.read_file_all(cand_path)
+        if rerr == "" {
+            priv, _, _, perr := parse_priv_validator_key_json(bytes_to_str(raw_bz))
+            if perr == "" && len(priv.seed) == 32 {
+                return NodeKey{priv_key: priv}
+            }
+        }
+    }
+    return p2p.node_key_from_seed(str_to_bytes("node-key:" + crypto.bytes_to_hex(pv_seed)))
+}
+
+// Removes ONLY transactions committed in `blk_txs` from pending mempool queue & dedup map.
+func cons_evict_committed_txs(mut pending []Bytes, mut seen Map[str, bool], blk_txs []Bytes) {
+    if len(blk_txs) == 0 || len(pending) == 0 {
+        return
+    }
+    var comm Map[str, bool] = make(Map[str, bool])
+    var ci i64 = 0
+    for ci < len(blk_txs) {
+        hx := tmhash.sum_hex(blk_txs[ci].data)
+        map_set(mut comm, hx, true)
+        map_del(mut seen, hx)
+        ci++
+    }
+    var kept []Bytes = make([]Bytes, 0)
+    var pi i64 = 0
+    for pi < len(pending) {
+        hx := tmhash.sum_hex(pending[pi].data)
+        if !map_has(comm, hx) {
+            push(mut kept, pending[pi])
+        }
+        pi++
+    }
+    pending = kept
+}
+
 func run_consensus_validator(
     genesis_path str,
     priv_val_key_path str,
@@ -2421,7 +3037,8 @@ func run_consensus_validator(
     p2p_listen_port i64,
     rpc_port i64,
     data_dir str,
-    moniker str
+    moniker str,
+    allow_foreign_app_hash bool
 ) i64 {
     if !file_exists(genesis_path) {
         print_str("consensus-val error: genesis file not found: " + genesis_path + "\n")
@@ -2482,7 +3099,7 @@ func run_consensus_validator(
         }
     }
 
-    // 3. Reload persisted blocks & priv_validator_state.json (restart crash recovery!)
+    // 3. Reload persisted blocks & priv_validator_state.json (fail-closed anti-double-sign!)
     var pv_state_path str = ""
     var blocks_db_path str = ""
     if data_dir != "" {
@@ -2490,7 +3107,12 @@ func run_consensus_validator(
         pv_state_path = data_dir + "/priv_validator_state.json"
         blocks_db_path = data_dir + "/cons_blocks.hex"
     }
-    var pv_state ConsPrivValState = load_cons_pv_state(pv_state_path)
+    pv_state0, pverr := load_cons_pv_state(pv_state_path)
+    if pverr != "" {
+        print_str("CRITICAL consensus-val error: " + pverr + "\n")
+        return 1
+    }
+    var pv_state ConsPrivValState = pv_state0
 
     var last_height i64 = 0
     var last_bid BlockID = types.zero_block_id()
@@ -2498,11 +3120,13 @@ func run_consensus_validator(
     var last_commit_round i64 = -1
     var last_total_txs i64 = 0
     var last_app_hash []u8 = make([]u8, 0)
+    var last_results_hash []u8 = make([]u8, 0)
     var last_time_sec i64 = gen_sec
     var last_time_nsec i64 = gen_nsec
     var blocks_by_height Map[i64, str] = make(Map[i64, str])
     var raw_blocks_by_height Map[i64, Block] = make(Map[i64, Block])
     var txs_by_hash Map[str, str] = make(Map[str, str])
+    var recent_tx_hashes []str = make([]str, 0)
 
     if blocks_db_path != "" && file_exists(blocks_db_path) {
         db_raw := file_read_text(blocks_db_path)
@@ -2521,9 +3145,21 @@ func run_consensus_validator(
                 blk_r, be := types.decode_block_amino(blk_bz)
                 cm_r, ce := types.decode_commit_amino(cm_bz)
                 if be == "" && ce == "" && blk_r.header.height == last_height + 1 {
-                    last_app_hash = cons_apply_block_to_app(mut app, chain_id, blk_r, mut tracked_addrs, mut txs_by_hash)
                     ps_r := types.block_make_part_set(blk_r, types.BLOCK_PART_SIZE_BYTES)
                     bid_r := BlockID{hash: types.block_hash(blk_r), parts_header: types.part_set_header(ps_r)}
+                    // Verify persisted +2/3 Ed25519 commit certificate before replaying block!
+                    if len(cm_r.precommits) == 0 {
+                        print_str("[AION_CONS] STOP disk replay at H=" + i64_to_str(blk_r.header.height) + ": missing commit signatures\n")
+                        break
+                    }
+                    cverr := types.verify_commit(valset_cur, chain_id, bid_r, blk_r.header.height, cm_r)
+                    if cverr != "" {
+                        print_str("[AION_CONS] STOP disk replay at H=" + i64_to_str(blk_r.header.height) + ": invalid commit: " + cverr + "\n")
+                        break
+                    }
+                    ah_r, rh_r, vu_r := cons_apply_block_to_app(mut app, chain_id, blk_r, mut tracked_addrs, mut txs_by_hash, mut recent_tx_hashes)
+                    last_app_hash = ah_r
+                    last_results_hash = rh_r
                     map_set(mut blocks_by_height, blk_r.header.height, format_tm2_block_result_json(blk_r, bid_r))
                     map_set(mut raw_blocks_by_height, blk_r.header.height, blk_r)
                     last_height = blk_r.header.height
@@ -2543,14 +3179,18 @@ func run_consensus_validator(
                     valset_last = types.valset_copy(valset_cur)
                     valset_cur = types.valset_copy(valset_next)
                     valset_next = types.valset_copy(valset_next)
+                    if len(vu_r) > 0 {
+                        nv_u, uerr := types.valset_update_with_changes(valset_next, vu_r)
+                        if uerr == "" { valset_next = nv_u }
+                    }
                     types.valset_increment_proposer_priority(mut valset_next, 1)
                 }
             }
         }
     }
 
-    // 4. Derive deterministic NodeKey for P2P SecretConnection & start 4-thread RpcPool!
-    nk := p2p.node_key_from_seed(pv_priv.seed)
+    // 4. Load independent NodeKey for P2P SecretConnection & start RpcPool!
+    nk := load_cons_node_key(data_dir, pv_priv.seed)
     node_id := p2p.node_key_id(nk)
     var rpc_fd i64 = -1
     var pool RpcPool = new_rpc_pool(empty_rpc_read_snapshot(chain_id, moniker, node_id))
@@ -2564,10 +3204,10 @@ func run_consensus_validator(
         init_snap := cons_build_snapshot(
             mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
             last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
-            false, "", "", valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
+            peers, p2p_listen_port > 0, valset_cur, blocks_by_height, txs_by_hash, recent_tx_hashes, tracked_addrs
         )
         rpc_pool_publish(pool, init_snap)
-        rpc_tids = spawn_rpc_worker_pool(rpc_fd, 4, pool)
+        rpc_tids = spawn_rpc_worker_pool(rpc_fd, 8, pool)
     }
 
     var p2p_lfd i64 = -1
@@ -2587,7 +3227,7 @@ func run_consensus_validator(
         " peers=" + peers_csv + " p2p_port=" + i64_to_str(p2p_listen_port) + " rpc=" + i64_to_str(rpc_port) + "\n")
     _ = flush_stdout()
 
-    // 5. Consensus state machine variables
+    // 5. Consensus state machine variables (with full HeightVoteSet + BFT2 PoL locking & valid block!)
     var cur_height i64 = last_height + 1
     var cur_round i64 = 0
     var cur_step i64 = CONS_STEP_PROPOSE
@@ -2599,6 +3239,19 @@ func run_consensus_validator(
     var prop_parts Ref[PartSet] = nil
     var has_prop_block bool = false
     var prop_block Block = types.make_block(types.empty_header(), make([]Bytes, 0), types.empty_commit())
+
+    var locked_round i64 = -1
+    var has_locked_block bool = false
+    var locked_block Block = types.make_block(types.empty_header(), make([]Bytes, 0), types.empty_commit())
+    var locked_parts Ref[PartSet] = nil
+    var locked_bid BlockID = types.zero_block_id()
+
+    var valid_round i64 = -1
+    var has_valid_block bool = false
+    var valid_block Block = types.make_block(types.empty_header(), make([]Bytes, 0), types.empty_commit())
+    var valid_parts Ref[PartSet] = nil
+    var valid_bid BlockID = types.zero_block_id()
+
     var sent_proposal bool = false
     var sent_prevote bool = false
     var sent_precommit bool = false
@@ -2606,15 +3259,17 @@ func run_consensus_validator(
     var precommit_wait_ms i64 = 0
     var buffered_parts []Part = make([]Part, 0)
     var pending_txs []Bytes = make([]Bytes, 0)
+    var pending_txs_seen Map[str, bool] = make(Map[str, bool])
     var outbound_txs_queue []Bytes = make([]Bytes, 0)
 
-    pv_set0, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
-    pc_set0, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
-    var cur_prevotes Ref[VoteSet] = pv_set0
-    var cur_precommits Ref[VoteSet] = pc_set0
+    var hvs Ref[HeightVoteSet] = consensus.new_height_vote_set(chain_id, cur_height, valset_cur)
+    var cur_prevotes Ref[VoteSet] = consensus.hvs_prevotes(mut hvs, cur_round)
+    var cur_precommits Ref[VoteSet] = consensus.hvs_precommits(mut hvs, cur_round)
 
     var last_nrs_ms i64 = 0
     var catchup_req_h i64 = 0
+    var catchup_req_ms i64 = 0
+    var catchup_buf Map[i64, Block] = make(Map[i64, Block])
 
     var chs []u8 = make([]u8, 0)
     push(mut chs, p2p.CH_BLOCKCHAIN)
@@ -2635,36 +3290,73 @@ func run_consensus_validator(
     }
 
     for sig_shutdown_requested() == 0 {
-        // 5a. Handle any pending slow/write HTTP RPC requests (never blocking consensus!)
-        slow_raw, has_slow := chan_try_recv(pool.slow_req)
+        // 5a. Handle any pending slow/write HTTP RPC requests via per-request reply channels!
+        slow_work, has_slow := chan_try_recv(pool.slow_req)
         if has_slow {
-            smethod, starget, sbody := parse_http_req(slow_raw)
+            smethod, starget, sbody := parse_http_req(slow_work.raw)
             spath, squery := split_target_path_query(starget)
             var sresp str = ""
             if spath == "/shutdown" {
                 sresp = http_resp(200, "OK", "application/json", "{\"shutdown\":true}")
-                _ = chan_send(pool.slow_resp, sresp)
+                rpc_reply_slow(slow_work, sresp)
                 break
+            } else if spath == "/tx" {
+                var hx str = weburl.url_query_get(squery, "hash")
+                if len(hx) >= 2 && str_slice(hx, 0, 2) == "0x" {
+                    hx = str_slice(hx, 2, len(hx))
+                }
+                if map_has(txs_by_hash, hx) {
+                    sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":" + map_get(txs_by_hash, hx) + "}")
+                } else {
+                    sresp = http_resp(404, "Not Found", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"error\":{\"code\":-32603,\"message\":\"tx not found\"}}")
+                }
+            } else if spath == "/block" || (smethod == "POST" && spath == "/" && json_extract_str(sbody, "method") == "block") {
+                var bh_q i64 = last_height
+                var rid_b str = "1"
+                if smethod == "POST" && spath == "/" {
+                    rid_b = json_extract_raw_id(sbody)
+                    bh_q = json_extract_str_or_i64(sbody, "height", last_height)
+                } else {
+                    hs := weburl.url_query_get(squery, "height")
+                    if hs != "" { bh_q = str_to_i64(hs) }
+                }
+                if bh_q <= 0 { bh_q = last_height }
+                if map_has(blocks_by_height, bh_q) {
+                    sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid_b + ",\"result\":" + map_get(blocks_by_height, bh_q) + "}")
+                } else {
+                    sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid_b + ",\"error\":{\"code\":-32603,\"message\":\"block not found for height " + i64_to_str(bh_q) + "\"}}")
+                }
             } else if spath == "/abci_query" || (smethod == "POST" && spath == "/" && json_extract_str(sbody, "method") == "abci_query") {
                 var qp str = ""
                 var qd []u8 = make([]u8, 0)
                 var rid str = "1"
+                var qh i64 = 0
+                var qpr bool = false
                 if smethod == "POST" && spath == "/" {
                     qp = json_extract_str(sbody, "path")
                     rid = json_extract_raw_id(sbody)
                     dr := json_extract_str(sbody, "data")
                     if len(dr) > 0 { qd = decode_base64_bytes(dr) }
+                    qh = json_extract_str_or_i64(sbody, "height", 0)
+                    qpr = str_find(sbody, "\"prove\":true") >= 0 || str_find(sbody, "\"prove\": true") >= 0
                 } else {
-                    qp = strip_outer_quotes(weburl.url_query_get(squery, "path"))
-                    qd = str_to_bytes(strip_outer_quotes(weburl.url_query_get(squery, "data")))
+                    qp = strip_outer_quotes(weburl.url_decode_basic(weburl.url_query_get(squery, "path")))
+                    qd = str_to_bytes(strip_outer_quotes(weburl.url_decode_basic(weburl.url_query_get(squery, "data"))))
+                    qhs := weburl.url_query_get(squery, "height")
+                    if qhs != "" { qh = str_to_i64(qhs) }
+                    qpr = weburl.url_query_get(squery, "prove") == "true"
                 }
-                qr := gnoland.gnoland_query(mut app, RequestQuery{path: qp, data: qd, height: 0, prove: false})
+                qr := gnoland.gnoland_query(mut app, RequestQuery{path: qp, data: qd, height: qh, prove: qpr})
                 sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid + ",\"result\":" + format_abci_query_result_amino_json(qr) + "}")
             } else if spath == "/abci_query_raw" {
-                qp := weburl.url_query_get(squery, "path")
-                qd := str_to_bytes(weburl.url_query_get(squery, "data"))
+                qp := weburl.url_decode_basic(weburl.url_query_get(squery, "path"))
+                qd := str_to_bytes(weburl.url_decode_basic(weburl.url_query_get(squery, "data")))
                 qr := gnoland.gnoland_query(mut app, RequestQuery{path: qp, data: qd, height: 0, prove: false})
-                sresp = http_resp(200, "OK", "text/plain", bytes_to_str(qr.value))
+                if qr.base.code != 0 {
+                    sresp = http_resp(404, "Not Found", "text/plain; charset=utf-8", qr.base.log)
+                } else {
+                    sresp = http_resp(200, "OK", "text/plain; charset=utf-8", bytes_to_str(qr.value))
+                }
             } else if spath == "/broadcast_tx_sync" || spath == "/broadcast_tx_async" || spath == "/broadcast_tx_commit" || (smethod == "POST" && spath == "/") {
                 var tx_raw_s str = ""
                 var rid str = "1"
@@ -2675,38 +3367,54 @@ func run_consensus_validator(
                     tx_raw_s = weburl.url_query_get(squery, "tx")
                 }
                 tx_bz := decode_tx_wire_auto(tx_raw_s)
-                if len(tx_bz) == 0 {
-                    sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid + ",\"error\":{\"code\":-32602,\"message\":\"empty or invalid tx\"}}")
+                if len(tx_bz) == 0 || (cp.block.max_tx_bytes > 0 && len(tx_bz) > cp.block.max_tx_bytes) {
+                    sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid + ",\"error\":{\"code\":-32602,\"message\":\"empty or oversized tx\"}}")
+                } else if len(pending_txs) >= MAX_PENDING_TXS {
+                    sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid + ",\"error\":{\"code\":-32603,\"message\":\"mempool full\"}}")
                 } else {
-                    push(mut pending_txs, merkle.bytes_of(tx_bz))
-                    push(mut outbound_txs_queue, merkle.bytes_of(tx_bz))
+                    chk := gnoland.gnoland_check_tx(mut app, RequestCheckTx{tx: tx_bz, check_typ: 0})
                     hb64 := gnoland.gnoland_encode_base64(tmhash.sum(tx_bz))
-                    sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid + ",\"result\":{\"error\":null,\"data\":null,\"log\":\"\",\"hash\":\"" + hb64 + "\"}}")
+                    if chk.base.code != 0 {
+                        err_js := "{\"@type\":\"/abci.StringError\",\"value\":\"" + vm.vm_json_escape(chk.base.log) + "\"}"
+                        sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid + ",\"result\":{\"error\":" + err_js + ",\"data\":null,\"log\":\"" + vm.vm_json_escape(chk.base.log) + "\",\"hash\":\"" + hb64 + "\"}}")
+                    } else {
+                        tx_hx := tmhash.sum_hex(tx_bz)
+                        if !map_has(pending_txs_seen, tx_hx) {
+                            map_set(mut pending_txs_seen, tx_hx, true)
+                            push(mut pending_txs, merkle.bytes_of(tx_bz))
+                            push(mut outbound_txs_queue, merkle.bytes_of(tx_bz))
+                        }
+                        sresp = http_resp(200, "OK", "application/json", "{\"jsonrpc\":\"2.0\",\"id\":" + rid + ",\"result\":{\"error\":null,\"data\":null,\"log\":\"\",\"hash\":\"" + hb64 + "\"}}")
+                    }
                 }
             } else {
                 sresp = http_resp(404, "Not Found", "application/json", "{\"error\":\"unsupported route\"}")
             }
-            _ = chan_send(pool.slow_resp, sresp)
+            rpc_reply_slow(slow_work, sresp)
         }
 
-        // 5b. Multi-Peer P2P: accept inbound peers & dial/reconnect any disconnected outbound peers!
+        // 5b. Multi-Peer P2P: compact closed inbound slots, accept authenticated inbound peers & dial outbound peers!
+        peers = cons_compact_closed_inbound(peers)
         now_conn_ms := time_ms()
-        if p2p_lfd >= 0 {
+        if p2p_lfd >= 0 && cons_count_inbound_open(peers) < MAX_INBOUND_PEERS {
             afd := tcp_accept_timeout(p2p_lfd, 5)
             if afd >= 0 {
-                _ = tcp_set_timeout(afd, 3000)
+                _ = tcp_set_timeout(afd, 1000)
                 sc_in0, serr_in := netnode.tcp_make_secret_connection(afd, nk)
                 if serr_in == "" {
                     var sc_in Ref[SecretConnection] = sc_in0
                     var rx_in []u8 = make([]u8, 0)
                     rem_in, nerr_in := netnode.tcp_exchange_node_info_stream(afd, mut sc_in, local_ni, mut rx_in)
-                    if nerr_in == "" {
+                    auth_id := crypto.address_to_bech32(crypto.ed25519_pubkey_address(sc_in.rem_pubkey))
+                    if nerr_in == "" && rem_in.network == chain_id && rem_in.net_address.id == auth_id && auth_id != node_id && !cons_has_connected_peer_id(peers, auth_id) {
                         _ = tcp_set_timeout(afd, 25)
+                        var ms_in Ref[MConnStreamState] = netnode.new_mconn_stream_state()
+                        ms_in.rx_buf = rx_in
                         var p_new Ref[ConsPeerConn] = new(ConsPeerConn{
                             host: rem_in.net_address.ip, port: rem_in.net_address.port,
-                            is_outbound: false, fd: afd, sc: sc_in, rx_buf: rx_in,
-                            moniker: rem_in.moniker, peer_id: rem_in.net_address.id,
-                            last_dial_ms: now_conn_ms, last_ping_ms: now_conn_ms,
+                            is_outbound: false, fd: afd, sc: sc_in, mstream: ms_in,
+                            moniker: rem_in.moniker, peer_id: auth_id,
+                            last_dial_ms: now_conn_ms, last_ping_ms: now_conn_ms, last_nrs_reply_ms: 0,
                         })
                         push(mut peers, ConsPeerSlot{conn: p_new})
                         print_str("[AION_CONS] PEER_ACCEPTED remote=" + p_new.moniker + " id=" + p_new.peer_id + " at H=" + i64_to_str(cur_height) + " R=" + i64_to_str(cur_round) + "\n")
@@ -2714,11 +3422,10 @@ func run_consensus_validator(
                         _ = cons_peer_send_msg(mut p_new, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, cur_step, 0, last_commit_round))
                         _ = cons_peer_send_msg(mut p_new, p2p.CH_BLOCKCHAIN, blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_REQUEST, height: 0, block: blockchain.empty_block()}))
                         if rpc_port > 0 {
-                            ccnt, cmon, cpid := cons_connected_summary(peers)
                             snap_in := cons_build_snapshot(
                                 mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
                                 last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
-                                ccnt > 0, cmon, cpid, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
+                                peers, p2p_listen_port > 0, valset_cur, blocks_by_height, txs_by_hash, recent_tx_hashes, tracked_addrs
                             )
                             rpc_pool_publish(pool, snap_in)
                         }
@@ -2738,19 +3445,23 @@ func run_consensus_validator(
                 pd.last_dial_ms = now_conn_ms
                 cfd := tcp_connect(pd.host, pd.port)
                 if cfd >= 0 {
-                    _ = tcp_set_timeout(cfd, 3000)
+                    _ = tcp_set_timeout(cfd, 1500)
                     sc0, serr := netnode.tcp_make_secret_connection(cfd, nk)
                     if serr == "" {
                         var rx0 []u8 = make([]u8, 0)
                         var sc_tmp Ref[SecretConnection] = sc0
                         rem_ni, nerr := netnode.tcp_exchange_node_info_stream(cfd, mut sc_tmp, local_ni, mut rx0)
-                        if nerr == "" {
+                        auth_id := crypto.address_to_bech32(crypto.ed25519_pubkey_address(sc_tmp.rem_pubkey))
+                        if nerr == "" && rem_ni.network == chain_id && rem_ni.net_address.id == auth_id && auth_id != node_id && !cons_has_connected_peer_id(peers, auth_id) {
+                            var ms_out Ref[MConnStreamState] = netnode.new_mconn_stream_state()
+                            ms_out.rx_buf = rx0
                             pd.fd = cfd
                             pd.sc = sc_tmp
-                            pd.rx_buf = rx0
+                            pd.mstream = ms_out
                             pd.moniker = rem_ni.moniker
-                            pd.peer_id = rem_ni.net_address.id
+                            pd.peer_id = auth_id
                             pd.last_ping_ms = now_conn_ms
+                            pd.last_nrs_reply_ms = 0
                             _ = tcp_set_timeout(cfd, 25)
                             print_str("[AION_CONS] PEER_CONNECTED remote=" + pd.moniker + " id=" + pd.peer_id + " at H=" + i64_to_str(cur_height) + " R=" + i64_to_str(cur_round) + "\n")
                             _ = flush_stdout()
@@ -2758,11 +3469,10 @@ func run_consensus_validator(
                             _ = cons_peer_send_msg(mut pd, p2p.CH_BLOCKCHAIN, blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_REQUEST, height: 0, block: blockchain.empty_block()}))
                             last_nrs_ms = now_conn_ms
                             if rpc_port > 0 {
-                                ccnt, cmon, cpid := cons_connected_summary(peers)
                                 snap_c := cons_build_snapshot(
                                     mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
                                     last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
-                                    ccnt > 0, cmon, cpid, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
+                                    peers, p2p_listen_port > 0, valset_cur, blocks_by_height, txs_by_hash, recent_tx_hashes, tracked_addrs
                                 )
                                 rpc_pool_publish(pool, snap_c)
                             }
@@ -2802,54 +3512,83 @@ func run_consensus_validator(
         proposer_v, _ := types.valset_get_proposer(vs_r)
         i_am_proposer := crypto.address_equals(proposer_v.address, pv_addr)
 
-        // 5d. If we are Proposer for (cur_height, cur_round) and haven't proposed yet -> build & broadcast Block + Proposal + BlockParts + Prevote!
+        // 5d. If we are Proposer for (cur_height, cur_round) and haven't proposed yet ->
+        // re-propose valid_block (with pol_round = valid_round) if present, else build fresh block!
         if i_am_proposer && !sent_proposal {
+            var blk_mine Block = types.make_block(types.empty_header(), make([]Bytes, 0), types.empty_commit())
+            var ps_mine Ref[PartSet] = nil
+            var bid_mine BlockID = types.zero_block_id()
+            var prop_pol_round i64 = -1
             var b_sec i64 = gen_sec
             var b_nsec i64 = gen_nsec
-            if cur_height > 1 {
-                b_sec, b_nsec = types.commit_median_time(last_commit, valset_last)
+            if has_valid_block && !is_nil(valid_parts) {
+                blk_mine = valid_block
+                ps_mine = valid_parts
+                bid_mine = valid_bid
+                prop_pol_round = valid_round
+                b_sec = blk_mine.header.time_sec
+                b_nsec = blk_mine.header.time_nsec
+            } else {
+                if cur_height > 1 {
+                    b_sec, b_nsec = types.commit_median_time(last_commit, valset_last)
+                }
+                var blk_txs []Bytes = make([]Bytes, 0)
+                var data_cap i64 = cp.block.max_data_bytes
+                if data_cap <= 0 { data_cap = 2000000 }
+                var sum_b i64 = 0
+                var t_i i64 = 0
+                for t_i < len(pending_txs) {
+                    tl := len(pending_txs[t_i].data)
+                    if (cp.block.max_tx_bytes <= 0 || tl <= cp.block.max_tx_bytes) && sum_b + tl <= data_cap {
+                        push(mut blk_txs, pending_txs[t_i])
+                        sum_b = sum_b + tl
+                    }
+                    t_i++
+                }
+                hdr := Header{
+                    version: "v1.0.0-rc.0",
+                    chain_id: chain_id,
+                    height: cur_height,
+                    time_sec: b_sec,
+                    time_nsec: b_nsec,
+                    num_txs: len(blk_txs),
+                    total_txs: last_total_txs + len(blk_txs),
+                    app_version: "",
+                    last_block_id: last_bid,
+                    last_commit_hash: make([]u8, 0),
+                    data_hash: make([]u8, 0),
+                    validators_hash: types.valset_hash(valset_cur),
+                    next_validators_hash: types.valset_hash(valset_next),
+                    consensus_hash: types.consensus_params_hash(cp),
+                    app_hash: last_app_hash,
+                    last_results_hash: last_results_hash,
+                    proposer_address: pv_addr,
+                }
+                var lc_use Commit = types.empty_commit()
+                if cur_height > 1 { lc_use = last_commit }
+                blk_mine = types.make_block(hdr, blk_txs, lc_use)
+                ps_mine = types.block_make_part_set(blk_mine, types.BLOCK_PART_SIZE_BYTES)
+                bid_mine = BlockID{hash: types.block_hash(blk_mine), parts_header: types.part_set_header(ps_mine)}
             }
-            var blk_txs []Bytes = make([]Bytes, 0)
-            var t_i i64 = 0
-            for t_i < len(pending_txs) {
-                push(mut blk_txs, pending_txs[t_i])
-                t_i++
-            }
-            hdr := Header{
-                version: "v1.0.0-rc.0",
-                chain_id: chain_id,
-                height: cur_height,
-                time_sec: b_sec,
-                time_nsec: b_nsec,
-                num_txs: len(blk_txs),
-                total_txs: last_total_txs + len(blk_txs),
-                app_version: "",
-                last_block_id: last_bid,
-                last_commit_hash: make([]u8, 0),
-                data_hash: make([]u8, 0),
-                validators_hash: types.valset_hash(valset_cur),
-                next_validators_hash: types.valset_hash(valset_next),
-                consensus_hash: types.consensus_params_hash(cp),
-                app_hash: last_app_hash,
-                last_results_hash: make([]u8, 0),
-                proposer_address: pv_addr,
-            }
-            var lc_use Commit = types.empty_commit()
-            if cur_height > 1 { lc_use = last_commit }
-            blk_mine := types.make_block(hdr, blk_txs, lc_use)
-            ps_mine := types.block_make_part_set(blk_mine, types.BLOCK_PART_SIZE_BYTES)
-            bid_mine := BlockID{hash: types.block_hash(blk_mine), parts_header: types.part_set_header(ps_mine)}
 
             p_sec, p_nsec := compute_bft_vote_time(b_sec, b_nsec, cp.block.time_iota_ms)
             var my_prop Proposal = Proposal{
-                height: cur_height, round: cur_round, pol_round: -1,
+                height: cur_height, round: cur_round, pol_round: prop_pol_round,
                 block_id: bid_mine, timestamp_sec: p_sec, timestamp_nsec: p_nsec,
                 signature: make([]u8, 0),
             }
             psb, psbe := types.proposal_sign_bytes(chain_id, my_prop)
-            if psbe == "" {
+            if psbe != "" {
+                print_str("[AION_CONS] SIGN_PROPOSAL_ERR: " + psbe + "\n")
+                _ = flush_stdout()
+                sent_proposal = true
+            } else {
                 psig, nst_p, serr_p := cons_pv_sign_hrs(pv_priv, pv_state_path, pv_state, cur_height, cur_round, 1, psb)
-                if serr_p == "" {
+                if serr_p != "" {
+                    print_str("[AION_CONS] PV_SIGN_PROPOSAL_ERR: " + serr_p + "\n")
+                    _ = flush_stdout()
+                    sent_proposal = true
+                } else {
                     pv_state = nst_p
                     my_prop.signature = psig
                     cur_proposal = my_prop
@@ -2860,7 +3599,6 @@ func run_consensus_validator(
                     sent_proposal = true
                     cur_step = CONS_STEP_PROPOSE
 
-                    // Broadcast NewRoundStep + ProposalMessage + all BlockPartMessages to ALL peers!
                     cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round), -1)
                     cons_broadcast_msg(peers, p2p.CH_CONS_DATA, types.encode_proposal_msg_any(my_prop), -1)
                     var pi i64 = 0
@@ -2868,14 +3606,26 @@ func run_consensus_validator(
                         cons_broadcast_msg(peers, p2p.CH_CONS_DATA, types.encode_block_part_msg_any(cur_height, cur_round, ps_mine.parts[pi]), -1)
                         pi++
                     }
-                    print_str("[AION_CONS] PROPOSED height=" + i64_to_str(cur_height) + " round=" + i64_to_str(cur_round) + " hash=" + crypto.bytes_to_hex(bid_mine.hash) + " parts=" + i64_to_str(ps_mine.total) + "\n")
+                    print_str("[AION_CONS] PROPOSED height=" + i64_to_str(cur_height) + " round=" + i64_to_str(cur_round) + " pol=" + i64_to_str(prop_pol_round) + " hash=" + crypto.bytes_to_hex(bid_mine.hash) + " parts=" + i64_to_str(ps_mine.total) + "\n")
                     _ = flush_stdout()
 
-                    // Immediately sign & broadcast our Prevote for our proposal!
-                    v_sec, v_nsec := compute_bft_vote_time(b_sec, b_nsec, cp.block.time_iota_ms)
+                    // Respect BFT2 lock safety even when proposing!
+                    var pv_bid BlockID = bid_mine
+                    var pv_tsec i64 = b_sec
+                    var pv_tnsec i64 = b_nsec
+                    if has_locked_block {
+                        var same_l i64 = 0
+                        if types.block_id_equals(bid_mine, locked_bid) { same_l = 1 }
+                        if !consensus.bft_lock_safety_can_prevote(locked_round, prop_pol_round, same_l) {
+                            pv_bid = locked_bid
+                            pv_tsec = locked_block.header.time_sec
+                            pv_tnsec = locked_block.header.time_nsec
+                        }
+                    }
+                    v_sec, v_nsec := compute_bft_vote_time(pv_tsec, pv_tnsec, cp.block.time_iota_ms)
                     var my_pv Vote = Vote{
                         vote_type: types.PREVOTE_TYPE, height: cur_height, round: cur_round,
-                        block_id: bid_mine, timestamp_sec: v_sec, timestamp_nsec: v_nsec,
+                        block_id: pv_bid, timestamp_sec: v_sec, timestamp_nsec: v_nsec,
                         validator_address: pv_addr, validator_index: my_val_idx, signature: make([]u8, 0),
                     }
                     vsb, vsbe := types.vote_sign_bytes(chain_id, my_pv)
@@ -2884,20 +3634,27 @@ func run_consensus_validator(
                         if serr_v == "" {
                             pv_state = nst_v
                             my_pv.signature = vsig
-                            _, _, _ = types.vote_set_add_vote(mut cur_prevotes, my_pv)
+                            _, _, _ = consensus.hvs_add_vote(mut hvs, my_pv)
                             sent_prevote = true
                             cur_step = CONS_STEP_PREVOTE
                             cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round), -1)
                             cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx), -1)
                             cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pv), -1)
+                        } else {
+                            print_str("[AION_CONS] PV_SIGN_PREVOTE_ERR: " + serr_v + "\n")
+                            _ = flush_stdout()
+                            sent_prevote = true
                         }
                     }
                 }
             }
         }
 
-        // 5e. Periodic NRS heartbeat & Ping keepalive across all connected peers!
+        // 5e. Periodic NRS heartbeat, catchup timeout reset, & Ping keepalive across all connected peers!
         now_ms := time_ms()
+        if catchup_req_h > 0 && now_ms - catchup_req_ms >= 3000 {
+            catchup_req_h = 0
+        }
         if now_ms - last_nrs_ms >= 600 {
             secs_elapsed := (now_ms - height_start_ms) / 1000
             cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, cur_step, secs_elapsed, last_commit_round), -1)
@@ -2913,36 +3670,48 @@ func run_consensus_validator(
             pg_i++
         }
 
-        // 5f. Proposal timeout when waiting for peer proposer
-        if !i_am_proposer && !sent_prevote && (now_ms - round_start_ms >= 2200) {
-            v_sec, v_nsec := compute_bft_vote_time(last_time_sec, last_time_nsec, cp.block.time_iota_ms)
-            var nil_pv Vote = Vote{
+        // 5f. Proposal timeout (prevotes locked_block if locked, else nil; also prevents proposer sign-err wedge)
+        if !sent_prevote && (!i_am_proposer || sent_proposal) && (now_ms - round_start_ms >= 2200) {
+            var to_bid BlockID = types.zero_block_id()
+            var to_sec i64 = last_time_sec
+            var to_nsec i64 = last_time_nsec
+            if has_locked_block {
+                to_bid = locked_bid
+                to_sec = locked_block.header.time_sec
+                to_nsec = locked_block.header.time_nsec
+            }
+            v_sec, v_nsec := compute_bft_vote_time(to_sec, to_nsec, cp.block.time_iota_ms)
+            var to_pv Vote = Vote{
                 vote_type: types.PREVOTE_TYPE, height: cur_height, round: cur_round,
-                block_id: types.zero_block_id(), timestamp_sec: v_sec, timestamp_nsec: v_nsec,
+                block_id: to_bid, timestamp_sec: v_sec, timestamp_nsec: v_nsec,
                 validator_address: pv_addr, validator_index: my_val_idx, signature: make([]u8, 0),
             }
-            vsb, vsbe := types.vote_sign_bytes(chain_id, nil_pv)
+            vsb, vsbe := types.vote_sign_bytes(chain_id, to_pv)
             if vsbe == "" {
                 vsig, nst_v, serr_v := cons_pv_sign_hrs(pv_priv, pv_state_path, pv_state, cur_height, cur_round, 2, vsb)
                 if serr_v == "" {
                     pv_state = nst_v
-                    nil_pv.signature = vsig
-                    _, _, _ = types.vote_set_add_vote(mut cur_prevotes, nil_pv)
+                    to_pv.signature = vsig
+                    _, _, _ = consensus.hvs_add_vote(mut hvs, to_pv)
                     sent_prevote = true
                     cur_step = CONS_STEP_PREVOTE
                     cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round), -1)
                     cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx), -1)
-                    cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(nil_pv), -1)
+                    cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(to_pv), -1)
+                } else {
+                    print_str("[AION_CONS] PV_SIGN_TIMEOUT_PV_ERR: " + serr_v + "\n")
+                    _ = flush_stdout()
+                    sent_prevote = true
                 }
             }
         }
 
-        // 5g. Poll encrypted MConnection packets from ALL connected peers (draining bursts + relaying!)
+        // 5g. Poll encrypted MConnection packets from ALL connected peers via lossless stateful stream reader!
         var jump_round i64 = -1
         var pi_rx i64 = 0
         for pi_rx < len(peers) {
             var pcur Ref[ConsPeerConn] = peers[pi_rx].conn
-            if is_nil(pcur) || pcur.fd < 0 || is_nil(pcur.sc) {
+            if is_nil(pcur) || pcur.fd < 0 || is_nil(pcur.sc) || is_nil(pcur.mstream) {
                 pi_rx++
                 continue
             }
@@ -2950,10 +3719,10 @@ func run_consensus_validator(
             for burst < 8 {
                 if pcur.fd < 0 || is_nil(pcur.sc) { break }
                 var sc_r Ref[SecretConnection] = pcur.sc
-                var rx_r []u8 = pcur.rx_buf
-                kind, ch, pay, rerr := netnode.tcp_mconn_recv_packet_stream(pcur.fd, mut sc_r, mut rx_r)
+                var ms_r Ref[MConnStreamState] = pcur.mstream
+                kind, ch, pay, rerr := netnode.tcp_mconn_recv_packet_stateful(pcur.fd, mut sc_r, mut ms_r)
                 pcur.sc = sc_r
-                pcur.rx_buf = rx_r
+                pcur.mstream = ms_r
                 if rerr != "" {
                     if str_find(rerr, "eof") >= 0 || str_find(rerr, "timeout") >= 0 {
                         break
@@ -2975,20 +3744,15 @@ func run_consensus_validator(
                     }
                 } else if ch == p2p.CH_MEMPOOL {
                     tx_bz, mok := p2p.decode_mempool_tx_msg(pay)
-                    if mok && len(tx_bz) > 0 {
-                        // Deduplicate & relay mempool tx across peers
-                        var dup_tx bool = false
-                        var dti i64 = 0
-                        for dti < len(pending_txs) {
-                            if crypto.bytes_eq_ct(pending_txs[dti].data, tx_bz) {
-                                dup_tx = true
-                                break
+                    if mok && len(tx_bz) > 0 && (cp.block.max_tx_bytes <= 0 || len(tx_bz) <= cp.block.max_tx_bytes) && len(pending_txs) < MAX_PENDING_TXS {
+                        tx_hx := tmhash.sum_hex(tx_bz)
+                        if !map_has(pending_txs_seen, tx_hx) {
+                            chk_m := gnoland.gnoland_check_tx(mut app, RequestCheckTx{tx: tx_bz, check_typ: 0})
+                            if chk_m.base.code == 0 {
+                                map_set(mut pending_txs_seen, tx_hx, true)
+                                push(mut pending_txs, merkle.bytes_of(tx_bz))
+                                cons_broadcast_msg(peers, p2p.CH_MEMPOOL, pay, pi_rx)
                             }
-                            dti++
-                        }
-                        if !dup_tx {
-                            push(mut pending_txs, merkle.bytes_of(tx_bz))
-                            cons_broadcast_msg(peers, p2p.CH_MEMPOOL, pay, pi_rx)
                         }
                     }
                 } else if ch == p2p.CH_BLOCKCHAIN {
@@ -2998,10 +3762,13 @@ func run_consensus_validator(
                             sresp := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_STATUS_RESPONSE, height: last_height, block: blockchain.empty_block()})
                             _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, sresp)
                         } else if wm.kind == blockchain.BC_MSG_STATUS_RESPONSE {
-                            if wm.height >= cur_height && catchup_req_h != cur_height {
+                            if wm.height >= cur_height + 1 && catchup_req_h == 0 {
                                 catchup_req_h = cur_height
-                                breq := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height, block: blockchain.empty_block()})
-                                _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq)
+                                catchup_req_ms = time_ms()
+                                breq1 := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height, block: blockchain.empty_block()})
+                                breq2 := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height + 1, block: blockchain.empty_block()})
+                                _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq1)
+                                _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq2)
                             }
                         } else if wm.kind == blockchain.BC_MSG_BLOCK_REQUEST {
                             if map_has(raw_blocks_by_height, wm.height) {
@@ -3011,51 +3778,105 @@ func run_consensus_validator(
                                 nresp := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_NO_BLOCK, height: wm.height, block: blockchain.empty_block()})
                                 _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, nresp)
                             }
-                        } else if wm.kind == blockchain.BC_MSG_BLOCK_RESPONSE {
-                            if wm.block.header.height == cur_height {
-                                ps_c := types.block_make_part_set(wm.block, types.BLOCK_PART_SIZE_BYTES)
-                                bid_c := BlockID{hash: types.block_hash(wm.block), parts_header: types.part_set_header(ps_c)}
-                                last_app_hash = cons_apply_block_to_app(mut app, chain_id, wm.block, mut tracked_addrs, mut txs_by_hash)
-                                map_set(mut blocks_by_height, wm.block.header.height, format_tm2_block_result_json(wm.block, bid_c))
-                                map_set(mut raw_blocks_by_height, wm.block.header.height, wm.block)
-                                cons_append_block_disk(blocks_db_path, wm.block, types.empty_commit())
-                                last_height = wm.block.header.height
-                                last_bid = bid_c
-                                last_total_txs = last_total_txs + len(wm.block.txs)
-                                last_time_sec = wm.block.header.time_sec
-                                last_time_nsec = wm.block.header.time_nsec
-                                valset_last = types.valset_copy(valset_cur)
-                                valset_cur = types.valset_copy(valset_next)
-                                valset_next = types.valset_copy(valset_next)
-                                types.valset_increment_proposer_priority(mut valset_next, 1)
-                                cur_height = last_height + 1
-                                cur_round = 0
+                        } else if wm.kind == blockchain.BC_MSG_NO_BLOCK {
+                            if catchup_req_h > 0 && (wm.height == cur_height || wm.height == cur_height + 1) {
                                 catchup_req_h = 0
-                                has_proposal = false
-                                has_prop_block = false
-                                prop_parts = nil
-                                sent_proposal = false
-                                sent_prevote = false
-                                sent_precommit = false
-                                prevote_wait_ms = 0
-                                precommit_wait_ms = 0
-                                buffered_parts = make([]Part, 0)
-                                pv_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
-                                pc_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
-                                cur_prevotes = pv_n
-                                cur_precommits = pc_n
-                                round_start_ms = time_ms()
-                                height_start_ms = round_start_ms
-                                if rpc_port > 0 {
-                                    ccnt, cmon, cpid := cons_connected_summary(peers)
-                                    snap_cu := cons_build_snapshot(
-                                        mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
-                                        last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
-                                        ccnt > 0, cmon, cpid, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
-                                    )
-                                    rpc_pool_publish(pool, snap_cu)
+                            }
+                        } else if wm.kind == blockchain.BC_MSG_BLOCK_RESPONSE {
+                            bh_in := wm.block.header.height
+                            if catchup_req_h > 0 && (bh_in == cur_height || bh_in == cur_height + 1) {
+                                map_set(mut catchup_buf, bh_in, wm.block)
+                                if map_has(catchup_buf, cur_height) && !map_has(catchup_buf, cur_height + 1) {
+                                    breq_n := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height + 1, block: blockchain.empty_block()})
+                                    _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq_n)
                                 }
-                                break
+                                // Verify (H, H+1) pair with FULL cons_validate_proposal_block + +2/3 Ed25519 commit verify BEFORE executing!
+                                if map_has(catchup_buf, cur_height) && map_has(catchup_buf, cur_height + 1) {
+                                    blk_h := map_get(catchup_buf, cur_height)
+                                    blk_h1 := map_get(catchup_buf, cur_height + 1)
+                                    ps_c := types.block_make_part_set(blk_h, types.BLOCK_PART_SIZE_BYTES)
+                                    bid_c := BlockID{hash: types.block_hash(blk_h), parts_header: types.part_set_header(ps_c)}
+                                    bverr := cons_validate_proposal_block(
+                                        blk_h, bid_c.hash, bid_c.parts_header, chain_id, cur_height,
+                                        gen_sec, gen_nsec, last_time_sec, last_time_nsec, last_bid, last_total_txs,
+                                        last_app_hash, last_results_hash, valset_last, valset_cur, valset_next, cp, allow_foreign_app_hash
+                                    )
+                                    cverr := types.verify_commit(valset_cur, chain_id, bid_c, cur_height, blk_h1.last_commit)
+                                    if bverr != "" || cverr != "" {
+                                        print_str("[AION_CONS] REJECT_CATCHUP_BLOCK H=" + i64_to_str(cur_height) + " berr=" + bverr + " cerr=" + cverr + "\n")
+                                        _ = flush_stdout()
+                                        map_del(mut catchup_buf, cur_height)
+                                        map_del(mut catchup_buf, cur_height + 1)
+                                        catchup_req_h = 0
+                                    } else {
+                                        ah_c, rh_c, vu_c := cons_apply_block_to_app(mut app, chain_id, blk_h, mut tracked_addrs, mut txs_by_hash, mut recent_tx_hashes)
+                                        last_app_hash = ah_c
+                                        last_results_hash = rh_c
+                                        map_set(mut blocks_by_height, cur_height, format_tm2_block_result_json(blk_h, bid_c))
+                                        map_set(mut raw_blocks_by_height, cur_height, blk_h)
+                                        cons_append_block_disk(blocks_db_path, blk_h, blk_h1.last_commit)
+                                        cons_evict_committed_txs(mut pending_txs, mut pending_txs_seen, blk_h.txs)
+                                        last_height = cur_height
+                                        last_bid = bid_c
+                                        last_commit = blk_h1.last_commit
+                                        last_commit_round = 0
+                                        var cr_i i64 = 0
+                                        for cr_i < len(last_commit.precommits) {
+                                            if cr_i < len(last_commit.has_vote) && last_commit.has_vote[cr_i] == 1 {
+                                                last_commit_round = last_commit.precommits[cr_i].round
+                                                break
+                                            }
+                                            cr_i++
+                                        }
+                                        last_total_txs = last_total_txs + len(blk_h.txs)
+                                        last_time_sec = blk_h.header.time_sec
+                                        last_time_nsec = blk_h.header.time_nsec
+                                        valset_last = types.valset_copy(valset_cur)
+                                        valset_cur = types.valset_copy(valset_next)
+                                        valset_next = types.valset_copy(valset_next)
+                                        if len(vu_c) > 0 {
+                                            nv_u, uerr := types.valset_update_with_changes(valset_next, vu_c)
+                                            if uerr == "" { valset_next = nv_u }
+                                        }
+                                        types.valset_increment_proposer_priority(mut valset_next, 1)
+                                        map_del(mut catchup_buf, cur_height)
+                                        cur_height = last_height + 1
+                                        cur_round = 0
+                                        cur_step = CONS_STEP_PROPOSE
+                                        catchup_req_h = 0
+                                        has_proposal = false
+                                        has_prop_block = false
+                                        prop_parts = nil
+                                        locked_round = -1
+                                        has_locked_block = false
+                                        locked_parts = nil
+                                        locked_bid = types.zero_block_id()
+                                        valid_round = -1
+                                        has_valid_block = false
+                                        valid_parts = nil
+                                        valid_bid = types.zero_block_id()
+                                        sent_proposal = false
+                                        sent_prevote = false
+                                        sent_precommit = false
+                                        prevote_wait_ms = 0
+                                        precommit_wait_ms = 0
+                                        buffered_parts = make([]Part, 0)
+                                        hvs = consensus.new_height_vote_set(chain_id, cur_height, valset_cur)
+                                        cur_prevotes = consensus.hvs_prevotes(mut hvs, cur_round)
+                                        cur_precommits = consensus.hvs_precommits(mut hvs, cur_round)
+                                        round_start_ms = time_ms()
+                                        height_start_ms = round_start_ms
+                                        if rpc_port > 0 {
+                                            snap_cu := cons_build_snapshot(
+                                                mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
+                                                last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
+                                                peers, p2p_listen_port > 0, valset_cur, blocks_by_height, txs_by_hash, recent_tx_hashes, tracked_addrs
+                                            )
+                                            rpc_pool_publish(pool, snap_cu)
+                                        }
+                                        break
+                                    }
+                                }
                             }
                         }
                     }
@@ -3065,25 +3886,31 @@ func run_consensus_validator(
                         if env.type_url == types.TYPE_URL_NEW_ROUND_STEP {
                             ph, pr, pstep, _, _, nderr := types.decode_new_round_step_value(env.value)
                             if nderr == "" {
-                                if ph == cur_height && pr > cur_round && pr > jump_round {
-                                    jump_round = pr
-                                } else if ph == cur_height && pr == cur_round {
-                                    if has_proposal && !is_nil(prop_parts) && pstep <= CONS_STEP_PROPOSE {
-                                        _ = cons_peer_send_msg(mut pcur, p2p.CH_CONS_DATA, types.encode_proposal_msg_any(cur_proposal))
-                                        var rpi i64 = 0
-                                        for rpi < prop_parts.total {
-                                            if prop_parts.has_part[rpi] == 1 {
-                                                _ = cons_peer_send_msg(mut pcur, p2p.CH_CONS_DATA, types.encode_block_part_msg_any(cur_height, cur_round, prop_parts.parts[rpi]))
+                                // Never jump_round on unauthenticated NRS! Rate-limit gossip replies per peer.
+                                if ph == cur_height && pr == cur_round {
+                                    t_nrs := time_ms()
+                                    if t_nrs - pcur.last_nrs_reply_ms >= 500 {
+                                        pcur.last_nrs_reply_ms = t_nrs
+                                        if has_proposal && !is_nil(prop_parts) && pstep <= CONS_STEP_PROPOSE {
+                                            _ = cons_peer_send_msg(mut pcur, p2p.CH_CONS_DATA, types.encode_proposal_msg_any(cur_proposal))
+                                            var rpi i64 = 0
+                                            for rpi < prop_parts.total {
+                                                if prop_parts.has_part[rpi] == 1 {
+                                                    _ = cons_peer_send_msg(mut pcur, p2p.CH_CONS_DATA, types.encode_block_part_msg_any(cur_height, cur_round, prop_parts.parts[rpi]))
+                                                }
+                                                rpi++
                                             }
-                                            rpi++
                                         }
+                                        cons_gossip_voteset_to_peer(mut pcur, cur_prevotes, cur_height, cur_round, types.PREVOTE_TYPE)
+                                        cons_gossip_voteset_to_peer(mut pcur, cur_precommits, cur_height, cur_round, types.PRECOMMIT_TYPE)
                                     }
-                                    cons_gossip_voteset_to_peer(mut pcur, cur_prevotes, cur_height, cur_round, types.PREVOTE_TYPE)
-                                    cons_gossip_voteset_to_peer(mut pcur, cur_precommits, cur_height, cur_round, types.PRECOMMIT_TYPE)
-                                } else if ph > cur_height && catchup_req_h != cur_height {
+                                } else if ph > cur_height + 1 && catchup_req_h == 0 {
                                     catchup_req_h = cur_height
-                                    breq := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height, block: blockchain.empty_block()})
-                                    _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq)
+                                    catchup_req_ms = time_ms()
+                                    breq1 := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height, block: blockchain.empty_block()})
+                                    breq2 := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height + 1, block: blockchain.empty_block()})
+                                    _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq1)
+                                    _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq2)
                                 }
                             }
                         }
@@ -3093,11 +3920,10 @@ func run_consensus_validator(
                     if eerr == "" {
                         if env.type_url == types.TYPE_URL_PROPOSAL_MSG {
                             p_in, pe := types.decode_proposal_msg_value(env.value)
-                            if pe == "" && p_in.height == cur_height {
-                                if p_in.round > cur_round && p_in.round > jump_round {
-                                    jump_round = p_in.round
-                                }
-                                if p_in.round == cur_round && !has_proposal {
+                            // Never jump_round on ProposalMessage; enforce pol_round bounds & MaxBlockPartsCount!
+                            if pe == "" && p_in.height == cur_height && p_in.round == cur_round && !has_proposal {
+                                if p_in.pol_round >= -1 && p_in.pol_round < p_in.round &&
+                                   p_in.block_id.parts_header.total > 0 && p_in.block_id.parts_header.total <= types.MAX_BLOCK_PARTS_COUNT {
                                     psb_in, psbe_in := types.proposal_sign_bytes(chain_id, p_in)
                                     if psbe_in == "" && crypto.ed25519_pubkey_verify(proposer_v.pub_key, psb_in, p_in.signature) {
                                         cur_proposal = p_in
@@ -3109,7 +3935,7 @@ func run_consensus_validator(
                                             bpi++
                                         }
                                         buffered_parts = make([]Part, 0)
-                                        print_str("[AION_CONS] RECV_PROPOSAL height=" + i64_to_str(p_in.height) + " round=" + i64_to_str(p_in.round) + " hash=" + crypto.bytes_to_hex(p_in.block_id.hash) + " sig=VALID\n")
+                                        print_str("[AION_CONS] RECV_PROPOSAL height=" + i64_to_str(p_in.height) + " round=" + i64_to_str(p_in.round) + " pol=" + i64_to_str(p_in.pol_round) + " hash=" + crypto.bytes_to_hex(p_in.block_id.hash) + " sig=VALID\n")
                                         _ = flush_stdout()
                                         cons_broadcast_msg(peers, p2p.CH_CONS_DATA, pay, pi_rx)
                                     } else {
@@ -3120,7 +3946,9 @@ func run_consensus_validator(
                             }
                         } else if env.type_url == types.TYPE_URL_BLOCK_PART_MSG {
                             bph, bpr, part_in, bpe := types.decode_block_part_msg_value(env.value)
-                            if bpe == "" && bph == cur_height && bpr == cur_round {
+                            if bpe == "" && bph == cur_height && bpr == cur_round &&
+                               part_in.index >= 0 && part_in.index < types.MAX_BLOCK_PARTS_COUNT &&
+                               len(part_in.bytes) <= types.BLOCK_PART_SIZE_BYTES {
                                 if has_proposal && !is_nil(prop_parts) {
                                     added_pt, perr_add := types.part_set_add_part(mut prop_parts, part_in)
                                     if added_pt {
@@ -3129,7 +3957,7 @@ func run_consensus_validator(
                                         print_str("[AION_CONS] REJECT_BLOCK_PART merkle proof err=" + perr_add + "\n")
                                         _ = flush_stdout()
                                     }
-                                } else {
+                                } else if len(buffered_parts) < types.MAX_BLOCK_PARTS_COUNT {
                                     push(mut buffered_parts, part_in)
                                 }
                             }
@@ -3139,34 +3967,29 @@ func run_consensus_validator(
                     env, eerr := amino.unmarshal_any(pay, 0)
                     if eerr == "" && env.type_url == types.TYPE_URL_VOTE_MSG {
                         v_in, ve_in := types.decode_vote_msg_value(env.value)
-                        if ve_in == "" && v_in.height == cur_height {
-                            if v_in.round > cur_round && v_in.round > jump_round {
-                                jump_round = v_in.round
-                            }
-                            if v_in.round == cur_round {
+                        if ve_in == "" && v_in.height == cur_height && v_in.round >= cur_round && v_in.round <= cur_round + 256 {
+                            added, _, verr_v := consensus.hvs_add_vote(mut hvs, v_in)
+                            if added {
                                 if v_in.vote_type == types.PREVOTE_TYPE {
-                                    added, _, verr_v := types.vote_set_add_vote(mut cur_prevotes, v_in)
-                                    if added {
-                                        print_str("[AION_CONS] RECV_PREVOTE height=" + i64_to_str(v_in.height) + " round=" + i64_to_str(v_in.round) + " val=" + i64_to_str(v_in.validator_index) + " nil=" + cons_bool_str(types.block_id_is_zero(v_in.block_id)) + " sig=VALID\n")
-                                        _ = flush_stdout()
-                                        cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(v_in.height, v_in.round, types.PREVOTE_TYPE, v_in.validator_index), pi_rx)
-                                        cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, pay, pi_rx)
-                                    } else if verr_v != "" {
-                                        print_str("[AION_CONS] REJECT_PREVOTE err=" + verr_v + "\n")
-                                        _ = flush_stdout()
-                                    }
+                                    print_str("[AION_CONS] RECV_PREVOTE height=" + i64_to_str(v_in.height) + " round=" + i64_to_str(v_in.round) + " val=" + i64_to_str(v_in.validator_index) + " nil=" + cons_bool_str(types.block_id_is_zero(v_in.block_id)) + " sig=VALID\n")
                                 } else if v_in.vote_type == types.PRECOMMIT_TYPE {
-                                    added, _, verr_v := types.vote_set_add_vote(mut cur_precommits, v_in)
-                                    if added {
-                                        print_str("[AION_CONS] RECV_PRECOMMIT height=" + i64_to_str(v_in.height) + " round=" + i64_to_str(v_in.round) + " val=" + i64_to_str(v_in.validator_index) + " nil=" + cons_bool_str(types.block_id_is_zero(v_in.block_id)) + " sig=VALID\n")
-                                        _ = flush_stdout()
-                                        cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(v_in.height, v_in.round, types.PRECOMMIT_TYPE, v_in.validator_index), pi_rx)
-                                        cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, pay, pi_rx)
-                                    } else if verr_v != "" {
-                                        print_str("[AION_CONS] REJECT_PRECOMMIT err=" + verr_v + "\n")
-                                        _ = flush_stdout()
+                                    print_str("[AION_CONS] RECV_PRECOMMIT height=" + i64_to_str(v_in.height) + " round=" + i64_to_str(v_in.round) + " val=" + i64_to_str(v_in.validator_index) + " nil=" + cons_bool_str(types.block_id_is_zero(v_in.block_id)) + " sig=VALID\n")
+                                }
+                                _ = flush_stdout()
+                                cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(v_in.height, v_in.round, v_in.vote_type, v_in.validator_index), pi_rx)
+                                cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, pay, pi_rx)
+                                // Tendermint Algorithm 1 Line 55: round-skip ONLY on >1/3 (f+1) Ed25519-verified voting power!
+                                if v_in.round > cur_round && v_in.round > jump_round {
+                                    tot_p := valset_cur.total_voting_power
+                                    fpv := consensus.hvs_prevotes(mut hvs, v_in.round)
+                                    fpc := consensus.hvs_precommits(mut hvs, v_in.round)
+                                    if (!is_nil(fpv) && 3 * fpv.sum > tot_p) || (!is_nil(fpc) && 3 * fpc.sum > tot_p) {
+                                        jump_round = v_in.round
                                     }
                                 }
+                            } else if verr_v != "" {
+                                print_str("[AION_CONS] REJECT_VOTE err=" + verr_v + "\n")
+                                _ = flush_stdout()
                             }
                         }
                     }
@@ -3175,7 +3998,7 @@ func run_consensus_validator(
             pi_rx++
         }
 
-        // Handle round jump requested by peer being at a higher round of the same height!
+        // Verified >1/3 (f+1) future-round catchup — preserves HeightVoteSet, locked_*, and valid_*!
         if jump_round > cur_round {
             print_str("[AION_CONS] ROUND_SYNC height=" + i64_to_str(cur_height) + " round=" + i64_to_str(cur_round) + " -> " + i64_to_str(jump_round) + "\n")
             _ = flush_stdout()
@@ -3190,17 +4013,15 @@ func run_consensus_validator(
             prevote_wait_ms = 0
             precommit_wait_ms = 0
             buffered_parts = make([]Part, 0)
-            pv_j, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
-            pc_j, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
-            cur_prevotes = pv_j
-            cur_precommits = pc_j
+            cur_prevotes = consensus.hvs_prevotes(mut hvs, cur_round)
+            cur_precommits = consensus.hvs_precommits(mut hvs, cur_round)
             round_start_ms = time_ms()
             cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round), -1)
             last_nrs_ms = round_start_ms
             continue
         }
 
-        // 5h. If PartSet just completed for a peer proposal -> decode, validate, and send Prevote!
+        // 5h. If PartSet just completed -> decode, validate ALL header/body rules, enforce BFT2 lock safety, send Prevote!
         if has_proposal && !has_prop_block && !is_nil(prop_parts) && types.part_set_is_complete(prop_parts) {
             blk_dec, bde := types.block_from_part_set(prop_parts)
             var vote_bid BlockID = types.zero_block_id()
@@ -3211,9 +4032,9 @@ func run_consensus_validator(
                 _ = flush_stdout()
             } else {
                 val_err := cons_validate_proposal_block(
-                    blk_dec, cur_proposal.block_id.hash, chain_id, cur_height,
-                    gen_sec, gen_nsec, last_bid, last_total_txs,
-                    valset_last, valset_cur, valset_next, cp
+                    blk_dec, cur_proposal.block_id.hash, cur_proposal.block_id.parts_header, chain_id, cur_height,
+                    gen_sec, gen_nsec, last_time_sec, last_time_nsec, last_bid, last_total_txs,
+                    last_app_hash, last_results_hash, valset_last, valset_cur, valset_next, cp, allow_foreign_app_hash
                 )
                 if val_err != "" {
                     print_str("[AION_CONS] BLOCK_INVALID -> prevote nil: " + val_err + "\n")
@@ -3229,6 +4050,26 @@ func run_consensus_validator(
                 }
             }
             if !sent_prevote {
+                // Enforce Tendermint BFT2 PoL lock safety before prevoting!
+                if has_locked_block {
+                    var same_locked i64 = 0
+                    if has_prop_block && types.block_id_equals(cur_proposal.block_id, locked_bid) {
+                        same_locked = 1
+                    }
+                    var verified_pol_r i64 = -1
+                    if cur_proposal.pol_round > locked_round && cur_proposal.pol_round < cur_round && has_prop_block {
+                        pol_vs := consensus.hvs_prevotes(mut hvs, cur_proposal.pol_round)
+                        pol_maj, has_pol := types.vote_set_two_thirds_majority(pol_vs)
+                        if has_pol && types.block_id_equals(pol_maj, cur_proposal.block_id) {
+                            verified_pol_r = cur_proposal.pol_round
+                        }
+                    }
+                    if !consensus.bft_lock_safety_can_prevote(locked_round, verified_pol_r, same_locked) {
+                        vote_bid = locked_bid
+                        vt_sec = locked_block.header.time_sec
+                        vt_nsec = locked_block.header.time_nsec
+                    }
+                }
                 v_sec, v_nsec := compute_bft_vote_time(vt_sec, vt_nsec, cp.block.time_iota_ms)
                 var my_pv Vote = Vote{
                     vote_type: types.PREVOTE_TYPE, height: cur_height, round: cur_round,
@@ -3241,18 +4082,22 @@ func run_consensus_validator(
                     if serr_v == "" {
                         pv_state = nst_v
                         my_pv.signature = vsig
-                        _, _, _ = types.vote_set_add_vote(mut cur_prevotes, my_pv)
+                        _, _, _ = consensus.hvs_add_vote(mut hvs, my_pv)
                         sent_prevote = true
                         cur_step = CONS_STEP_PREVOTE
                         cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PREVOTE, 0, last_commit_round), -1)
                         cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PREVOTE_TYPE, my_val_idx), -1)
                         cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pv), -1)
+                    } else {
+                        print_str("[AION_CONS] PV_SIGN_PREVOTE_ERR: " + serr_v + "\n")
+                        _ = flush_stdout()
+                        sent_prevote = true
                     }
                 }
             }
         }
 
-        // 5i. Check Prevote Quorum -> Precommit!
+        // 5i. Check Prevote Quorum -> Update BFT2 Lock / ValidBlock & Precommit!
         if sent_prevote && !sent_precommit {
             maj_bid, has_maj := types.vote_set_two_thirds_majority(cur_prevotes)
             has_any := types.vote_set_has_two_thirds_any(cur_prevotes)
@@ -3262,10 +4107,52 @@ func run_consensus_validator(
             var pc_base_nsec i64 = last_time_nsec
             if has_maj {
                 do_precommit = true
-                if !types.block_id_is_zero(maj_bid) && has_prop_block && types.block_id_equals(maj_bid, cur_proposal.block_id) {
+                if types.block_id_is_zero(maj_bid) {
+                    // +2/3 polka for nil: safely unlock!
+                    locked_round = -1
+                    has_locked_block = false
+                    locked_parts = nil
+                    locked_bid = types.zero_block_id()
+                } else if has_locked_block && types.block_id_equals(maj_bid, locked_bid) {
+                    // +2/3 polka for already-locked block: relock at cur_round & precommit!
+                    locked_round = cur_round
+                    valid_round = cur_round
+                    has_valid_block = true
+                    valid_block = locked_block
+                    valid_parts = locked_parts
+                    valid_bid = locked_bid
+                    pc_bid = locked_bid
+                    pc_base_sec = locked_block.header.time_sec
+                    pc_base_nsec = locked_block.header.time_nsec
+                } else if has_prop_block && types.block_id_equals(maj_bid, cur_proposal.block_id) {
+                    // +2/3 polka for valid proposal block: LOCK & set ValidBlock, precommit!
+                    locked_round = cur_round
+                    has_locked_block = true
+                    locked_block = prop_block
+                    locked_parts = prop_parts
+                    locked_bid = maj_bid
+                    valid_round = cur_round
+                    has_valid_block = true
+                    valid_block = prop_block
+                    valid_parts = prop_parts
+                    valid_bid = maj_bid
                     pc_bid = maj_bid
                     pc_base_sec = prop_block.header.time_sec
                     pc_base_nsec = prop_block.header.time_nsec
+                } else {
+                    // +2/3 polka for a non-nil block we don't have yet: unlock & request/await its parts, precommit nil!
+                    locked_round = -1
+                    has_locked_block = false
+                    locked_parts = nil
+                    locked_bid = types.zero_block_id()
+                    if maj_bid.parts_header.total > 0 && maj_bid.parts_header.total <= types.MAX_BLOCK_PARTS_COUNT {
+                        if !has_proposal || !types.block_id_equals(cur_proposal.block_id, maj_bid) {
+                            cur_proposal.block_id = maj_bid
+                            has_proposal = true
+                            has_prop_block = false
+                            prop_parts = types.new_part_set_from_header(maj_bid.parts_header)
+                        }
+                    }
                 }
             } else if has_any {
                 if prevote_wait_ms == 0 {
@@ -3289,88 +4176,126 @@ func run_consensus_validator(
                     if serr_c == "" {
                         pv_state = nst_c
                         my_pc.signature = csig
-                        _, _, _ = types.vote_set_add_vote(mut cur_precommits, my_pc)
+                        _, _, _ = consensus.hvs_add_vote(mut hvs, my_pc)
                         sent_precommit = true
                         cur_step = CONS_STEP_PRECOMMIT
                         cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PRECOMMIT, 0, last_commit_round), -1)
                         cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_has_vote_any(cur_height, cur_round, types.PRECOMMIT_TYPE, my_val_idx), -1)
                         cons_broadcast_msg(peers, p2p.CH_CONS_VOTE, types.encode_vote_msg_any(my_pc), -1)
+                    } else {
+                        print_str("[AION_CONS] PV_SIGN_PRECOMMIT_ERR: " + serr_c + "\n")
+                        _ = flush_stdout()
+                        sent_precommit = true
                     }
                 }
             }
         }
 
-        // 5j. Check Precommit Quorum -> COMMIT BLOCK or ADVANCE ROUND!
+        // 5j. Check Precommit Quorum -> COMMIT BLOCK (never discarding a valid commit cert!) or ADVANCE ROUND!
         pc_maj_bid, pc_has_maj := types.vote_set_two_thirds_majority(cur_precommits)
-        if pc_has_maj && !types.block_id_is_zero(pc_maj_bid) && has_prop_block && types.block_id_equals(pc_maj_bid, cur_proposal.block_id) {
-            commit_obj, cerr_mk := types.vote_set_make_commit(cur_precommits)
-            if cerr_mk == "" {
-                var sig_cnt i64 = 0
-                var si i64 = 0
-                for si < len(commit_obj.has_vote) {
-                    if commit_obj.has_vote[si] == 1 { sig_cnt++ }
-                    si++
+        if pc_has_maj && !types.block_id_is_zero(pc_maj_bid) {
+            var have_commit_blk bool = false
+            var commit_blk Block = prop_block
+            if has_prop_block && types.block_id_equals(pc_maj_bid, cur_proposal.block_id) {
+                have_commit_blk = true
+                commit_blk = prop_block
+            } else if has_locked_block && types.block_id_equals(pc_maj_bid, locked_bid) {
+                have_commit_blk = true
+                commit_blk = locked_block
+            } else if has_valid_block && types.block_id_equals(pc_maj_bid, valid_bid) {
+                have_commit_blk = true
+                commit_blk = valid_block
+            }
+            if !have_commit_blk {
+                // Commit certificate exists! Stay in CONS_STEP_COMMIT & await parts — NEVER advance round & drop cert!
+                cur_step = CONS_STEP_COMMIT
+                if pc_maj_bid.parts_header.total > 0 && pc_maj_bid.parts_header.total <= types.MAX_BLOCK_PARTS_COUNT {
+                    if !has_proposal || !types.block_id_equals(cur_proposal.block_id, pc_maj_bid) || is_nil(prop_parts) {
+                        cur_proposal.block_id = pc_maj_bid
+                        has_proposal = true
+                        has_prop_block = false
+                        prop_parts = types.new_part_set_from_header(pc_maj_bid.parts_header)
+                    }
                 }
-                last_app_hash = cons_apply_block_to_app(mut app, chain_id, prop_block, mut tracked_addrs, mut txs_by_hash)
-                map_set(mut blocks_by_height, cur_height, format_tm2_block_result_json(prop_block, pc_maj_bid))
-                map_set(mut raw_blocks_by_height, cur_height, prop_block)
-                cons_append_block_disk(blocks_db_path, prop_block, commit_obj)
+            } else {
+                commit_obj, cerr_mk := types.vote_set_make_commit(cur_precommits)
+                if cerr_mk == "" {
+                    var sig_cnt i64 = 0
+                    var si i64 = 0
+                    for si < len(commit_obj.has_vote) {
+                        if commit_obj.has_vote[si] == 1 { sig_cnt++ }
+                        si++
+                    }
+                    ah_cm, rh_cm, vu_cm := cons_apply_block_to_app(mut app, chain_id, commit_blk, mut tracked_addrs, mut txs_by_hash, mut recent_tx_hashes)
+                    last_app_hash = ah_cm
+                    last_results_hash = rh_cm
+                    map_set(mut blocks_by_height, cur_height, format_tm2_block_result_json(commit_blk, pc_maj_bid))
+                    map_set(mut raw_blocks_by_height, cur_height, commit_blk)
+                    cons_append_block_disk(blocks_db_path, commit_blk, commit_obj)
+                    cons_evict_committed_txs(mut pending_txs, mut pending_txs_seen, commit_blk.txs)
 
-                if len(prop_block.txs) > 0 {
-                    pending_txs = make([]Bytes, 0)
+                    last_height = cur_height
+                    last_bid = pc_maj_bid
+                    last_commit = commit_obj
+                    last_commit_round = cur_round
+                    last_total_txs = last_total_txs + len(commit_blk.txs)
+                    last_time_sec = commit_blk.header.time_sec
+                    last_time_nsec = commit_blk.header.time_nsec
+
+                    valset_last = types.valset_copy(valset_cur)
+                    valset_cur = types.valset_copy(valset_next)
+                    valset_next = types.valset_copy(valset_next)
+                    if len(vu_cm) > 0 {
+                        nv_u, uerr := types.valset_update_with_changes(valset_next, vu_cm)
+                        if uerr == "" { valset_next = nv_u }
+                    }
+                    types.valset_increment_proposer_priority(mut valset_next, 1)
+
+                    print_str("[AION_CONS] COMMIT height=" + i64_to_str(last_height) +
+                        " round=" + i64_to_str(last_commit_round) +
+                        " proposer=" + crypto.address_to_bech32(commit_blk.header.proposer_address) +
+                        " txs=" + i64_to_str(len(commit_blk.txs)) +
+                        " sigs=" + i64_to_str(sig_cnt) + "/" + i64_to_str(types.valset_size(valset_last)) +
+                        " hash=" + crypto.bytes_to_hex(last_bid.hash) + "\n")
+                    _ = flush_stdout()
+
+                    if rpc_port > 0 {
+                        snap_ok := cons_build_snapshot(
+                            mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
+                            last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
+                            peers, p2p_listen_port > 0, valset_cur, blocks_by_height, txs_by_hash, recent_tx_hashes, tracked_addrs
+                        )
+                        rpc_pool_publish(pool, snap_ok)
+                    }
+
+                    cur_height = last_height + 1
+                    cur_round = 0
+                    cur_step = CONS_STEP_PROPOSE
+                    has_proposal = false
+                    has_prop_block = false
+                    prop_parts = nil
+                    locked_round = -1
+                    has_locked_block = false
+                    locked_parts = nil
+                    locked_bid = types.zero_block_id()
+                    valid_round = -1
+                    has_valid_block = false
+                    valid_parts = nil
+                    valid_bid = types.zero_block_id()
+                    sent_proposal = false
+                    sent_prevote = false
+                    sent_precommit = false
+                    prevote_wait_ms = 0
+                    precommit_wait_ms = 0
+                    buffered_parts = make([]Part, 0)
+                    hvs = consensus.new_height_vote_set(chain_id, cur_height, valset_cur)
+                    cur_prevotes = consensus.hvs_prevotes(mut hvs, cur_round)
+                    cur_precommits = consensus.hvs_precommits(mut hvs, cur_round)
+                    round_start_ms = time_ms()
+                    height_start_ms = round_start_ms
+                    cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_NEW_HEIGHT, 0, last_commit_round), -1)
+                    last_nrs_ms = round_start_ms
                 }
-
-                last_height = cur_height
-                last_bid = pc_maj_bid
-                last_commit = commit_obj
-                last_commit_round = cur_round
-                last_total_txs = last_total_txs + len(prop_block.txs)
-                last_time_sec = prop_block.header.time_sec
-                last_time_nsec = prop_block.header.time_nsec
-
-                valset_last = types.valset_copy(valset_cur)
-                valset_cur = types.valset_copy(valset_next)
-                valset_next = types.valset_copy(valset_next)
-                types.valset_increment_proposer_priority(mut valset_next, 1)
-
-                print_str("[AION_CONS] COMMIT height=" + i64_to_str(last_height) +
-                    " round=" + i64_to_str(last_commit_round) +
-                    " proposer=" + crypto.address_to_bech32(prop_block.header.proposer_address) +
-                    " txs=" + i64_to_str(len(prop_block.txs)) +
-                    " sigs=" + i64_to_str(sig_cnt) + "/" + i64_to_str(types.valset_size(valset_last)) +
-                    " hash=" + crypto.bytes_to_hex(last_bid.hash) + "\n")
-                _ = flush_stdout()
-
-                if rpc_port > 0 {
-                    ccnt, cmon, cpid := cons_connected_summary(peers)
-                    snap_ok := cons_build_snapshot(
-                        mut app, chain_id, moniker, node_id, pv_addr, pv_pub, my_val.voting_power,
-                        last_height, last_bid, last_app_hash, last_time_sec, last_time_nsec, last_total_txs,
-                        ccnt > 0, cmon, cpid, valset_cur, blocks_by_height, txs_by_hash, tracked_addrs
-                    )
-                    rpc_pool_publish(pool, snap_ok)
-                }
-
-                cur_height = last_height + 1
-                cur_round = 0
-                cur_step = CONS_STEP_PROPOSE
-                has_proposal = false
-                has_prop_block = false
-                prop_parts = nil
-                sent_proposal = false
-                sent_prevote = false
-                sent_precommit = false
-                prevote_wait_ms = 0
-                precommit_wait_ms = 0
-                buffered_parts = make([]Part, 0)
-                pv_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
-                pc_n, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
-                cur_prevotes = pv_n
-                cur_precommits = pc_n
-                round_start_ms = time_ms()
-                height_start_ms = round_start_ms
-                cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_NEW_HEIGHT, 0, last_commit_round), -1)
-                last_nrs_ms = round_start_ms
             }
         } else if (pc_has_maj && types.block_id_is_zero(pc_maj_bid)) || types.vote_set_has_two_thirds_any(cur_precommits) {
             var advance_round bool = false
@@ -3396,10 +4321,9 @@ func run_consensus_validator(
                 prevote_wait_ms = 0
                 precommit_wait_ms = 0
                 buffered_parts = make([]Part, 0)
-                pv_r, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PREVOTE_TYPE, valset_cur)
-                pc_r, _ := types.new_vote_set(chain_id, cur_height, cur_round, types.PRECOMMIT_TYPE, valset_cur)
-                cur_prevotes = pv_r
-                cur_precommits = pc_r
+                // Preserve HeightVoteSet, locked_*, and valid_* across rounds of the same height!
+                cur_prevotes = consensus.hvs_prevotes(mut hvs, cur_round)
+                cur_precommits = consensus.hvs_precommits(mut hvs, cur_round)
                 round_start_ms = time_ms()
                 cons_broadcast_msg(peers, p2p.CH_CONS_STATE, types.encode_new_round_step_any(cur_height, cur_round, CONS_STEP_PROPOSE, 0, last_commit_round), -1)
                 last_nrs_ms = round_start_ms
@@ -3502,12 +4426,16 @@ func build_node_rpc_snapshot(mut nd Ref[GnoLandNode], val_count i64, peer_count 
         bp := "bank/balances/" + addr_s
         qr_b := gnoland.gnoland_query(mut app_q, RequestQuery{path: bp, data: make([]u8, 0), height: 0, prove: false})
         map_set(mut q_cache, bp + "\n", format_abci_query_result_amino_json(qr_b))
-        map_set(mut raw_cache, bp + "\n", bytes_to_str(qr_b.value))
+        if qr_b.base.code == 0 {
+            map_set(mut raw_cache, bp + "\n", bytes_to_str(qr_b.value))
+        }
 
         ap := "auth/accounts/" + addr_s
         qr_a := gnoland.gnoland_query(mut app_q, RequestQuery{path: ap, data: make([]u8, 0), height: 0, prove: false})
         map_set(mut q_cache, ap + "\n", format_abci_query_result_amino_json(qr_a))
-        map_set(mut raw_cache, ap + "\n", bytes_to_str(qr_a.value))
+        if qr_a.base.code == 0 {
+            map_set(mut raw_cache, ap + "\n", bytes_to_str(qr_a.value))
+        }
         ai++
     }
 
@@ -3707,6 +4635,7 @@ func main() i64 {
         var c_rpc_port i64 = 0
         var c_data_dir str = ""
         var c_moniker str = "aion-val"
+        var c_allow_foreign_ah bool = false
         var ci i64 = 2
         for ci < args_len() {
             ca := args_get(ci)
@@ -3735,6 +4664,9 @@ func main() i64 {
             } else if ca == "--moniker" && ci + 1 < args_len() {
                 c_moniker = args_get(ci + 1)
                 ci = ci + 2
+            } else if ca == "--allow-foreign-app-hash" {
+                c_allow_foreign_ah = true
+                ci = ci + 1
             } else {
                 ci++
             }
@@ -3742,7 +4674,7 @@ func main() i64 {
         if len(c_peers) == 0 && c_p2p_port == 0 {
             c_peers = "127.0.0.1:26656"
         }
-        return run_consensus_validator(c_genesis, c_pvkey, c_peers, c_p2p_port, c_rpc_port, c_data_dir, c_moniker)
+        return run_consensus_validator(c_genesis, c_pvkey, c_peers, c_p2p_port, c_rpc_port, c_data_dir, c_moniker, c_allow_foreign_ah)
     }
     if cmd == "p2p-bridge" {
         var peer_addr str = "127.0.0.1:26656"
@@ -4048,7 +4980,7 @@ func main() i64 {
             var node_id str = ""
             if ok2 == "" { node_id = json_extract_str(bytes_to_str(nk_b), "node_id") }
             var st_h str = "0"
-            if ok3 == "" { st_h = json_extract_str(bytes_to_str(pvs), "height") }
+            if ok3 == "" { st_h = i64_to_str(json_extract_str_or_i64(bytes_to_str(pvs), "height", 0)) }
             print_str("validator_address=" + val_addr + " node_id=" + node_id + " height=" + st_h + "\n")
             return 0
         }
@@ -4110,6 +5042,7 @@ func main() i64 {
         var genesis_bals_file str = ""
         var genesis_params_file str = ""
         var block_ms i64 = 2000
+        var rpc_workers i64 = 8
         var smoke bool = false
         var minimal_genesis bool = false
         var ai i64 = 2
@@ -4126,6 +5059,11 @@ func main() i64 {
                 ai = ai + 2
             } else if a == "--rpc-port" && ai + 1 < args_len() {
                 rpc_port = str_to_i64(args_get(ai + 1))
+                ai = ai + 2
+            } else if a == "--rpc-workers" && ai + 1 < args_len() {
+                rpc_workers = str_to_i64(args_get(ai + 1))
+                if rpc_workers < 1 { rpc_workers = 1 }
+                if rpc_workers > 32 { rpc_workers = 32 }
                 ai = ai + 2
             } else if a == "--p2p-port" && ai + 1 < args_len() {
                 p2p_port = str_to_i64(args_get(ai + 1))
@@ -4342,9 +5280,9 @@ func main() i64 {
             }
             cs_init.priv_val = loaded_fpv
 
-            dbs0, dbs_err := storage.disk_bs_open(data_dir + "/blockstore.db")
+            dbs0, dbs_err := storage.disk_bs_open_indexed(data_dir + "/blockstore.db")
             if dbs_err != "" {
-                print_str("CRITICAL: failed to open DiskBlockStore: " + dbs_err + "\n")
+                print_str("CRITICAL: failed to open indexed DiskBlockStore: " + dbs_err + "\n")
                 return 1
             }
             dbs = dbs0
@@ -4355,14 +5293,26 @@ func main() i64 {
                 return 1
             }
             dkv = dkv0
+            storage.disk_kv_set_auto_compact(mut dkv, 512, 4)
         }
         peers := parse_peer_endpoints(peers_csv)
 
-        // 1. O(1)-height DiskBlockStore + tx-only fast recovery (preferred), else fallback to WAL replay!
+        // 1. O(1)-indexed DiskBlockStore + streaming verified tx-only recovery (cross-checked against state.db),
+        //    else fallback to WAL replay!
         var disk_bs_restored i64 = 0
         var tx_blocks_replayed i64 = 0
         var replayed i64 = 0
-        if !is_nil(dbs) && blockstore.bs_height(dbs.bs) >= 1 {
+        if !is_nil(dkv) {
+            kv_h_bz, kv_ok := storage.disk_kv_get(dkv, str_to_bytes("latest_height"))
+            if kv_ok && len(kv_h_bz) > 0 && !is_nil(dbs) {
+                kv_h := str_to_i64(bytes_to_str(kv_h_bz))
+                if kv_h > dbs.indexed_height {
+                    print_str("[disk_kv] warn: state.db latest_height=" + i64_to_str(kv_h) + " > blockstore indexed_height=" + i64_to_str(dbs.indexed_height) + "\n")
+                    _ = flush_stdout()
+                }
+            }
+        }
+        if !is_nil(dbs) && dbs.indexed_height >= 1 {
             var wal_lines []str = make([]str, 0)
             if wal_file != "" && file_exists(wal_file) {
                 wraw := file_read_text(wal_file)
@@ -4370,9 +5320,26 @@ func main() i64 {
                     wal_lines = gnoland.split_char(wraw, 10)
                 }
             }
-            rest_h, tx_rep, rerr := gnoland.gnoland_bft_restore_from_disk_store(mut nd, dbs.bs, wal_lines)
+            var rs Ref[BftRestoreState] = gnoland.gnoland_bft_restore_init(nd)
+            var rh i64 = 1
+            for rh <= dbs.indexed_height {
+                blk_i, cm_i, lerr := storage.disk_bs_load_block_indexed(dbs, rh)
+                if lerr != "" {
+                    print_str("CRITICAL: indexed block load failed at height " + i64_to_str(rh) + ": " + lerr + "\n")
+                    return 1
+                }
+                var sl str = ""
+                if rh - 1 < len(wal_lines) { sl = wal_lines[rh - 1] }
+                aerr := gnoland.gnoland_bft_restore_apply(mut nd, mut rs, blk_i, cm_i, sl, false)
+                if aerr != "" {
+                    print_str("CRITICAL: DiskBlockStore restore failed: " + aerr + "\n")
+                    return 1
+                }
+                rh++
+            }
+            rest_h, tx_rep, rerr := gnoland.gnoland_bft_restore_finish(mut nd, rs)
             if rerr != "" {
-                print_str("CRITICAL: DiskBlockStore restore failed: " + rerr + "\n")
+                print_str("CRITICAL: DiskBlockStore restore finish failed: " + rerr + "\n")
                 return 1
             }
             disk_bs_restored = rest_h
@@ -4410,7 +5377,7 @@ func main() i64 {
         push(mut tracked_rpc_addrs, "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5")
         push(mut tracked_rpc_addrs, "g1f4v282mwyhu29afke4vq5r2xzcm6z3ftnugcnv")
         rpc_pool := new_rpc_pool(build_node_rpc_snapshot(mut nd, val_cnt, len(peers), tracked_rpc_addrs))
-        rpc_worker_tids := spawn_rpc_worker_pool(rpc_fd, 4, rpc_pool)
+        rpc_worker_tids := spawn_rpc_worker_pool(rpc_fd, rpc_workers, rpc_pool)
 
         var running bool = true
         var last_block_ms i64 = time_ms()
@@ -4431,8 +5398,8 @@ func main() i64 {
                 var did_commit bool = false
                 var want_sync bool = false
                 if p2p_transport == "http" {
-                    praw := read_http_full(pfd)
-                    if len(praw) > 0 {
+                    praw, prcode := read_http_full(pfd)
+                    if prcode == 0 && len(praw) > 0 {
                         presp, dc, ws := handle_p2p_http(mut nd, wal_file, pv_state_file, mut dbs, mut dkv, praw)
                         _ = tcp_write(pfd, presp)
                         did_commit = dc
@@ -4469,13 +5436,13 @@ func main() i64 {
                 }
             }
 
-            // Drain any pending slow/write RPC requests forwarded from worker threads (0ms poll overhead!)
+            // Drain any pending slow/write RPC requests forwarded from worker threads (per-request reply channels!)
             var slow_drained i64 = 0
             for slow_drained < 8 {
-                slow_raw, has_slow := chan_try_recv(rpc_pool.slow_req)
+                slow_work, has_slow := chan_try_recv(rpc_pool.slow_req)
                 if !has_slow { break }
-                rresp, stop := handle_rpc_http(mut nd, p2p_transport, peers, p2p_port, val_cnt, wal_file, mut dbs, mut dkv, slow_raw)
-                _ = chan_send(rpc_pool.slow_resp, rresp)
+                rresp, stop := handle_rpc_http(mut nd, p2p_transport, peers, p2p_port, val_cnt, wal_file, pv_state_file, mut dbs, mut dkv, slow_work.raw)
+                rpc_reply_slow(slow_work, rresp)
                 snap_dirty = true
                 if stop { running = false }
                 slow_drained++

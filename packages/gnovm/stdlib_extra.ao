@@ -380,6 +380,7 @@ func stdlib_url_escape(s str) str {
 
 func stdlib_parse_url_values(mut m Ref[GnoMachine], raw_q str) Ref[GnoVal] {
     var mv Ref[GnoVal] = make_val(8, "url.Values")
+    mv.arr_cell = 0
     mv.key_type = "string"
     mv.elem_type = "[]string"
     if len(raw_q) == 0 {
@@ -766,19 +767,18 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
     }
     if pkg_alias == "sha256" {
         if fn_name == "Sum256" && len(args) >= 1 {
-            var bs []u8 = make([]u8, 0)
-            if args[0].kind == 5 && args[0].arr_cell >= 0 {
-                arr := heap_get(m, args[0].arr_cell)
-                var k i64 = 0
-                for k < args[0].length {
-                    push(mut bs, u8(heap_get(m, arr.elems[args[0].offset + k]).ival & 255))
-                    k++
-                }
-            } else if args[0].kind == 3 {
-                bs = str_to_bytes(args[0].sval)
+            n := stdlib_val_byte_len(args[0])
+            if m_charge(mut m, 2000 + n * 15) == 1 {
+                return val_nil(), 1
+            }
+            bs := stdlib_val_to_bytes(mut m, args[0])
+            if m.oog == 1 || m.panicking == 1 {
+                return val_nil(), 1
             }
             hx := sha256_hex(bytes_to_str(bs))
             var arr_o Ref[GnoVal] = make_val(4, "[32]uint8")
+            arr_o.elem_type = "uint8"
+            arr_o.length = 32
             var k i64 = 0
             for k < 32 && k * 2 + 1 < len(hx) {
                 hi := stdlib_hex_nib(str_byte(hx, k * 2))
@@ -933,9 +933,18 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
     }
     if pkg_alias == "keccak256" {
         if fn_name == "Sum256" && len(args) >= 1 {
-            bs := stdlib_val_to_bytes(m, args[0])
+            n := stdlib_val_byte_len(args[0])
+            if m_charge(mut m, 4323 + (23654 * n) / 1024) == 1 {
+                return val_nil(), 1
+            }
+            bs := stdlib_val_to_bytes(mut m, args[0])
+            if m.oog == 1 || m.panicking == 1 {
+                return val_nil(), 1
+            }
             dig := stdlib_keccak256(bs)
             var arr_o Ref[GnoVal] = make_val(4, "[32]uint8")
+            arr_o.elem_type = "uint8"
+            arr_o.length = 32
             var k i64 = 0
             for k < 32 {
                 push(mut arr_o.elems, heap_alloc(mut m, val_int(i64(dig[k]), "uint8")))
@@ -946,20 +955,55 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
     }
     if pkg_alias == "modexp" {
         if fn_name == "ModExp" && len(args) >= 3 {
-            b_bs := stdlib_val_to_bytes(m, args[0])
-            e_bs := stdlib_val_to_bytes(m, args[1])
-            m_bs := stdlib_val_to_bytes(m, args[2])
-            if len(b_bs) > 1024 || len(e_bs) > 1024 || len(m_bs) > 1024 {
+            blen := stdlib_val_byte_len(args[0])
+            elen := stdlib_val_byte_len(args[1])
+            mlen := stdlib_val_byte_len(args[2])
+            if blen > 1024 || elen > 1024 || mlen > 1024 {
+                if m_charge(mut m, 1400) == 1 {
+                    return val_nil(), 1
+                }
+                var nil_sl Ref[GnoVal] = make_val(5, "[]uint8")
+                nil_sl.elem_type = "uint8"
+                nil_sl.arr_cell = -1
+                return nil_sl, 1
+            }
+            b_bs := stdlib_val_to_bytes(mut m, args[0])
+            e_bs := stdlib_val_to_bytes(mut m, args[1])
+            m_bs := stdlib_val_to_bytes(mut m, args[2])
+            if m.oog == 1 || m.panicking == 1 {
+                return val_nil(), 1
+            }
+            var e_bits i64 = 0
+            var ei i64 = 0
+            for ei < len(e_bs) && e_bs[ei] == u8(0) { ei++ }
+            if ei < len(e_bs) {
+                var top_b i64 = i64(e_bs[ei])
+                var tb i64 = 0
+                for top_b > 0 {
+                    tb++
+                    top_b = top_b >> 1
+                }
+                e_bits = tb + (len(e_bs) - ei - 1) * 8
+            }
+            var m_words i64 = (mlen + 7) / 8
+            if m_words < 1 { m_words = 1 }
+            var work i64 = e_bits * m_words * m_words
+            if work < 1 { work = 1 }
+            gas_cost := 1400 + 2200 * work + 3500 * mlen
+            if m_charge(mut m, gas_cost) == 1 {
                 return val_nil(), 1
             }
             out_bs := stdlib_modexp(b_bs, e_bs, m_bs)
             var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            arr.elem_type = "uint8"
             var k i64 = 0
             for k < len(out_bs) {
                 push(mut arr.elems, heap_alloc(mut m, val_int(i64(out_bs[k]), "uint8")))
                 k++
             }
+            arr.length = len(arr.elems)
             var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.elem_type = "uint8"
             sl.arr_cell = heap_alloc(mut m, arr)
             sl.offset = 0
             sl.length = len(arr.elems)
@@ -969,14 +1013,36 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
     }
     if pkg_alias == "json" {
         if fn_name == "Marshal" && len(args) >= 1 {
-            js := stdlib_json_marshal(m, args[0], 0)
+            if m_charge(mut m, 1000) == 1 {
+                return val_nil(), 1
+            }
+            var vis Map[i64, i64] = make(Map[i64, i64])
+            js, merr := stdlib_json_marshal_ex(mut m, args[0], 0, 0, "", "", mut vis)
+            if m.oog == 1 || m.panicking == 1 {
+                return val_nil(), 1
+            }
+            if len(merr) > 0 {
+                var nil_sl Ref[GnoVal] = make_val(5, "[]uint8")
+                nil_sl.elem_type = "uint8"
+                nil_sl.arr_cell = -1
+                var mv Ref[GnoVal] = make_val(10, "multi")
+                push(mut mv.elems, heap_alloc(mut m, nil_sl))
+                push(mut mv.elems, heap_alloc(mut m, val_str(merr)))
+                return mv, 1
+            }
+            if m_charge_alloc(mut m, len(js)) == 1 {
+                return val_nil(), 1
+            }
             var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            arr.elem_type = "uint8"
             var j i64 = 0
             for j < len(js) {
                 push(mut arr.elems, heap_alloc(mut m, val_int(str_byte(js, j), "uint8")))
                 j++
             }
+            arr.length = len(arr.elems)
             var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.elem_type = "uint8"
             sl.arr_cell = heap_alloc(mut m, arr)
             sl.offset = 0
             sl.length = len(arr.elems)
@@ -987,14 +1053,36 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
             return mv, 1
         }
         if fn_name == "MarshalIndent" && len(args) >= 3 {
-            js := stdlib_json_marshal_indent(m, args[0], 0, args[1].sval, args[2].sval)
+            if m_charge(mut m, 1000) == 1 {
+                return val_nil(), 1
+            }
+            var vis Map[i64, i64] = make(Map[i64, i64])
+            js, merr := stdlib_json_marshal_ex(mut m, args[0], 0, 1, args[1].sval, args[2].sval, mut vis)
+            if m.oog == 1 || m.panicking == 1 {
+                return val_nil(), 1
+            }
+            if len(merr) > 0 {
+                var nil_sl Ref[GnoVal] = make_val(5, "[]uint8")
+                nil_sl.elem_type = "uint8"
+                nil_sl.arr_cell = -1
+                var mv Ref[GnoVal] = make_val(10, "multi")
+                push(mut mv.elems, heap_alloc(mut m, nil_sl))
+                push(mut mv.elems, heap_alloc(mut m, val_str(merr)))
+                return mv, 1
+            }
+            if m_charge_alloc(mut m, len(js)) == 1 {
+                return val_nil(), 1
+            }
             var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            arr.elem_type = "uint8"
             var j i64 = 0
             for j < len(js) {
                 push(mut arr.elems, heap_alloc(mut m, val_int(str_byte(js, j), "uint8")))
                 j++
             }
+            arr.length = len(arr.elems)
             var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.elem_type = "uint8"
             sl.arr_cell = heap_alloc(mut m, arr)
             sl.offset = 0
             sl.length = len(arr.elems)
@@ -1005,23 +1093,26 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
             return mv, 1
         }
         if fn_name == "Unmarshal" && len(args) >= 2 {
-            var raw str = ""
-            if args[0].kind == 5 && args[0].arr_cell >= 0 {
-                arr := heap_get(m, args[0].arr_cell)
-                var bs []u8 = make([]u8, 0)
-                var k i64 = 0
-                for k < args[0].length {
-                    push(mut bs, u8(heap_get(m, arr.elems[args[0].offset + k]).ival & 255))
-                    k++
-                }
-                raw = bytes_to_str(bs)
-            } else if args[0].kind == 3 {
-                raw = args[0].sval
+            raw_len := stdlib_val_byte_len(args[0])
+            if m_charge(mut m, 1000 + raw_len * 20) == 1 {
+                return val_nil(), 1
             }
+            raw_bs := stdlib_val_to_bytes(mut m, args[0])
+            if m.oog == 1 || m.panicking == 1 {
+                return val_nil(), 1
+            }
+            raw := bytes_to_str(raw_bs)
             if args[1].kind == 7 && args[1].target_cell >= 0 {
-                pv, _, perr := stdlib_json_parse_val(mut m, raw, 0, heap_get(m, args[1].target_cell))
+                pv, np, perr := stdlib_json_parse_val(mut m, raw, 0, heap_get(m, args[1].target_cell), 0)
+                if m.oog == 1 || m.panicking == 1 {
+                    return val_nil(), 1
+                }
                 if len(perr) > 0 {
                     return val_str(perr), 1
+                }
+                tail := stdlib_json_skip_ws(raw, np)
+                if tail != len(raw) {
+                    return val_str("json: invalid character after top-level value"), 1
                 }
                 heap_set(mut m, args[1].target_cell, pv)
                 return val_nil(), 1
@@ -1094,6 +1185,43 @@ func stdlib_path_dir(p str) str {
     return stdlib_path_clean(str_slice(p, 0, i + 1))
 }
 
+func stdlib_u64_to_dec(u u64) str {
+    if u == u64(0) { return "0" }
+    var digs []u8 = make([]u8, 0)
+    var cur u64 = u
+    for cur > u64(0) {
+        push(mut digs, u8(48 + i64(cur % u64(10))))
+        cur = cur / u64(10)
+    }
+    var out []u8 = make([]u8, 0)
+    var i i64 = len(digs) - 1
+    for i >= 0 {
+        push(mut out, digs[i])
+        i--
+    }
+    return bytes_to_str(out)
+}
+
+func stdlib_is_unsigned_int_type(tn str) i64 {
+    if tn == "uint" || tn == "uint64" || tn == "uintptr" || tn == "uint32" || tn == "uint16" || tn == "uint8" || tn == "byte" {
+        return 1
+    }
+    return 0
+}
+
+func stdlib_is_byte_slice_val(v Ref[GnoVal]) i64 {
+    if is_nil(v) || v.kind != 5 { return 0 }
+    if v.elem_type == "uint8" || v.elem_type == "byte" || v.type_name == "[]uint8" || v.type_name == "[]byte" {
+        return 1
+    }
+    return 0
+}
+
+func stdlib_hex_digit_lower(n i64) u8 {
+    if n < 10 { return u8(48 + n) }
+    return u8(97 + (n - 10))
+}
+
 func stdlib_json_escape_str(s str) str {
     var out []u8 = make([]u8, 0)
     var i i64 = 0
@@ -1114,6 +1242,13 @@ func stdlib_json_escape_str(s str) str {
         } else if c == 9 {
             push(mut out, u8(92))
             push(mut out, u8(116))
+        } else if c == 60 || c == 62 || c == 38 || c < 32 {
+            push(mut out, u8(92))
+            push(mut out, u8(117))
+            push(mut out, u8(48))
+            push(mut out, u8(48))
+            push(mut out, stdlib_hex_digit_lower((c >> 4) & 15))
+            push(mut out, stdlib_hex_digit_lower(c & 15))
         } else {
             push(mut out, u8(c))
         }
@@ -1122,77 +1257,201 @@ func stdlib_json_escape_str(s str) str {
     return bytes_to_str(out)
 }
 
-func stdlib_json_marshal(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
-    if is_nil(v) || v.kind == 0 || depth > 24 { return "null" }
+func stdlib_json_struct_append_fields(
+    mut m Ref[GnoMachine],
+    v Ref[GnoVal],
+    depth i64,
+    pretty i64,
+    prefix str,
+    indent str,
+    mut visited Map[i64, i64],
+    mut first []i64,
+    mut out []str
+) str {
+    nl := "\n" + prefix
+    pad_in := stdlib_json_repeat(indent, depth + 1)
+    var i i64 = 0
+    for i < len(v.field_names) {
+        fnm := v.field_names[i]
+        var is_emb i64 = 0
+        if map_has(v.field_embedded, fnm) == 1 { is_emb = 1 }
+        if is_emb == 1 || (len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90) {
+            raw_tag := stdlib_lookup_struct_field_tag(m, v, fnm)
+            jname, omitempty, skip, as_str, has_explicit := stdlib_parse_json_tag(raw_tag, fnm)
+            if skip == 0 {
+                cid := map_get(v.field_cells, fnm)
+                fval := heap_get(m, cid)
+                // Promote anonymous embedded struct fields (or *Struct) when untagged
+                if is_emb == 1 && has_explicit == 0 {
+                    var inner Ref[GnoVal] = fval
+                    var deref_cell i64 = -1
+                    if !is_nil(inner) && inner.kind == 7 {
+                        if inner.target_cell < 0 {
+                            i++
+                            continue
+                        }
+                        deref_cell = inner.target_cell
+                        if map_has(visited, deref_cell) == 1 {
+                            return "json: unsupported value: encountered a cycle"
+                        }
+                        map_set(mut visited, deref_cell, 1)
+                        inner = heap_get(m, deref_cell)
+                    }
+                    if !is_nil(inner) && inner.kind == 6 {
+                        eerr := stdlib_json_struct_append_fields(mut m, inner, depth, pretty, prefix, indent, mut visited, mut first, mut out)
+                        if deref_cell >= 0 { map_del(mut visited, deref_cell) }
+                        if len(eerr) > 0 { return eerr }
+                        i++
+                        continue
+                    }
+                    if deref_cell >= 0 { map_del(mut visited, deref_cell) }
+                }
+                if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
+                    if omitempty == 0 || stdlib_json_val_is_empty(m, fval) == 0 {
+                        fv_js0, ferr := stdlib_json_marshal_ex(mut m, fval, depth + 1, pretty, prefix, indent, mut visited)
+                        if len(ferr) > 0 || m.oog == 1 || m.panicking == 1 { return ferr }
+                        var fv_js str = fv_js0
+                        if as_str == 1 && !is_nil(fval) && (fval.kind == 1 || fval.kind == 2 || fval.kind == 3 || fval.kind == 11) {
+                            fv_js = "\"" + stdlib_json_escape_str(fv_js) + "\""
+                        }
+                        if first[0] == 0 { out[0] = out[0] + "," }
+                        first[0] = 0
+                        if pretty == 1 {
+                            out[0] = out[0] + nl + pad_in + "\"" + stdlib_json_escape_str(jname) + "\": " + fv_js
+                        } else {
+                            out[0] = out[0] + "\"" + stdlib_json_escape_str(jname) + "\":" + fv_js
+                        }
+                    }
+                }
+            }
+        }
+        i++
+    }
+    return ""
+}
+
+func stdlib_json_marshal_ex(
+    mut m Ref[GnoMachine],
+    v Ref[GnoVal],
+    depth i64,
+    pretty i64,
+    prefix str,
+    indent str,
+    mut visited Map[i64, i64]
+) (str, str) {
+    if m_charge(mut m, 15) == 1 { return "", "out of gas" }
+    if depth > 64 { return "", "json: exceeded max nesting depth" }
+    if is_nil(v) || v.kind == 0 { return "null", "" }
     if v.kind == 7 {
-        if v.target_cell < 0 { return "null" }
-        return stdlib_json_marshal(m, heap_get(m, v.target_cell), depth + 1)
+        if v.target_cell < 0 { return "null", "" }
+        if map_has(visited, v.target_cell) == 1 {
+            return "", "json: unsupported value: encountered a cycle"
+        }
+        map_set(mut visited, v.target_cell, 1)
+        // Dereference pointer without incrementing indentation depth (Go encoding/json parity)
+        res, err := stdlib_json_marshal_ex(mut m, heap_get(m, v.target_cell), depth, pretty, prefix, indent, mut visited)
+        map_del(mut visited, v.target_cell)
+        return res, err
     }
-    if v.kind == 1 { return i64_to_str(v.ival) }
+    if v.kind == 1 {
+        if stdlib_is_unsigned_int_type(v.type_name) == 1 {
+            return stdlib_u64_to_dec(u64(v.ival)), ""
+        }
+        return i64_to_str(v.ival), ""
+    }
     if v.kind == 2 {
-        if v.ival != 0 { return "true" }
-        return "false"
+        if v.ival != 0 { return "true", "" }
+        return "false", ""
     }
-    if v.kind == 3 { return "\"" + stdlib_json_escape_str(v.sval) + "\"" }
-    if v.kind == 11 { return f64_to_str(v.fval) }
+    if v.kind == 3 { return "\"" + stdlib_json_escape_str(v.sval) + "\"", "" }
+    if v.kind == 11 {
+        if v.fval != v.fval || v.fval > 1.7976931348623157e+308 || v.fval < -1.7976931348623157e+308 {
+            return "", "json: unsupported value: NaN or Inf"
+        }
+        return f64_to_str(v.fval), ""
+    }
+    nl := "\n" + prefix
+    pad_in := stdlib_json_repeat(indent, depth + 1)
+    pad_out := stdlib_json_repeat(indent, depth)
     if v.kind == 4 {
+        var n i64 = len(v.elems)
+        if v.arr_cell == -2 { n = v.length }
+        if n == 0 { return "[]", "" }
         var out str = "["
         var i i64 = 0
-        for i < len(v.elems) {
+        for i < n {
             if i > 0 { out = out + "," }
-            out = out + stdlib_json_marshal(m, heap_get(m, v.elems[i]), depth + 1)
+            var ev Ref[GnoVal] = val_int(0, "uint8")
+            if v.arr_cell != -2 { ev = heap_get(m, v.elems[i]) }
+            ej, eerr := stdlib_json_marshal_ex(mut m, ev, depth + 1, pretty, prefix, indent, mut visited)
+            if len(eerr) > 0 || m.oog == 1 || m.panicking == 1 { return "", eerr }
+            if pretty == 1 { out = out + nl + pad_in + ej } else { out = out + ej }
             i++
         }
-        return out + "]"
+        if pretty == 1 { return out + nl + pad_out + "]", "" }
+        return out + "]", ""
     }
     if v.kind == 5 {
-        if v.arr_cell < 0 { return "null" }
-        arr := heap_get(m, v.arr_cell)
+        if v.arr_cell == -1 { return "null", "" }
+        if stdlib_is_byte_slice_val(v) == 1 {
+            if m_charge(mut m, v.length * 4) == 1 { return "", "out of gas" }
+            bs := stdlib_val_to_bytes(mut m, v)
+            if m.oog == 1 || m.panicking == 1 { return "", "out of gas" }
+            return "\"" + stdlib_b64_encode(bs, 0, 0) + "\"", ""
+        }
+        if v.length == 0 { return "[]", "" }
         var out str = "["
         var i i64 = 0
         for i < v.length {
             if i > 0 { out = out + "," }
-            out = out + stdlib_json_marshal(m, heap_get(m, arr.elems[v.offset + i]), depth + 1)
+            var ev Ref[GnoVal] = val_int(0, "int")
+            if v.arr_cell >= 0 {
+                arr := heap_get(m, v.arr_cell)
+                ev = heap_get(m, arr.elems[v.offset + i])
+            }
+            ej, eerr := stdlib_json_marshal_ex(mut m, ev, depth + 1, pretty, prefix, indent, mut visited)
+            if len(eerr) > 0 || m.oog == 1 || m.panicking == 1 { return "", eerr }
+            if pretty == 1 { out = out + nl + pad_in + ej } else { out = out + ej }
             i++
         }
-        return out + "]"
+        if pretty == 1 { return out + nl + pad_out + "]", "" }
+        return out + "]", ""
     }
     if v.kind == 6 {
+        var first []i64 = make([]i64, 0)
+        push(mut first, 1)
+        var out []str = make([]str, 0)
+        push(mut out, "{")
+        serr := stdlib_json_struct_append_fields(mut m, v, depth, pretty, prefix, indent, mut visited, mut first, mut out)
+        if len(serr) > 0 || m.oog == 1 || m.panicking == 1 { return "", serr }
+        if pretty == 1 && first[0] == 0 {
+            return out[0] + nl + pad_out + "}", ""
+        }
+        return out[0] + "}", ""
+    }
+    if v.kind == 8 {
+        if v.arr_cell < 0 { return "null", "" }
+        ks := bc_sort_strs(map_keys(v.map_entries))
+        if len(ks) == 0 { return "{}", "" }
         var out str = "{"
-        var first i64 = 1
         var i i64 = 0
-        for i < len(v.field_names) {
-            fnm := v.field_names[i]
-            if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
-                raw_tag := stdlib_lookup_struct_field_tag(m, v.type_name, fnm)
-                jname, omitempty, skip := stdlib_parse_json_tag(raw_tag, fnm)
-                if skip == 0 {
-                    cid := map_get(v.field_cells, fnm)
-                    fval := heap_get(m, cid)
-                    if omitempty == 0 || stdlib_json_val_is_empty(m, fval) == 0 {
-                        if first == 0 { out = out + "," }
-                        first = 0
-                        out = out + "\"" + stdlib_json_escape_str(jname) + "\":" + stdlib_json_marshal(m, fval, depth + 1)
-                    }
-                }
+        for i < len(ks) {
+            k := ks[i]
+            cid := map_get(v.map_entries, k)
+            vj, verr := stdlib_json_marshal_ex(mut m, heap_get(m, cid), depth + 1, pretty, prefix, indent, mut visited)
+            if len(verr) > 0 || m.oog == 1 || m.panicking == 1 { return "", verr }
+            if i > 0 { out = out + "," }
+            if pretty == 1 {
+                out = out + nl + pad_in + "\"" + stdlib_json_escape_str(k) + "\": " + vj
+            } else {
+                out = out + "\"" + stdlib_json_escape_str(k) + "\":" + vj
             }
             i++
         }
-        return out + "}"
+        if pretty == 1 { return out + nl + pad_out + "}", "" }
+        return out + "}", ""
     }
-    if v.kind == 8 {
-        var out str = "{"
-        var i i64 = 0
-        for i < len(v.map_keys) {
-            if i > 0 { out = out + "," }
-            k := v.map_keys[i]
-            cid := map_get(v.map_entries, k)
-            out = out + "\"" + stdlib_json_escape_str(k) + "\":" + stdlib_json_marshal(m, heap_get(m, cid), depth + 1)
-            i++
-        }
-        return out + "}"
-    }
-    return "null"
+    return "null", ""
 }
 
 func stdlib_json_skip_ws(s str, pos i64) i64 {
@@ -1208,6 +1467,23 @@ func stdlib_json_skip_ws(s str, pos i64) i64 {
     return i
 }
 
+func stdlib_json_parse_hex4(s str, pos i64) (i64, i64) {
+    if pos + 4 > len(s) { return 0, 0 }
+    var val i64 = 0
+    var k i64 = 0
+    for k < 4 {
+        c := str_byte(s, pos + k)
+        var d i64 = -1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        else if c >= 65 && c <= 70 { d = c - 55 }
+        else if c >= 97 && c <= 102 { d = c - 87 }
+        if d < 0 { return 0, 0 }
+        val = val * 16 + d
+        k++
+    }
+    return val, 1
+}
+
 func stdlib_json_parse_str(s str, pos i64) (str, i64, str) {
     if pos >= len(s) || str_byte(s, pos) != 34 {
         return "", pos, "json: expected string"
@@ -1219,13 +1495,69 @@ func stdlib_json_parse_str(s str, pos i64) (str, i64, str) {
         if c == 34 {
             return bytes_to_str(out), i + 1, ""
         }
-        if c == 92 && i + 1 < len(s) {
+        if c < 32 {
+            return "", i, "json: invalid control character in string literal"
+        }
+        if c == 92 {
+            if i + 1 >= len(s) {
+                return "", i, "json: unterminated escape in string"
+            }
             nc := str_byte(s, i + 1)
-            if nc == 110 { push(mut out, u8(10)) }
-            else if nc == 114 { push(mut out, u8(13)) }
-            else if nc == 116 { push(mut out, u8(9)) }
-            else { push(mut out, u8(nc)) }
-            i = i + 2
+            if nc == 34 {
+                push(mut out, u8(34))
+                i = i + 2
+            } else if nc == 92 {
+                push(mut out, u8(92))
+                i = i + 2
+            } else if nc == 47 {
+                push(mut out, u8(47))
+                i = i + 2
+            } else if nc == 98 {
+                push(mut out, u8(8))
+                i = i + 2
+            } else if nc == 102 {
+                push(mut out, u8(12))
+                i = i + 2
+            } else if nc == 110 {
+                push(mut out, u8(10))
+                i = i + 2
+            } else if nc == 114 {
+                push(mut out, u8(13))
+                i = i + 2
+            } else if nc == 116 {
+                push(mut out, u8(9))
+                i = i + 2
+            } else if nc == 117 {
+                u1, ok1 := stdlib_json_parse_hex4(s, i + 2)
+                if ok1 == 0 {
+                    return "", i, "json: invalid \\uXXXX escape"
+                }
+                i = i + 6
+                var cp i64 = u1
+                if u1 >= 55296 && u1 <= 56319 {
+                    if i + 6 <= len(s) && str_byte(s, i) == 92 && str_byte(s, i + 1) == 117 {
+                        u2, ok2 := stdlib_json_parse_hex4(s, i + 2)
+                        if ok2 == 1 && u2 >= 56320 && u2 <= 57343 {
+                            cp = 65536 + ((u1 - 55296) * 1024) + (u2 - 56320)
+                            i = i + 6
+                        } else {
+                            cp = 65533
+                        }
+                    } else {
+                        cp = 65533
+                    }
+                } else if u1 >= 56320 && u1 <= 57343 {
+                    cp = 65533
+                }
+                rb := stdlib_encode_utf8_rune(cp)
+                var rk i64 = 0
+                for rk < len(rb) {
+                    push(mut out, rb[rk])
+                    rk++
+                }
+            } else {
+                return "", i, "json: invalid escape sequence"
+            }
             continue
         }
         push(mut out, u8(c))
@@ -1234,55 +1566,289 @@ func stdlib_json_parse_str(s str, pos i64) (str, i64, str) {
     return "", i, "json: unterminated string"
 }
 
-func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[GnoVal]) (Ref[GnoVal], i64, str) {
+func stdlib_json_zero_val_from_type(mut m Ref[GnoMachine], tname str, def_pkg str) Ref[GnoVal] {
+    if len(tname) == 0 || tname == "any" || tname == "interface{}" {
+        return val_nil()
+    }
+    if tname == "int" || tname == "int8" || tname == "int16" || tname == "int32" || tname == "int64" ||
+       tname == "uint" || tname == "uint8" || tname == "uint16" || tname == "uint32" || tname == "uint64" ||
+       tname == "uintptr" || tname == "byte" || tname == "rune" {
+        return val_int(0, tname)
+    }
+    if tname == "bool" { return val_bool(0) }
+    if tname == "string" { return val_str("") }
+    if tname == "address" {
+        var v Ref[GnoVal] = val_str("")
+        v.type_name = "address"
+        return v
+    }
+    if tname == "float32" || tname == "float64" { return val_float(0.0, tname) }
+    if len(tname) >= 2 && str_slice(tname, 0, 2) == "[]" {
+        et := str_slice(tname, 2, len(tname))
+        var sl Ref[GnoVal] = make_val(5, tname)
+        sl.elem_type = et
+        sl.arr_cell = -1
+        return sl
+    }
+    if len(tname) >= 1 && str_byte(tname, 0) == 42 {
+        et := str_slice(tname, 1, len(tname))
+        var pv Ref[GnoVal] = val_ptr(-1, tname)
+        pv.elem_type = et
+        pv.def_pkg = def_pkg
+        return pv
+    }
+    if len(tname) > 4 && str_slice(tname, 0, 4) == "map[" {
+        rb := str_find(tname, "]")
+        if rb > 4 && rb + 1 < len(tname) {
+            var mv Ref[GnoVal] = make_val(8, tname)
+            mv.key_type = str_slice(tname, 4, rb)
+            mv.elem_type = str_slice(tname, rb + 1, len(tname))
+            mv.arr_cell = -1
+            mv.def_pkg = def_pkg
+            return mv
+        }
+    }
+    // Look up named struct type in defining package (or current package)
+    var short_t str = tname
+    var pkg_path str = def_pkg
+    var last_dot i64 = -1
+    var di i64 = 0
+    for di < len(tname) {
+        if str_byte(tname, di) == 46 { last_dot = di }
+        di++
+    }
+    if last_dot > 0 && last_dot + 1 < len(tname) {
+        short_t = str_slice(tname, last_dot + 1, len(tname))
+        pp := str_slice(tname, 0, last_dot)
+        if map_has(m.pkgs, pp) == 1 { pkg_path = pp }
+    }
+    if len(pkg_path) == 0 { pkg_path = m.cur_pkg }
+    if map_has(m.pkgs, pkg_path) == 1 {
+        tpkg := map_get(m.pkgs, pkg_path)
+        if !is_nil(tpkg) && map_has(tpkg.structs, short_t) == 1 {
+            return zero_val_for_type(mut m, tpkg, new_type_named("", short_t))
+        }
+    }
+    return val_nil()
+}
+
+func stdlib_json_find_struct_field(m Ref[GnoMachine], obj Ref[GnoVal], k str, pass i64) (i64, Ref[GnoVal], i64) {
+    var fi i64 = 0
+    for fi < len(obj.field_names) {
+        fnm := obj.field_names[fi]
+        var is_emb i64 = 0
+        if map_has(obj.field_embedded, fnm) == 1 { is_emb = 1 }
+        raw_tag := stdlib_lookup_struct_field_tag(m, obj, fnm)
+        jname, _, skip, as_str, has_explicit := stdlib_parse_json_tag(raw_tag, fnm)
+        if skip == 0 {
+            cid := map_get(obj.field_cells, fnm)
+            if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
+                if !(is_emb == 1 && has_explicit == 0) {
+                    if pass == 1 && jname == k {
+                        return cid, heap_get(m, cid), as_str
+                    }
+                    if pass == 2 && stdlib_ascii_lower(jname) == stdlib_ascii_lower(k) {
+                        return cid, heap_get(m, cid), as_str
+                    }
+                }
+            }
+            if is_emb == 1 && has_explicit == 0 {
+                var sub Ref[GnoVal] = heap_get(m, cid)
+                if !is_nil(sub) && sub.kind == 7 && sub.target_cell >= 0 {
+                    sub = heap_get(m, sub.target_cell)
+                }
+                if !is_nil(sub) && sub.kind == 6 {
+                    ecid, efv, eas := stdlib_json_find_struct_field(m, sub, k, pass)
+                    if ecid >= 0 { return ecid, efv, eas }
+                }
+            }
+        }
+        fi++
+    }
+    return -1, val_nil(), 0
+}
+
+func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[GnoVal], depth i64) (Ref[GnoVal], i64, str) {
+    if depth > 64 { return val_nil(), pos_in, "json: exceeded max nesting depth" }
     pos := stdlib_json_skip_ws(s, pos_in)
     if pos >= len(s) { return val_nil(), pos, "json: unexpected EOF" }
     c := str_byte(s, pos)
-    if c == 34 { // string
+
+    // Handle `null` first (Go encoding/json semantics)
+    if c == 110 && pos + 4 <= len(s) && str_slice(s, pos, pos + 4) == "null" {
+        np := pos + 4
+        if is_nil(dst) || dst.kind == 0 { return val_nil(), np, "" }
+        if dst.kind == 7 {
+            var pv Ref[GnoVal] = val_ptr(-1, dst.type_name)
+            pv.elem_type = dst.elem_type
+            pv.def_pkg = dst.def_pkg
+            return pv, np, ""
+        }
+        if dst.kind == 5 {
+            var sl Ref[GnoVal] = make_val(5, dst.type_name)
+            sl.elem_type = dst.elem_type
+            sl.arr_cell = -1
+            return sl, np, ""
+        }
+        if dst.kind == 8 {
+            var mv Ref[GnoVal] = make_val(8, dst.type_name)
+            mv.key_type = dst.key_type
+            mv.elem_type = dst.elem_type
+            mv.arr_cell = -1
+            return mv, np, ""
+        }
+        // For structs and primitives, unmarshaling JSON null is a no-op
+        return dst, np, ""
+    }
+
+    // Dereference / allocate nested pointer destinations (`*T`)
+    if !is_nil(dst) && dst.kind == 7 {
+        if dst.target_cell >= 0 {
+            inner, np, err := stdlib_json_parse_val(mut m, s, pos, heap_get(m, dst.target_cell), depth + 1)
+            if len(err) > 0 { return val_nil(), np, err }
+            heap_set(mut m, dst.target_cell, inner)
+            return dst, np, ""
+        }
+        var et str = dst.elem_type
+        if len(et) == 0 && len(dst.type_name) > 1 && str_byte(dst.type_name, 0) == 42 {
+            et = str_slice(dst.type_name, 1, len(dst.type_name))
+        }
+        tpl := stdlib_json_zero_val_from_type(mut m, et, dst.def_pkg)
+        inner, np, err := stdlib_json_parse_val(mut m, s, pos, tpl, depth + 1)
+        if len(err) > 0 { return val_nil(), np, err }
+        nc := heap_alloc(mut m, inner)
+        var pv Ref[GnoVal] = val_ptr(nc, dst.type_name)
+        pv.elem_type = et
+        pv.def_pkg = dst.def_pkg
+        return pv, np, ""
+    }
+
+    if c == 34 { // string (or base64 []byte)
         sv, np, err := stdlib_json_parse_str(s, pos)
         if len(err) > 0 { return val_nil(), np, err }
+        if !is_nil(dst) && dst.kind != 0 {
+            if stdlib_is_byte_slice_val(dst) == 1 {
+                dbz, berr := stdlib_b64_decode(sv, 0)
+                if len(berr) > 0 { return val_nil(), np, "json: " + berr }
+                var arr Ref[GnoVal] = make_val(4, "[]uint8")
+                arr.elem_type = "uint8"
+                var k i64 = 0
+                for k < len(dbz) {
+                    push(mut arr.elems, heap_alloc(mut m, val_int(i64(dbz[k]), "uint8")))
+                    k++
+                }
+                arr.length = len(arr.elems)
+                var sl Ref[GnoVal] = make_val(5, dst.type_name)
+                sl.elem_type = "uint8"
+                sl.arr_cell = heap_alloc(mut m, arr)
+                sl.length = len(arr.elems)
+                sl.capacity = len(arr.elems)
+                return sl, np, ""
+            }
+            if dst.kind != 3 {
+                return val_nil(), np, "json: cannot unmarshal string into Go value of type " + dst.type_name
+            }
+        }
         var out Ref[GnoVal] = val_str(sv)
-        if !is_nil(dst) && dst.type_name == "address" { out.type_name = "address" }
+        if !is_nil(dst) && dst.kind == 3 && len(dst.type_name) > 0 { out.type_name = dst.type_name }
         return out, np, ""
     }
     if c == 116 && pos + 4 <= len(s) && str_slice(s, pos, pos + 4) == "true" {
+        if !is_nil(dst) && dst.kind != 0 && dst.kind != 2 {
+            return val_nil(), pos + 4, "json: cannot unmarshal bool into Go value of type " + dst.type_name
+        }
         return val_bool(1), pos + 4, ""
     }
     if c == 102 && pos + 5 <= len(s) && str_slice(s, pos, pos + 5) == "false" {
+        if !is_nil(dst) && dst.kind != 0 && dst.kind != 2 {
+            return val_nil(), pos + 5, "json: cannot unmarshal bool into Go value of type " + dst.type_name
+        }
         return val_bool(0), pos + 5, ""
-    }
-    if c == 110 && pos + 4 <= len(s) && str_slice(s, pos, pos + 4) == "null" {
-        return val_nil(), pos + 4, ""
     }
     if c == 45 || (c >= 48 && c <= 57) {
         st := pos
         var i i64 = pos
         if c == 45 { i++ }
-        for i < len(s) && str_byte(s, i) >= 48 && str_byte(s, i) <= 57 { i++ }
+        if i >= len(s) || str_byte(s, i) < 48 || str_byte(s, i) > 57 {
+            return val_nil(), pos, "json: invalid number"
+        }
+        if str_byte(s, i) == 48 {
+            i++
+            if i < len(s) && str_byte(s, i) >= 48 && str_byte(s, i) <= 57 {
+                return val_nil(), i, "json: invalid leading zero in number"
+            }
+        } else {
+            for i < len(s) && str_byte(s, i) >= 48 && str_byte(s, i) <= 57 { i++ }
+        }
         var is_f i64 = 0
         if i < len(s) && str_byte(s, i) == 46 {
             is_f = 1
             i++
+            if i >= len(s) || str_byte(s, i) < 48 || str_byte(s, i) > 57 {
+                return val_nil(), i, "json: invalid fractional number"
+            }
+            for i < len(s) && str_byte(s, i) >= 48 && str_byte(s, i) <= 57 { i++ }
+        }
+        if i < len(s) && (str_byte(s, i) == 101 || str_byte(s, i) == 69) {
+            is_f = 1
+            i++
+            if i < len(s) && (str_byte(s, i) == 43 || str_byte(s, i) == 45) { i++ }
+            if i >= len(s) || str_byte(s, i) < 48 || str_byte(s, i) > 57 {
+                return val_nil(), i, "json: invalid exponent in number"
+            }
             for i < len(s) && str_byte(s, i) >= 48 && str_byte(s, i) <= 57 { i++ }
         }
         ns := str_slice(s, st, i)
+        if !is_nil(dst) && dst.kind != 0 && dst.kind != 1 && dst.kind != 11 {
+            return val_nil(), i, "json: cannot unmarshal number into Go value of type " + dst.type_name
+        }
+        if !is_nil(dst) && dst.kind == 11 {
+            return val_float(str_to_f64(ns), dst.type_name), i, ""
+        }
         if is_f == 1 {
-            return val_float(str_to_f64(ns), "float64"), i, ""
+            fv := str_to_f64(ns)
+            if !is_nil(dst) && dst.kind == 1 {
+                iv := i64(fv)
+                if f64(iv) != fv {
+                    return val_nil(), i, "json: cannot unmarshal non-integer number into Go value of type " + dst.type_name
+                }
+                var tn str = "int"
+                if len(dst.type_name) > 0 { tn = dst.type_name }
+                return val_int(iv, tn), i, ""
+            }
+            return val_float(fv, "float64"), i, ""
         }
         var tn str = "int"
         if !is_nil(dst) && dst.kind == 1 && len(dst.type_name) > 0 { tn = dst.type_name }
         return val_int(str_to_i64(ns), tn), i, ""
     }
     if c == 91 { // '[' array
-        var arr Ref[GnoVal] = make_val(4, "[]any")
+        if !is_nil(dst) && dst.kind != 0 && dst.kind != 5 && dst.kind != 4 {
+            return val_nil(), pos, "json: cannot unmarshal array into Go value of type " + dst.type_name
+        }
+        var et str = ""
+        var sl_tn str = "[]any"
+        var dpkg str = m.cur_pkg
+        if !is_nil(dst) && (dst.kind == 5 || dst.kind == 4) {
+            if len(dst.type_name) > 0 { sl_tn = dst.type_name }
+            et = dst.elem_type
+            if len(et) == 0 && len(dst.type_name) > 2 && str_slice(dst.type_name, 0, 2) == "[]" {
+                et = str_slice(dst.type_name, 2, len(dst.type_name))
+            }
+            if len(dst.def_pkg) > 0 { dpkg = dst.def_pkg }
+        }
+        var arr Ref[GnoVal] = make_val(4, sl_tn)
+        arr.elem_type = et
         var i i64 = stdlib_json_skip_ws(s, pos + 1)
         if i < len(s) && str_byte(s, i) == 93 {
-            var sl Ref[GnoVal] = make_val(5, "[]any")
+            var sl Ref[GnoVal] = make_val(5, sl_tn)
+            sl.elem_type = et
             sl.arr_cell = heap_alloc(mut m, arr)
             return sl, i + 1, ""
         }
         for i < len(s) {
-            ev, np, err := stdlib_json_parse_val(mut m, s, i, val_nil())
+            elem_dst := stdlib_json_zero_val_from_type(mut m, et, dpkg)
+            ev, np, err := stdlib_json_parse_val(mut m, s, i, elem_dst, depth + 1)
             if len(err) > 0 { return val_nil(), np, err }
             push(mut arr.elems, heap_alloc(mut m, ev))
             i = stdlib_json_skip_ws(s, np)
@@ -1291,8 +1857,9 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
                 continue
             }
             if i < len(s) && str_byte(s, i) == 93 {
-                var sl Ref[GnoVal] = make_val(5, "[]any")
-                if !is_nil(dst) && dst.kind == 5 && len(dst.type_name) > 0 { sl.type_name = dst.type_name }
+                arr.length = len(arr.elems)
+                var sl Ref[GnoVal] = make_val(5, sl_tn)
+                sl.elem_type = et
                 sl.arr_cell = heap_alloc(mut m, arr)
                 sl.length = len(arr.elems)
                 sl.capacity = len(arr.elems)
@@ -1302,14 +1869,34 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
         }
         return val_nil(), i, "json: unterminated array"
     }
-    if c == 123 { // '{' object -> struct or map[string]any
+    if c == 123 { // '{' object -> struct or map
+        if !is_nil(dst) && dst.kind != 0 && dst.kind != 6 && dst.kind != 8 {
+            return val_nil(), pos, "json: cannot unmarshal object into Go value of type " + dst.type_name
+        }
         var use_struct i64 = 0
         if !is_nil(dst) && dst.kind == 6 { use_struct = 1 }
         var obj Ref[GnoVal] = dst
+        var map_elem_ty str = ""
+        var map_def_pkg str = m.cur_pkg
         if use_struct == 0 {
-            obj = make_val(8, "map[string]any")
-            obj.key_type = "string"
-            obj.elem_type = "any"
+            if !is_nil(dst) && dst.kind == 8 {
+                if dst.arr_cell < 0 {
+                    obj = make_val(8, dst.type_name)
+                    obj.key_type = dst.key_type
+                    obj.elem_type = dst.elem_type
+                    obj.def_pkg = dst.def_pkg
+                    obj.arr_cell = 0
+                } else {
+                    obj = dst
+                }
+                map_elem_ty = obj.elem_type
+                if len(obj.def_pkg) > 0 { map_def_pkg = obj.def_pkg }
+            } else {
+                obj = make_val(8, "map[string]any")
+                obj.key_type = "string"
+                obj.elem_type = "any"
+                obj.arr_cell = 0
+            }
         }
         var i i64 = stdlib_json_skip_ws(s, pos + 1)
         if i < len(s) && str_byte(s, i) == 125 {
@@ -1321,46 +1908,52 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
             i = stdlib_json_skip_ws(s, np1)
             if i >= len(s) || str_byte(s, i) != 58 { return val_nil(), i, "json: expected :" }
             var fdst Ref[GnoVal] = val_nil()
-            var target_fn str = ""
+            var target_cid i64 = -1
+            var target_as_str i64 = 0
             if use_struct == 1 {
-                // Pass 1: exact match against `json:"name"` struct tag (skipping `json:"-"`)
-                var fi i64 = 0
-                for fi < len(obj.field_names) {
-                    fnm := obj.field_names[fi]
-                    if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
-                        raw_tag := stdlib_lookup_struct_field_tag(m, obj.type_name, fnm)
-                        jname, _, skip := stdlib_parse_json_tag(raw_tag, fnm)
-                        if skip == 0 && jname == k {
-                            target_fn = fnm
-                            fdst = heap_get(m, map_get(obj.field_cells, fnm))
-                            break
-                        }
-                    }
-                    fi++
-                }
-                // Pass 2: case-insensitive fallback matching Go encoding/json rules
-                if len(target_fn) == 0 {
-                    fi = 0
-                    for fi < len(obj.field_names) {
-                        fnm := obj.field_names[fi]
-                        if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
-                            raw_tag := stdlib_lookup_struct_field_tag(m, obj.type_name, fnm)
-                            jname, _, skip := stdlib_parse_json_tag(raw_tag, fnm)
-                            if skip == 0 && (stdlib_ascii_lower(jname) == stdlib_ascii_lower(k) || stdlib_ascii_lower(fnm) == stdlib_ascii_lower(k)) {
-                                target_fn = fnm
-                                fdst = heap_get(m, map_get(obj.field_cells, fnm))
-                                break
-                            }
-                        }
-                        fi++
+                // Pass 1: exact match against `json:"name"` (or default field name if untagged), skipping `json:"-"`
+                c1, f1, a1 := stdlib_json_find_struct_field(m, obj, k, 1)
+                if c1 >= 0 {
+                    target_cid = c1
+                    fdst = f1
+                    target_as_str = a1
+                } else {
+                    // Pass 2: case-insensitive match ONLY against effective JSON name (never bypassed renamed Go field!)
+                    c2, f2, a2 := stdlib_json_find_struct_field(m, obj, k, 2)
+                    if c2 >= 0 {
+                        target_cid = c2
+                        fdst = f2
+                        target_as_str = a2
                     }
                 }
+            } else if len(map_elem_ty) > 0 && map_elem_ty != "any" && map_elem_ty != "interface{}" {
+                fdst = stdlib_json_zero_val_from_type(mut m, map_elem_ty, map_def_pkg)
             }
-            v, np2, e2 := stdlib_json_parse_val(mut m, s, i + 1, fdst)
+            var v Ref[GnoVal] = val_nil()
+            var np2 i64 = i + 1
+            var e2 str = ""
+            if target_as_str == 1 && !is_nil(fdst) && (fdst.kind == 1 || fdst.kind == 2 || fdst.kind == 11) {
+                ws_v := stdlib_json_skip_ws(s, i + 1)
+                if ws_v < len(s) && str_byte(s, ws_v) == 34 {
+                    inner_s, np_s, e_s := stdlib_json_parse_str(s, ws_v)
+                    if len(e_s) > 0 { return val_nil(), np_s, e_s }
+                    v_in, np_in, e_in := stdlib_json_parse_val(mut m, inner_s, 0, fdst, depth + 1)
+                    v = v_in
+                    e2 = e_in
+                    if len(e2) == 0 && stdlib_json_skip_ws(inner_s, np_in) != len(inner_s) {
+                        e2 = "json: invalid ,string encoded value"
+                    }
+                    np2 = np_s
+                } else {
+                    v, np2, e2 = stdlib_json_parse_val(mut m, s, i + 1, fdst, depth + 1)
+                }
+            } else {
+                v, np2, e2 = stdlib_json_parse_val(mut m, s, i + 1, fdst, depth + 1)
+            }
             if len(e2) > 0 { return val_nil(), np2, e2 }
             if use_struct == 1 {
-                if len(target_fn) > 0 {
-                    heap_set(mut m, map_get(obj.field_cells, target_fn), v)
+                if target_cid >= 0 {
+                    heap_set(mut m, target_cid, v)
                 }
             } else {
                 if map_has(obj.map_entries, k) == 0 {
@@ -2246,19 +2839,56 @@ func eval_time_method(tv Ref[GnoVal], tmn str, args []Ref[GnoVal]) Ref[GnoVal] {
 // 7. Milestone D Natives: crypto/keccak256, crypto/modexp, encoding/json Tags
 // =========================================================================
 
-func stdlib_val_to_bytes(m Ref[GnoMachine], v Ref[GnoVal]) []u8 {
+func stdlib_val_byte_len(v Ref[GnoVal]) i64 {
+    if is_nil(v) { return 0 }
+    if v.kind == 5 {
+        if v.length < 0 { return 0 }
+        return v.length
+    }
+    if v.kind == 4 {
+        if v.arr_cell == -2 {
+            if v.length < 0 { return 0 }
+            return v.length
+        }
+        return len(v.elems)
+    }
+    if v.kind == 3 {
+        if v.arr_cell == -2 {
+            if v.length < 0 { return 0 }
+            return v.length
+        }
+        return len(v.sval)
+    }
+    return 0
+}
+
+func stdlib_val_to_bytes(mut m Ref[GnoMachine], v Ref[GnoVal]) []u8 {
     var bs []u8 = make([]u8, 0)
     if is_nil(v) { return bs }
-    if v.kind == 5 && v.arr_cell >= 0 {
-        arr := heap_get(m, v.arr_cell)
-        var k i64 = 0
-        for k < v.length {
-            push(mut bs, u8(heap_get(m, arr.elems[v.offset + k]).ival & 255))
-            k++
+    n := stdlib_val_byte_len(v)
+    if n > 0 {
+        if m_charge_alloc(mut m, n) == 1 {
+            return bs
+        }
+    }
+    if v.kind == 5 {
+        if v.arr_cell == -2 {
+            return make([]u8, n)
+        }
+        if v.arr_cell >= 0 {
+            arr := heap_get(m, v.arr_cell)
+            var k i64 = 0
+            for k < v.length {
+                push(mut bs, u8(heap_get(m, arr.elems[v.offset + k]).ival & 255))
+                k++
+            }
         }
         return bs
     }
     if v.kind == 4 {
+        if v.arr_cell == -2 {
+            return make([]u8, n)
+        }
         var k i64 = 0
         for k < len(v.elems) {
             push(mut bs, u8(heap_get(m, v.elems[k]).ival & 255))
@@ -2267,6 +2897,9 @@ func stdlib_val_to_bytes(m Ref[GnoMachine], v Ref[GnoVal]) []u8 {
         return bs
     }
     if v.kind == 3 {
+        if v.arr_cell == -2 {
+            return make([]u8, n)
+        }
         return str_to_bytes(v.sval)
     }
     return bs
@@ -2470,21 +3103,38 @@ func stdlib_modexp(base_bs []u8, exp_bs []u8, mod_bs []u8) []u8 {
     if m_bi.sign == 0 {
         return make([]u8, mlen)
     }
+    if bi_cmp_mag(m_bi, bi_from_i64(1)) == 0 {
+        return make([]u8, mlen)
+    }
     b_bi := stdlib_be_bytes_to_bi(base_bs)
-    e_bi := stdlib_be_bytes_to_bi(exp_bs)
-    _, cur_b0 := bi_divmod(b_bi, m_bi)
-    _, res0 := bi_divmod(bi_from_i64(1), m_bi)
-    var cur_b Ref[GnoBigInt] = cur_b0
-    var cur_e Ref[GnoBigInt] = e_bi
-    var res Ref[GnoBigInt] = res0
-    for cur_e.sign != 0 {
-        if bi_is_odd(cur_e) == 1 {
-            _, res = bi_divmod(bi_mul(res, cur_b), m_bi)
+    _, base_mod := bi_divmod(b_bi, m_bi)
+    var res Ref[GnoBigInt] = bi_from_i64(1)
+    // Left-to-right binary exponentiation scanning exp_bs directly (zero bi_shr overhead!)
+    var started i64 = 0
+    var ei i64 = 0
+    for ei < len(exp_bs) {
+        eb := i64(exp_bs[ei])
+        if started == 0 && eb == 0 {
+            ei++
+            continue
         }
-        cur_e = bi_shr(cur_e, 1)
-        if cur_e.sign != 0 {
-            _, cur_b = bi_divmod(bi_mul(cur_b, cur_b), m_bi)
+        var bit i64 = 7
+        for bit >= 0 {
+            bval := (eb >> bit) & 1
+            if started == 0 {
+                if bval == 1 {
+                    started = 1
+                    res = base_mod
+                }
+            } else {
+                _, res = bi_divmod(bi_mul(res, res), m_bi)
+                if bval == 1 {
+                    _, res = bi_divmod(bi_mul(res, base_mod), m_bi)
+                }
+            }
+            bit--
         }
+        ei++
     }
     return stdlib_bi_to_be_bytes_padded(res, mlen)
 }
@@ -2493,8 +3143,8 @@ func stdlib_modexp(base_bs []u8, exp_bs []u8, mod_bs []u8) []u8 {
 // 8. encoding/json Struct Tag Reflection (json:"name,omitempty" & MarshalIndent)
 // =========================================================================
 
-func stdlib_find_field_tag_in_pkg(pkg Ref[GnoPkg], short_type str, field_name str) str {
-    if is_nil(pkg) { return "" }
+func stdlib_find_field_tag_in_pkg(pkg Ref[GnoPkg], short_type str, field_name str) (str, i64) {
+    if is_nil(pkg) { return "", 0 }
     if map_has(pkg.structs, short_type) == 1 {
         sd := map_get(pkg.structs, short_type)
         if !is_nil(sd) {
@@ -2502,67 +3152,106 @@ func stdlib_find_field_tag_in_pkg(pkg Ref[GnoPkg], short_type str, field_name st
             for i < len(sd.fields) {
                 f := sd.fields[i]
                 if !is_nil(f) && f.name == field_name {
-                    return f.tag
+                    return f.tag, 1
                 }
                 i++
             }
+            return "", 1
         }
     }
-    return ""
+    return "", 0
 }
 
-func stdlib_lookup_struct_field_tag(m Ref[GnoMachine], type_name str, field_name str) str {
-    if is_nil(m) || len(type_name) == 0 { return "" }
-    // Strip optional package prefix (e.g., "pkg.User" -> "User", or "gno.land/r/a.User" -> "User")
-    var short_t str = type_name
+func stdlib_lookup_struct_field_tag(m Ref[GnoMachine], v Ref[GnoVal], field_name str) str {
+    if is_nil(v) { return "" }
+    // Direct per-instance struct tag map (handles both named and anonymous structs with zero cross-pkg collision)
+    if map_has(v.field_tags, field_name) == 1 {
+        return map_get(v.field_tags, field_name)
+    }
+    if is_nil(m) || len(v.type_name) == 0 { return "" }
+    if len(v.type_name) >= 7 && str_slice(v.type_name, 0, 7) == "struct{" {
+        return ""
+    }
+    var short_t str = v.type_name
     var last_dot i64 = -1
     var i i64 = 0
-    for i < len(type_name) {
-        if str_byte(type_name, i) == 46 { last_dot = i }
+    for i < len(v.type_name) {
+        if str_byte(v.type_name, i) == 46 { last_dot = i }
         i++
     }
-    if last_dot >= 0 && last_dot + 1 < len(type_name) {
-        short_t = str_slice(type_name, last_dot + 1, len(type_name))
+    if last_dot >= 0 && last_dot + 1 < len(v.type_name) {
+        short_t = str_slice(v.type_name, last_dot + 1, len(v.type_name))
     }
-    if map_has(m.pkgs, m.cur_pkg) == 1 {
-        t := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, m.cur_pkg), short_t, field_name)
-        if len(t) > 0 { return t }
+    // Check defining package ONLY (never bleed tags from unrelated packages!)
+    if len(v.def_pkg) > 0 && map_has(m.pkgs, v.def_pkg) == 1 {
+        t, found := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, v.def_pkg), short_t, field_name)
+        if found == 1 { return t }
     }
     if last_dot > 0 {
-        ppref := str_slice(type_name, 0, last_dot)
+        ppref := str_slice(v.type_name, 0, last_dot)
         if map_has(m.pkgs, ppref) == 1 {
-            t := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, ppref), short_t, field_name)
-            if len(t) > 0 { return t }
+            t, found := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, ppref), short_t, field_name)
+            if found == 1 { return t }
         }
     }
-    pks := map_keys(m.pkgs)
-    var pi i64 = 0
-    for pi < len(pks) {
-        t := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, pks[pi]), short_t, field_name)
-        if len(t) > 0 { return t }
-        pi++
+    if len(v.def_pkg) == 0 && map_has(m.pkgs, m.cur_pkg) == 1 {
+        t, found := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, m.cur_pkg), short_t, field_name)
+        if found == 1 { return t }
     }
     return ""
 }
 
-// Parses Go struct tag (e.g. `json:"user_name,omitempty"` or `json:"-"`) -> (json_name, omitempty, skip)
-func stdlib_parse_json_tag(raw_tag str, default_name str) (str, i64, i64) {
+// Strict Go struct-tag tokenizer (reflect.StructTag.Lookup("json")):
+// Returns (json_name, omitempty, skip, as_string, has_explicit_name)
+func stdlib_parse_json_tag(raw_tag str, default_name str) (str, i64, i64, i64, i64) {
     if len(raw_tag) == 0 {
-        return default_name, 0, 0
+        return default_name, 0, 0, 0, 0
     }
-    pat := "json:\""
-    idx := str_find(raw_tag, pat)
-    if idx < 0 {
-        return default_name, 0, 0
+    // Strip optional enclosing backticks if present
+    var tag str = raw_tag
+    if len(tag) >= 2 && str_byte(tag, 0) == 96 && str_byte(tag, len(tag) - 1) == 96 {
+        tag = str_slice(tag, 1, len(tag) - 1)
     }
-    start := idx + len(pat)
-    var end i64 = start
-    for end < len(raw_tag) && str_byte(raw_tag, end) != 34 {
-        end++
+    var spec str = ""
+    var found i64 = 0
+    var pos i64 = 0
+    n := len(tag)
+    for pos < n {
+        for pos < n && str_byte(tag, pos) == 32 { pos++ }
+        if pos >= n { break }
+        kstart := pos
+        for pos < n {
+            ch := str_byte(tag, pos)
+            if ch <= 32 || ch == 58 || ch == 34 || ch == 127 { break }
+            pos++
+        }
+        if pos == kstart || pos + 1 >= n || str_byte(tag, pos) != 58 || str_byte(tag, pos + 1) != 34 {
+            break
+        }
+        key := str_slice(tag, kstart, pos)
+        pos = pos + 2
+        vstart := pos
+        for pos < n && str_byte(tag, pos) != 34 {
+            if str_byte(tag, pos) == 92 && pos + 1 < n {
+                pos = pos + 2
+                continue
+            }
+            pos++
+        }
+        if pos >= n { break }
+        val := str_slice(tag, vstart, pos)
+        pos++
+        if key == "json" {
+            spec = val
+            found = 1
+            break
+        }
     }
-    spec := str_slice(raw_tag, start, end)
+    if found == 0 {
+        return default_name, 0, 0, 0, 0
+    }
     if spec == "-" {
-        return "", 0, 1
+        return "", 0, 1, 0, 0
     }
     comma := str_find(spec, ",")
     var jname str = spec
@@ -2571,14 +3260,25 @@ func stdlib_parse_json_tag(raw_tag str, default_name str) (str, i64, i64) {
         jname = str_slice(spec, 0, comma)
         opts = str_slice(spec, comma + 1, len(spec))
     }
-    if len(jname) == 0 {
+    var has_explicit i64 = 0
+    if len(jname) > 0 {
+        has_explicit = 1
+    } else {
         jname = default_name
     }
     var omitempty i64 = 0
-    if str_find(opts, "omitempty") >= 0 {
-        omitempty = 1
+    var as_str i64 = 0
+    var op i64 = 0
+    for op <= len(opts) {
+        var oe i64 = op
+        for oe < len(opts) && str_byte(opts, oe) != 44 { oe++ }
+        tok := str_slice(opts, op, oe)
+        if tok == "omitempty" { omitempty = 1 }
+        if tok == "string" { as_str = 1 }
+        if oe >= len(opts) { break }
+        op = oe + 1
     }
-    return jname, omitempty, 0
+    return jname, omitempty, 0, as_str, has_explicit
 }
 
 func stdlib_json_val_is_empty(m Ref[GnoMachine], v Ref[GnoVal]) i64 {
@@ -2600,11 +3300,11 @@ func stdlib_json_val_is_empty(m Ref[GnoMachine], v Ref[GnoVal]) i64 {
         return 0
     }
     if v.kind == 5 {
-        if v.length == 0 { return 1 }
+        if v.arr_cell == -1 || v.length == 0 { return 1 }
         return 0
     }
     if v.kind == 8 {
-        if len(v.map_keys) == 0 { return 1 }
+        if v.arr_cell < 0 || len(v.map_entries) == 0 { return 1 }
         return 0
     }
     return 0
@@ -2618,80 +3318,4 @@ func stdlib_json_repeat(s str, n i64) str {
         i++
     }
     return out
-}
-
-func stdlib_json_marshal_indent(m Ref[GnoMachine], v Ref[GnoVal], depth i64, prefix str, indent str) str {
-    if is_nil(v) || v.kind == 0 || depth > 24 { return "null" }
-    if v.kind == 7 {
-        if v.target_cell < 0 { return "null" }
-        return stdlib_json_marshal_indent(m, heap_get(m, v.target_cell), depth + 1, prefix, indent)
-    }
-    if v.kind == 1 || v.kind == 2 || v.kind == 3 || v.kind == 11 {
-        return stdlib_json_marshal(m, v, depth)
-    }
-    nl := "\n" + prefix
-    pad_in := stdlib_json_repeat(indent, depth + 1)
-    pad_out := stdlib_json_repeat(indent, depth)
-    if v.kind == 4 {
-        if len(v.elems) == 0 { return "[]" }
-        var out str = "["
-        var i i64 = 0
-        for i < len(v.elems) {
-            if i > 0 { out = out + "," }
-            out = out + nl + pad_in + stdlib_json_marshal_indent(m, heap_get(m, v.elems[i]), depth + 1, prefix, indent)
-            i++
-        }
-        return out + nl + pad_out + "]"
-    }
-    if v.kind == 5 {
-        if v.arr_cell < 0 { return "null" }
-        if v.length == 0 { return "[]" }
-        arr := heap_get(m, v.arr_cell)
-        var out str = "["
-        var i i64 = 0
-        for i < v.length {
-            if i > 0 { out = out + "," }
-            out = out + nl + pad_in + stdlib_json_marshal_indent(m, heap_get(m, arr.elems[v.offset + i]), depth + 1, prefix, indent)
-            i++
-        }
-        return out + nl + pad_out + "]"
-    }
-    if v.kind == 6 {
-        var out str = "{"
-        var first i64 = 1
-        var i i64 = 0
-        for i < len(v.field_names) {
-            fnm := v.field_names[i]
-            if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
-                raw_tag := stdlib_lookup_struct_field_tag(m, v.type_name, fnm)
-                jname, omitempty, skip := stdlib_parse_json_tag(raw_tag, fnm)
-                if skip == 0 {
-                    cid := map_get(v.field_cells, fnm)
-                    fval := heap_get(m, cid)
-                    if omitempty == 0 || stdlib_json_val_is_empty(m, fval) == 0 {
-                        if first == 0 { out = out + "," }
-                        first = 0
-                        out = out + nl + pad_in + "\"" + stdlib_json_escape_str(jname) + "\": " + stdlib_json_marshal_indent(m, fval, depth + 1, prefix, indent)
-                    }
-                }
-            }
-            i++
-        }
-        if first == 1 { return "{}" }
-        return out + nl + pad_out + "}"
-    }
-    if v.kind == 8 {
-        if len(v.map_keys) == 0 { return "{}" }
-        var out str = "{"
-        var i i64 = 0
-        for i < len(v.map_keys) {
-            if i > 0 { out = out + "," }
-            k := v.map_keys[i]
-            cid := map_get(v.map_entries, k)
-            out = out + nl + pad_in + "\"" + stdlib_json_escape_str(k) + "\": " + stdlib_json_marshal_indent(m, heap_get(m, cid), depth + 1, prefix, indent)
-            i++
-        }
-        return out + nl + pad_out + "}"
-    }
-    return "null"
 }

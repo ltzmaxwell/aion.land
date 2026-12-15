@@ -271,3 +271,83 @@ func test_aion_canonical_map_determinism_issue_4580() {
         k++
     }
 }
+
+func test_hardening_vm_access_controls_qeval_injection_and_msgrun_gas() {
+    var rms Ref[RootMultiStore] = store.new_root_multi_store()
+    _ = store.rms_mount_store(mut rms, "main")
+    _ = store.rms_mount_store(mut rms, "auth")
+    _ = store.rms_mount_store(mut rms, "bank")
+    _ = store.rms_mount_store(mut rms, "params")
+    _ = store.rms_mount_store(mut rms, "vm")
+
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("alice-vm-hardening"))
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv))
+    var ctx0 Ref[Context] = make_test_ctx(mut rms, 1, 5000000)
+    assert(sdk.bank_add_coins(mut ctx0, alice, ugnot_coins(50000000)) == "")
+    store.cms_write(mut ctx0.cms)
+
+    var vmk Ref[VMKeeper] = new_vm_keeper(default_vm_params())
+
+    // Deploy a realm with private helper + init, AND a pure package /p/
+    var r_files []MemFile = make([]MemFile, 0)
+    push(mut r_files, MemFile{name: "r.gno", body: "package r\nvar x int\nfunc init() { x = 7 }\nfunc secret() int { x = 999; return x }\nfunc Get() int { return x }\n"})
+    var ctx1 Ref[Context] = make_test_ctx(mut rms, 2, 5000000)
+    _, e1 := vm_process_msg(mut vmk, mut ctx1, make_msg_add_package_data(VMMsgAddPackage{
+        creator: alice, pkg: MemPackage{name: "r", path: "gno.land/r/sec/test", files: r_files},
+        send: make([]Coin, 0), max_deposit: ugnot_coins(5000000),
+    }))
+    assert(e1 == "")
+    store.cms_write(mut ctx1.cms)
+
+    var p_files []MemFile = make([]MemFile, 0)
+    push(mut p_files, MemFile{name: "p.gno", body: "package p\nfunc Pub() int { return 1 }\n"})
+    var ctx1b Ref[Context] = make_test_ctx(mut rms, 2, 5000000)
+    _, e1b := vm_process_msg(mut vmk, mut ctx1b, make_msg_add_package_data(VMMsgAddPackage{
+        creator: alice, pkg: MemPackage{name: "p", path: "gno.land/p/sec/pure", files: p_files},
+        send: make([]Coin, 0), max_deposit: ugnot_coins(5000000),
+    }))
+    assert(e1b == "")
+    store.cms_write(mut ctx1b.cms)
+
+    // C-C1: MsgCall MUST reject unexported functions, "init", and non-realm /p/ packages!
+    var ctx_u Ref[Context] = make_test_ctx(mut rms, 3, 5000000)
+    _, eu := vm_process_msg(mut vmk, mut ctx_u, make_msg_call_data(VMMsgCall{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/r/sec/test", func_name: "secret", args: make([]str, 0),
+    }))
+    assert(eu != "", "unexported function call MUST be rejected")
+
+    var ctx_i Ref[Context] = make_test_ctx(mut rms, 3, 5000000)
+    _, ei := vm_process_msg(mut vmk, mut ctx_i, make_msg_call_data(VMMsgCall{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/r/sec/test", func_name: "init", args: make([]str, 0),
+    }))
+    assert(ei != "", "init() MsgCall MUST be rejected")
+
+    var ctx_p Ref[Context] = make_test_ctx(mut rms, 3, 5000000)
+    _, ep := vm_process_msg(mut vmk, mut ctx_p, make_msg_call_data(VMMsgCall{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/p/sec/pure", func_name: "Pub", args: make([]str, 0),
+    }))
+    assert(ep != "", "/p/ pure package MsgCall MUST be rejected")
+
+    // C-H5: vm/qeval MUST reject Go code injection breaking out of `_Eval()`!
+    q_inj := vm_query(mut vmk, RequestQuery{
+        path: "vm/qeval",
+        data: str_to_bytes("gno.land/r/sec/test.Get()\n}\nfunc evil() int {\nreturn 1"),
+        height: 3, prove: false,
+    })
+    assert(q_inj.base.code != 0, "qeval code injection MUST be rejected")
+
+    // C-H3: VMMsgRun with heavy init() MUST bill init() gas to ctx.gas_meter!
+    var run_files []MemFile = make([]MemFile, 0)
+    push(mut run_files, MemFile{name: "main.gno", body: "package main\nvar s int\nfunc init() { for i := 0; i < 200; i++ { s += i } }\nfunc main() { println(s) }\n"})
+    var ctx_r Ref[Context] = make_test_ctx(mut rms, 4, 5000000)
+    gas_before := store.gas_consumed(ctx_r.gas_meter)
+    _, er := vm_process_msg(mut vmk, mut ctx_r, make_msg_run_data(VMMsgRun{
+        caller: alice, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg: MemPackage{name: "main", path: "", files: run_files},
+    }))
+    assert(er == "")
+    assert(store.gas_consumed(ctx_r.gas_meter) > gas_before + 1000, "VMMsgRun init() gas MUST be billed")
+}

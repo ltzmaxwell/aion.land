@@ -142,8 +142,22 @@ func zero_block_id() BlockID {
     }
 }
 
+const MAX_BLOCK_PARTS_COUNT i64 = 1600
+const MAX_VOTES_COUNT i64 = 10000
+
 func block_id_is_zero(bid BlockID) bool {
     return len(bid.hash) == 0 && bid.parts_header.total == 0 && len(bid.parts_header.hash) == 0
+}
+
+func block_id_is_complete(bid BlockID) bool {
+    return len(bid.hash) > 0 &&
+        bid.parts_header.total > 0 &&
+        bid.parts_header.total <= MAX_BLOCK_PARTS_COUNT &&
+        len(bid.parts_header.hash) > 0
+}
+
+func block_id_valid(bid BlockID) bool {
+    return block_id_is_zero(bid) || block_id_is_complete(bid)
 }
 
 func block_id_equals(a BlockID, b BlockID) bool {
@@ -214,7 +228,10 @@ func vote_sign_bytes(chain_id str, v Vote) ([]u8, str) {
     }
     var ts_bz []u8 = make([]u8, 0)
     if v.timestamp_sec != 0 || v.timestamp_nsec != 0 {
-        _ = amino.encode_time_value(mut ts_bz, v.timestamp_sec, v.timestamp_nsec)
+        terr := amino.encode_time_value(mut ts_bz, v.timestamp_sec, v.timestamp_nsec)
+        if terr != "" {
+            return make([]u8, 0), terr
+        }
     }
     if len(ts_bz) > 0 {
         _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
@@ -254,7 +271,10 @@ func proposal_sign_bytes(chain_id str, p Proposal) ([]u8, str) {
     }
     var ts_bz []u8 = make([]u8, 0)
     if p.timestamp_sec != 0 || p.timestamp_nsec != 0 {
-        _ = amino.encode_time_value(mut ts_bz, p.timestamp_sec, p.timestamp_nsec)
+        terr := amino.encode_time_value(mut ts_bz, p.timestamp_sec, p.timestamp_nsec)
+        if terr != "" {
+            return make([]u8, 0), terr
+        }
     }
     if len(ts_bz) > 0 {
         _ = amino.encode_field_key(mut buf, 6, amino.TYP3_BYTE_LENGTH)
@@ -329,7 +349,7 @@ func new_part_set_from_data(data []u8, part_size i64) Ref[PartSet] {
 
 func new_part_set_from_header(psh PartSetHeader) Ref[PartSet] {
     var tot i64 = psh.total
-    if tot < 0 { tot = 0 }
+    if tot < 0 || tot > MAX_BLOCK_PARTS_COUNT { tot = 0 }
     var ba Ref[BitArray] = bitarray.new_bit_array(tot)
     var parts []Part = make([]Part, 0)
     var has_p []i64 = make([]i64, 0)
@@ -368,7 +388,7 @@ func part_set_add_part(mut ps Ref[PartSet], part Part) (bool, str) {
         return false, "nil PartSet"
     }
     tot := ps.total
-    if tot < 0 {
+    if tot <= 0 || tot > MAX_BLOCK_PARTS_COUNT {
         return false, "invalid PartSet total"
     }
     if !part_index_valid(part.index, tot) {
@@ -376,6 +396,12 @@ func part_set_add_part(mut ps Ref[PartSet], part Part) (bool, str) {
     }
     if part.index >= len(ps.has_part) {
         return false, "part storage mismatch"
+    }
+    if len(part.bytes) > BLOCK_PART_SIZE_BYTES {
+        return false, "part bytes exceeds BLOCK_PART_SIZE_BYTES"
+    }
+    if part.proof.index != part.index || part.proof.total != tot {
+        return false, "part proof index/total mismatch"
     }
     if ps.has_part[part.index] == 1 {
         return false, ""
@@ -697,7 +723,8 @@ func verify_commit(vs Ref[ValidatorSet], chain_id str, bid BlockID, height i64, 
         return "invalid total voting power"
     }
     var tallied i64 = 0
-    var commit_round i64 = -1
+    var has_round bool = false
+    var commit_round i64 = 0
     var i i64 = 0
     for i < n_vals {
         if commit.has_vote[i] == 1 {
@@ -708,8 +735,12 @@ func verify_commit(vs Ref[ValidatorSet], chain_id str, bid BlockID, height i64, 
             if v.height != height {
                 return "vote height mismatch in commit"
             }
-            if commit_round < 0 {
+            if v.round < 0 {
+                return "negative vote round in commit"
+            }
+            if !has_round {
                 commit_round = v.round
+                has_round = true
             } else if v.round != commit_round {
                 return "inconsistent round in commit"
             }
@@ -720,8 +751,8 @@ func verify_commit(vs Ref[ValidatorSet], chain_id str, bid BlockID, height i64, 
             if !crypto.address_equals(v.validator_address, val.address) {
                 return "vote validator_address mismatch"
             }
-            if !block_id_equals(v.block_id, bid) {
-                return "vote block_id mismatch in commit"
+            if !block_id_valid(v.block_id) {
+                return "invalid vote block_id in commit"
             }
             sb, sberr := vote_sign_bytes(chain_id, v)
             if sberr != "" {
@@ -733,11 +764,15 @@ func verify_commit(vs Ref[ValidatorSet], chain_id str, bid BlockID, height i64, 
             if val.voting_power <= 0 {
                 return "non-positive validator voting power"
             }
-            nt, ok := voting_power_add_safe(tallied, val.voting_power)
-            if !ok {
-                return "tallied power overflow"
+            // Match upstream Go ValidatorSet.VerifyCommit: verify all present vote signatures,
+            // and tally voting power only for votes matching `bid` (allowing minority nil precommits).
+            if block_id_equals(v.block_id, bid) {
+                nt, ok := voting_power_add_safe(tallied, val.voting_power)
+                if !ok {
+                    return "tallied power overflow"
+                }
+                tallied = nt
             }
-            tallied = nt
         }
         i++
     }
@@ -829,6 +864,20 @@ func vote_set_add_vote(mut vset Ref[VoteSet], v Vote) (bool, bool, str) {
     if !crypto.address_equals(val.address, v.validator_address) {
         return false, false, "validator address mismatch"
     }
+    if !block_id_valid(v.block_id) {
+        return false, false, "invalid partial block_id in vote"
+    }
+    idx := v.validator_index
+    // Fast pre-signature exact-duplicate check (avoids Ed25519 replay CPU amplification)
+    if vset.has_vote[idx] == 1 {
+        existing := vset.votes[idx]
+        if block_id_equals(existing.block_id, v.block_id) &&
+           existing.timestamp_sec == v.timestamp_sec &&
+           existing.timestamp_nsec == v.timestamp_nsec &&
+           crypto.bytes_eq_ct(existing.signature, v.signature) {
+            return false, false, ""
+        }
+    }
     sb, sberr := vote_sign_bytes(vset.chain_id, v)
     if sberr != "" {
         return false, false, sberr
@@ -837,17 +886,72 @@ func vote_set_add_vote(mut vset Ref[VoteSet], v Vote) (bool, bool, str) {
         return false, false, "invalid vote Ed25519 signature"
     }
 
-    idx := v.validator_index
     // Check if validator already voted
     if vset.has_vote[idx] == 1 {
         existing := vset.votes[idx]
         if block_id_equals(existing.block_id, v.block_id) {
-            return false, false, "" // Idempotent duplicate
+            return false, false, "duplicate vote with different timestamp or signature"
         }
-        // Equivocation! Record DuplicateVoteEvidence!
-        var confs []DuplicateVoteEvidence = vset.conflicts
-        push(mut confs, DuplicateVoteEvidence{pub_key: val.pub_key, vote_a: existing, vote_b: v})
-        vset.conflicts = confs
+        // Equivocation! Record DuplicateVoteEvidence (deduplicated: max 1 conflict per validator)
+        var already_conf bool = false
+        var ci i64 = 0
+        for ci < len(vset.conflicts) {
+            if crypto.bytes_eq_ct(vset.conflicts[ci].pub_key.data, val.pub_key.data) {
+                already_conf = true
+                break
+            }
+            ci++
+        }
+        if !already_conf {
+            var confs []DuplicateVoteEvidence = vset.conflicts
+            push(mut confs, DuplicateVoteEvidence{pub_key: val.pub_key, vote_a: existing, vote_b: v})
+            vset.conflicts = confs
+        }
+        // Also track the equivocating vote in by_block_vals (without double-counting vset.sum)
+        // so honest nodes cannot be stalled from reaching +2/3 on a validly committed block.
+        bkey_c := block_id_key(v.block_id)
+        var bidx_c i64 = -1
+        var bi_c i64 = 0
+        for bi_c < len(vset.by_block_keys) {
+            if vset.by_block_keys[bi_c] == bkey_c {
+                bidx_c = bi_c
+                break
+            }
+            bi_c++
+        }
+        var bkeys_c []str = vset.by_block_keys
+        var bvals_c []BlockVotes = vset.by_block_vals
+        if bidx_c < 0 {
+            push(mut bkeys_c, bkey_c)
+            push(mut bvals_c, new_block_votes(v.block_id, n_vals))
+            bidx_c = len(bvals_c) - 1
+        }
+        var bv_c BlockVotes = bvals_c[bidx_c]
+        if bv_c.has_vote[idx] == 0 {
+            var bvv_c []Vote = bv_c.votes
+            bvv_c[idx] = v
+            bv_c.votes = bvv_c
+            var bvh_c []i64 = bv_c.has_vote
+            bvh_c[idx] = 1
+            bv_c.has_vote = bvh_c
+            var bba_c Ref[BitArray] = bv_c.ba
+            _ = bitarray.set_index(mut bba_c, idx, true)
+            bv_c.ba = bba_c
+            if bv_c.sum >= 0 && bv_c.sum <= MAX_TOTAL_VOTING_POWER && val.voting_power > 0 {
+                nbs_c, bok_c := voting_power_add_safe(bv_c.sum, val.voting_power)
+                if bok_c { bv_c.sum = nbs_c }
+            }
+            bvals_c[bidx_c] = bv_c
+            vset.by_block_keys = bkeys_c
+            vset.by_block_vals = bvals_c
+            tot_c := vset.val_set.total_voting_power
+            if !vset.has_maj23 && tot_c > 0 && tot_c <= MAX_TOTAL_VOTING_POWER && bv_c.sum >= 0 && bv_c.sum <= MAX_TOTAL_VOTING_POWER {
+                if bft_has_quorum(tot_c, bv_c.sum) {
+                    vset.has_maj23 = true
+                    vset.maj23 = v.block_id
+                }
+            }
+        }
         return false, true, "conflicting vote (equivocation detected)"
     }
 

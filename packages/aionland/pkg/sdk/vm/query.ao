@@ -245,15 +245,30 @@ func vm_readonly_eval_expr(mut vmk Ref[VMKeeper], pkg_path str, expr str) (str, 
         return vm_readonly_call(mut vmk, pkg_path, fn_name, args)
     }
     // 3. General expression evaluation (chained calls, arithmetic, field access) via ephemeral rollback package
-    var m Ref[GnoMachine] = vmk.machine
-    snap_avl := gnovm.store_snapshot(m.store)
-    snap_bc := gnovm.bc_tx_begin(mut m)
     alias := meta.pkg_name
     var qualified str = expr
     if !has_prefix_str(expr, alias + ".") {
         qualified = alias + "." + expr
     }
     wrap_src := "package _qeval\nimport \"" + pkg_path + "\"\nfunc _Eval() any {\n\treturn " + qualified + "\n}\n"
+    // Parse and strictly validate the wrapped file BEFORE deploying to prevent Go code injection (e.g. injected init())
+    wf, wperrs := gnovm.parse_gno_file(wrap_src)
+    if len(wperrs) > 0 || is_nil(wf) {
+        return "", "invalid qeval expression"
+    }
+    if len(wf.funcs) != 1 || wf.funcs[0].name != "_Eval" || len(wf.funcs[0].body) != 1 || wf.funcs[0].body[0].kind != 5 ||
+       len(wf.vars) != 0 || len(wf.types) != 0 || len(wf.structs) != 0 || len(wf.ifaces) != 0 || len(wf.imports) != 1 {
+        return "", "qeval rejected: expression must be a single pure expression"
+    }
+    var m Ref[GnoMachine] = vmk.machine
+    prev_max_alloc := m.max_alloc
+    if m.max_alloc <= 0 {
+        m.max_alloc = 16777216
+    }
+    m.gas_used = 0
+    m.gas_limit = vmk.params.query_max_gas
+    snap_avl := gnovm.store_snapshot(m.store)
+    snap_bc := gnovm.bc_tx_begin(mut m)
     var srcs []str = make([]str, 0)
     push(mut srcs, wrap_src)
     var out str = ""
@@ -262,11 +277,18 @@ func vm_readonly_eval_expr(mut vmk Ref[VMKeeper], pkg_path str, expr str) (str, 
     if derr != "" {
         err = derr
     } else {
-        out, err = gnovm.call_pkg_tx(mut m, "_qeval_ephemeral", "_Eval", make([]str, 0), vmk.params.query_max_gas)
+        rem_qgas := vmk.params.query_max_gas - m.gas_used
+        if rem_qgas <= 0 {
+            err = "out of gas in qeval"
+        } else {
+            out, err = gnovm.call_pkg_tx(mut m, "_qeval_ephemeral", "_Eval", make([]str, 0), rem_qgas)
+        }
     }
+    gnovm.m_evict_pkg(mut m, "_qeval_ephemeral")
     var rstats Ref[BcRunStats] = empty_bc_stats()
     _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
     _ = gnovm.store_rollback(mut m.store, snap_avl)
+    m.max_alloc = prev_max_alloc
     return out, err
 }
 

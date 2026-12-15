@@ -290,23 +290,82 @@ func bcc_has_enclosing_local(c Ref[BcFnCompiler], name str) i64 {
     return 0
 }
 
-func bcc_is_stdlib_pkg_alias(c Ref[BcFnCompiler], alias str) i64 {
-    if bcc_has_enclosing_local(c, alias) == 1 {
-        return 0
+func stdlib_import_path_to_canon(ipath str) str {
+    switch ipath {
+    case "fmt": return "fmt"
+    case "ufmt", "gno.land/p/nt/ufmt", "gno.land/p/nt/ufmt/v0": return "ufmt"
+    case "chain": return "chain"
+    case "chain/runtime", "runtime": return "runtime"
+    case "chain/runtime/unsafe", "unsafe": return "unsafe"
+    case "testing": return "testing"
+    case "chain/banker", "banker": return "banker"
+    case "chain/params", "params": return "params"
+    case "strings": return "strings"
+    case "strconv": return "strconv"
+    case "errors": return "errors"
+    case "sort": return "sort"
+    case "math": return "math"
+    case "math/overflow", "overflow": return "overflow"
+    case "bytes": return "bytes"
+    case "bufio": return "bufio"
+    case "io": return "io"
+    case "unicode": return "unicode"
+    case "unicode/utf8", "utf8": return "utf8"
+    case "time": return "time"
+    case "encoding/hex", "hex": return "hex"
+    case "encoding/binary", "binary": return "binary"
+    case "encoding/base64", "base64": return "base64"
+    case "encoding/bech32", "bech32": return "bech32"
+    case "encoding/json", "json": return "json"
+    case "crypto/sha256", "sha256": return "sha256"
+    case "crypto/keccak256", "keccak256": return "keccak256"
+    case "crypto/modexp", "modexp": return "modexp"
+    case "net/url", "url": return "url"
+    case "regexp": return "regexp"
+    case "path": return "path"
+    case "html": return "html"
+    case "markdown": return "markdown"
+    default: return ""
     }
-    if alias == "fmt" || alias == "ufmt" || alias == "chain" || alias == "runtime" || alias == "unsafe" ||
-       alias == "testing" || alias == "banker" || alias == "strings" || alias == "strconv" ||
-       alias == "errors" || alias == "sort" || alias == "math" || alias == "bytes" ||
-       alias == "bufio" || alias == "io" || alias == "unicode" || alias == "time" {
-        return 1
+}
+
+func stdlib_canon_alias(pkg Ref[GnoPkg], alias str) str {
+    if !is_nil(pkg) && map_has(pkg.imports, alias) == 1 {
+        return stdlib_import_path_to_canon(map_get(pkg.imports, alias))
     }
-    if alias == "keccak256" || alias == "modexp" || alias == "json" || alias == "hex" {
-        if !is_nil(c.pkg) && map_has(c.pkg.imports, alias) == 1 {
-            ipath := map_get(c.pkg.imports, alias)
-            if ipath == "crypto/keccak256" || ipath == "crypto/modexp" || ipath == "encoding/json" || ipath == "encoding/hex" {
-                return 1
-            }
+    if !is_nil(pkg) {
+        if map_has(pkg.funcs, alias) == 1 || map_has(pkg.types, alias) == 1 ||
+           map_has(pkg.structs, alias) == 1 || map_has(pkg.ifaces, alias) == 1 ||
+           map_has(pkg.const_vals, alias) == 1 {
+            return ""
         }
+        var vi i64 = 0
+        for vi < len(pkg.var_names) {
+            if pkg.var_names[vi] == alias { return "" }
+            vi++
+        }
+    }
+    switch alias {
+    case "fmt", "ufmt", "chain", "runtime", "unsafe", "testing", "banker", "strings",
+         "strconv", "errors", "sort", "math", "bytes", "bufio", "io", "unicode", "time",
+         "overflow", "hex", "utf8", "binary", "base64", "sha256", "bech32", "url",
+         "regexp", "params", "markdown", "html", "path":
+        return alias
+    default:
+        return ""
+    }
+}
+
+func bcc_resolve_stdlib_pkg_alias(c Ref[BcFnCompiler], alias str) str {
+    if bcc_has_enclosing_local(c, alias) == 1 {
+        return ""
+    }
+    return stdlib_canon_alias(c.pkg, alias)
+}
+
+func bcc_is_stdlib_pkg_alias(c Ref[BcFnCompiler], alias str) i64 {
+    if len(bcc_resolve_stdlib_pkg_alias(c, alias)) > 0 {
+        return 1
     }
     return 0
 }
@@ -831,14 +890,17 @@ func bcc_compile_call_common(c_in Ref[BcFnCompiler], e Ref[GnoExpr], is_defer i6
         }
     }
     // 3. Direct stdlib call: `fmt.Println(...)`, `strings.Join(...)`, `banker.NewBanker(...)`, etc.
-    if is_defer == 0 && !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 && bcc_is_stdlib_pkg_alias(c, e.x.x.name) == 1 {
-        var ai i64 = 0
-        for ai < len(e.args) {
-            bcc_compile_expr(c, e.args[ai])
-            ai++
+    if is_defer == 0 && !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 {
+        std_canon := bcc_resolve_stdlib_pkg_alias(c, e.x.x.name)
+        if len(std_canon) > 0 {
+            var ai i64 = 0
+            for ai < len(e.args) {
+                bcc_compile_expr(c, e.args[ai])
+                ai++
+            }
+            bcc_emit(c, BcInstr{op: BC_CALL_STDLIB, a: len(e.args), b: e.has_ellipsis, sval: std_canon, sval2: e.x.name, line: e.line})
+            return 0
         }
-        bcc_emit(c, BcInstr{op: BC_CALL_STDLIB, a: len(e.args), b: e.has_ellipsis, sval: e.x.x.name, sval2: e.x.name, line: e.line})
-        return 0
     }
     // 4. Imported named type conversion: `pkg.T(x)`
     if is_defer == 0 && !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 && len(e.args) == 1 &&
@@ -948,9 +1010,12 @@ func bcc_compile_call_common(c_in Ref[BcFnCompiler], e Ref[GnoExpr], is_defer i6
 func bcc_compile_selector(c_in Ref[BcFnCompiler], e Ref[GnoExpr], for_direct_call i64) i64 {
     var c Ref[BcFnCompiler] = c_in
     // 1. Stdlib constant or symbol: `math.MaxInt64`, `banker.BankerTypeReadonly`, `fmt.Println`
-    if !is_nil(e.x) && e.x.kind == 1 && bcc_is_stdlib_pkg_alias(c, e.x.name) == 1 {
-        bcc_emit(c, BcInstr{op: BC_LOAD_STDLIB_CONST, sval: e.x.name, sval2: e.name, line: e.line})
-        return 0
+    if !is_nil(e.x) && e.x.kind == 1 {
+        std_canon := bcc_resolve_stdlib_pkg_alias(c, e.x.name)
+        if len(std_canon) > 0 {
+            bcc_emit(c, BcInstr{op: BC_LOAD_STDLIB_CONST, sval: std_canon, sval2: e.name, line: e.line})
+            return 0
+        }
     }
     // 2. Imported package symbol: `pkg.Fn` / `pkg.Var`
     if !is_nil(e.x) && e.x.kind == 1 && bcc_lookup_local(c, e.x.name) < 0 && bcc_resolve_upval(c, e.x.name) < 0 {

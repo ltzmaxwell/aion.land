@@ -83,4 +83,21 @@ func test_root_multi_store_bptree_matches_upstream_go_apphash() {
     proof, perr := bptree.bp_get_membership_proof(bpt, str_to_bytes("alpha"))
     assert(perr == "", "membership proof generated")
     assert(bptree.bp_verify_membership(bp_root, proof, str_to_bytes("alpha"), str_to_bytes("1")), "ICS23 membership proof verifies")
+
+    // B-H7: rms_query_bptree_with_proof + nested cms_branch + rms_rollback
+    qv, qpr, qroot, qok := rms_query_bptree_with_proof(rms, "main", str_to_bytes("alpha"), 1)
+    assert(qok && bytes_to_str(qv) == "1", "rms_query_bptree_with_proof finds committed key")
+    assert(bptree.bp_verify_membership(qroot, qpr, str_to_bytes("alpha"), qv), "rms_query_bptree_with_proof verifies")
+
+    var parent_cms Ref[CacheMultiStore] = rms_cache_multi_store(rms)
+    var child_cms Ref[CacheMultiStore] = cms_branch(parent_cms)
+    var ck Ref[CacheKVStore] = cms_get_kv_store(child_cms, "main")
+    cache_kv_set(mut ck, str_to_bytes("beta"), str_to_bytes("2"))
+    // Before child write, parent doesn't see beta
+    var pk Ref[CacheKVStore] = cms_get_kv_store(parent_cms, "main")
+    assert(!cache_kv_has(pk, str_to_bytes("beta")), "child branch isolated from parent")
+    cms_write(mut child_cms)
+    assert(cache_kv_has(pk, str_to_bytes("beta")), "child write flushes into parent cms")
+    // Parent not yet flushed to rms -> rms still clean
+    assert(!bptree.bp_has(bpt, str_to_bytes("beta")), "parent cms still isolated from rms")
 }

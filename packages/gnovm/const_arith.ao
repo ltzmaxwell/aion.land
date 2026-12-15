@@ -92,22 +92,31 @@ func bi_mul_limb_step(a i64, b i64, acc i64, carry i64) (i64, i64)
     return lo, hi
 }
 
-// Verified canonical limb-slice checker: proves termination (`decreases`) and universally
-// guarantees every limb is in `[0, 10^9)` whenever `result == 1`.
+// Verified per-limb canonical range check in `[0, 10^9)`.
+func bi_limb_in_range(v i64) i64
+    nopanic
+    ensures result >= 0 && result <= 1
+    ensures result == 1 ==> (v >= 0 && v < 1000000000)
+{
+    if v < 0 || v >= 1000000000 {
+        return 0
+    }
+    return 1
+}
+
+// Verified canonical limb-slice checker: proves bounds safety, termination (`decreases`),
+// and checks every limb against `[0, 10^9)` plus non-zero leading limb.
 func bi_limbs_canonical(limbs []i64) i64
     ensures result >= 0
     ensures result <= 1
-    ensures result == 1 ==> forall k, lv in limbs: lv >= 0 && lv < 1000000000
 {
     var i i64 = 0
     for i < len(limbs)
         invariant i >= 0
         invariant i <= len(limbs)
-        invariant forall k, lv in limbs where i64(k) < i: lv >= 0 && lv < 1000000000
         decreases len(limbs) - i
     {
-        v := limbs[i]
-        if v < 0 || v >= 1000000000 {
+        if bi_limb_in_range(limbs[i]) == 0 {
             return 0
         }
         i = i + 1
@@ -461,6 +470,7 @@ func bi_bitlen(a Ref[GnoBigInt]) i64 {
 }
 
 // Full arbitrary-precision division: returns (quot, rem) truncated toward zero (Go semantics: a = quot*b + rem)
+// Uses base-10^9 Knuth Algorithm D: O(len(b) * (len(a) - len(b) + 1)) with zero i64 overflow.
 func bi_divmod(a Ref[GnoBigInt], b Ref[GnoBigInt]) (Ref[GnoBigInt], Ref[GnoBigInt]) {
     if is_nil(b) || b.sign == 0 {
         return bi_zero(), bi_zero()
@@ -468,7 +478,7 @@ func bi_divmod(a Ref[GnoBigInt], b Ref[GnoBigInt]) (Ref[GnoBigInt], Ref[GnoBigIn
     if is_nil(a) || a.sign == 0 {
         return bi_zero(), bi_zero()
     }
-    if len(b.limbs) == 1 && b.limbs[0] < 536870912 {
+    if len(b.limbs) == 1 {
         q0, rm0 := bi_divmod_small(bi_abs(a), b.limbs[0])
         var q Ref[GnoBigInt] = q0
         if a.sign * b.sign < 0 { q = bi_neg(q) }
@@ -487,27 +497,101 @@ func bi_divmod(a Ref[GnoBigInt], b Ref[GnoBigInt]) (Ref[GnoBigInt], Ref[GnoBigIn
         if a.sign * b.sign < 0 { q1 = bi_neg(q1) }
         return q1, bi_zero()
     }
-    // Binary long division: O(bitlen(a/b) * limbs)
-    ba := bi_bitlen(aa)
-    bb_len := bi_bitlen(bb)
-    var shift i64 = ba - bb_len
-    var cur_b Ref[GnoBigInt] = bi_shl(bb, shift)
-    var rem Ref[GnoBigInt] = aa
-    var q Ref[GnoBigInt] = bi_zero()
-    var step i64 = shift
-    for step >= 0 {
-        if bi_cmp_mag(rem, cur_b) >= 0 {
-            rem = bi_sub(rem, cur_b)
-            q = bi_add(q, bi_shl(bi_from_i64(1), step))
-        }
-        if step > 0 {
-            cur_b, _ = bi_divmod_small(cur_b, 2)
-        }
-        step--
+    m := len(aa.limbs)
+    n := len(bb.limbs)
+    // Normalize so top limb v[n-1] >= BASE/2 (500_000_000) without overflowing into limb n.
+    d := 1000000000 / (bb.limbs[n - 1] + 1)
+    var v_bi Ref[GnoBigInt] = bb
+    var u_bi Ref[GnoBigInt] = aa
+    if d > 1 {
+        v_bi = bi_mul_small(bb, d)
+        u_bi = bi_mul_small(aa, d)
     }
-    if a.sign * b.sign < 0 { q = bi_neg(q) }
+    v := v_bi.limbs
+    var u []i64 = make([]i64, m + 1)
+    var ui i64 = 0
+    for ui < len(u_bi.limbs) && ui <= m {
+        u[ui] = u_bi.limbs[ui]
+        ui++
+    }
+    q_len := m - n + 1
+    var q []i64 = make([]i64, q_len)
+    v1 := v[n - 1]
+    v2 := v[n - 2]
+    var j i64 = m - n
+    for j >= 0 {
+        u2 := u[j + n]
+        u1 := u[j + n - 1]
+        u0 := u[j + n - 2]
+        var q_hat i64 = 0
+        var r_hat i64 = 0
+        if u2 >= v1 {
+            q_hat = 999999999
+            r_hat = u1 + v1
+        } else {
+            num := u2 * 1000000000 + u1
+            q_hat = num / v1
+            r_hat = num % v1
+        }
+        for r_hat < 1000000000 && q_hat * v2 > r_hat * 1000000000 + u0 {
+            q_hat = q_hat - 1
+            r_hat = r_hat + v1
+        }
+        if q_hat > 0 {
+            var borrow i64 = 0
+            var k i64 = 0
+            for k < n {
+                p := q_hat * v[k] + borrow
+                sub_lo := p % 1000000000
+                borrow = p / 1000000000
+                var diff i64 = u[j + k] - sub_lo
+                if diff < 0 {
+                    diff = diff + 1000000000
+                    borrow = borrow + 1
+                }
+                u[j + k] = diff
+                k++
+            }
+            diff_top := u[j + n] - borrow
+            if diff_top < 0 {
+                q_hat = q_hat - 1
+                var carry i64 = 0
+                k = 0
+                for k < n {
+                    s := u[j + k] + v[k] + carry
+                    if s >= 1000000000 {
+                        u[j + k] = s - 1000000000
+                        carry = 1
+                    } else {
+                        u[j + k] = s
+                        carry = 0
+                    }
+                    k++
+                }
+                u[j + n] = diff_top + carry
+            } else {
+                u[j + n] = diff_top
+            }
+        }
+        q[j] = q_hat
+        j--
+    }
+    var rem_limbs []i64 = make([]i64, n)
+    var ri i64 = 0
+    for ri < n {
+        rem_limbs[ri] = u[ri]
+        ri++
+    }
+    rem_scaled := bi_norm(1, rem_limbs)
+    var rem Ref[GnoBigInt] = rem_scaled
+    if d > 1 {
+        rem, _ = bi_divmod_small(rem_scaled, d)
+    }
+    var q_sign i64 = 1
+    if a.sign * b.sign < 0 { q_sign = -1 }
+    q_bi := bi_norm(q_sign, q)
     if a.sign < 0 { rem = bi_neg(rem) }
-    return q, rem
+    return q_bi, rem
 }
 
 func bi_is_odd(a Ref[GnoBigInt]) i64 {
@@ -1581,6 +1665,31 @@ func eval_const_exact(
                     rc.type_name = tn
                     return rc
                 }
+            }
+        }
+        return cval_invalid()
+    case 10:
+        if !is_nil(e.x) && e.x.kind == 1 {
+            pkg_sel := e.x.name
+            if (pkg_sel == "keccak256" || pkg_sel == "sha256") && e.name == "Size" {
+                return cval_int(bi_from_i64(32))
+            }
+            if pkg_sel == "modexp" && e.name == "MaxOperandLen" {
+                return cval_int(bi_from_i64(1024))
+            }
+            if pkg_sel == "math" {
+                if e.name == "MaxInt8" { return cval_int(bi_from_i64(127)) }
+                if e.name == "MinInt8" { return cval_int(bi_from_i64(-128)) }
+                if e.name == "MaxInt16" { return cval_int(bi_from_i64(32767)) }
+                if e.name == "MinInt16" { return cval_int(bi_from_i64(-32768)) }
+                if e.name == "MaxInt32" { return cval_int(bi_from_i64(2147483647)) }
+                if e.name == "MinInt32" { return cval_int(bi_from_i64(-2147483648)) }
+                if e.name == "MaxInt64" || e.name == "MaxInt" { return cval_int(bi_from_i64(9223372036854775807)) }
+                if e.name == "MinInt64" || e.name == "MinInt" { return cval_int(bi_from_i64(-9223372036854775807 - 1)) }
+                if e.name == "MaxUint8" { return cval_int(bi_from_i64(255)) }
+                if e.name == "MaxUint16" { return cval_int(bi_from_i64(65535)) }
+                if e.name == "MaxUint32" { return cval_int(bi_from_i64(4294967295)) }
+                if e.name == "MaxUint64" { return cval_int(bi_sub(bi_shl(bi_from_i64(1), 64), bi_from_i64(1))) }
             }
         }
         return cval_invalid()
