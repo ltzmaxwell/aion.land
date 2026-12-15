@@ -44,7 +44,7 @@ type PeerConnectedEvent struct {
     peer_id              str
     addr_key             str
     fd                   i64
-    sc                   Ref[SecretConnection]
+    sc                   SecretConnection
     supports_sync_commit bool
 }
 

@@ -349,6 +349,12 @@ func zero_val_for_type(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType]) 
                 map_set(mut sb.field_cells, "_buf", heap_alloc(mut m, val_str("")))
                 return sb
             }
+            if ty.pkg == "url" && ty.name == "Values" {
+                var uv Ref[GnoVal] = make_val(8, "url.Values")
+                uv.key_type = "string"
+                uv.elem_type = "[]string"
+                return uv
+            }
             if ty.pkg == "time" && ty.name == "Duration" {
                 return val_int(0, "time.Duration")
             }
@@ -2454,6 +2460,11 @@ func eval_call_fnval_ex(
         }
         return val_nil()
     }
+    if len(fv.type_name) > 14 && (str_slice(fv.type_name, 0, 14) == "regexp_method:" || str_slice(fv.type_name, 0, 14) == "binary_method:" || str_slice(fv.type_name, 0, 14) == "base64_method:" || str_slice(fv.type_name, 0, 14) == "urlval_method:" || str_slice(fv.type_name, 0, 14) == "urlobj_method:" || str_slice(fv.type_name, 0, 14) == "strrep_method:") {
+        pfx := str_slice(fv.type_name, 0, 14)
+        emn := str_slice(fv.type_name, 14, len(fv.type_name))
+        return eval_stdlib_extra_method(mut m, pfx, emn, fv.bound_recv, args)
+    }
     // Stdlib method value (e.g. `defer buf.Reset()`, `f := sb.WriteString`)
     if len(fv.type_name) > 14 && str_slice(fv.type_name, 0, 14) == "stdlib_method:" {
         smn := str_slice(fv.type_name, 14, len(fv.type_name))
@@ -2915,9 +2926,26 @@ func eval_call_fnval_ex(
                         if tcn == "float32" { fv = f64(f32(fv)) }
                         pv = val_float(fv, tcn)
                     } else if len(tcn) > 0 && tcn != "any" && tcn != "nil" && gno_is_iface_tn(pkg, tcn) == 0 && (pv.kind == 1 || pv.kind == 2 || pv.kind == 3 || pv.kind == 4 || pv.kind == 5 || pv.kind == 6 || pv.kind == 8 || pv.kind == 9 || pv.kind == 11) {
-                        pv.type_name = tcn
-                        if !is_nil(pkg) && gno_is_builtin_type_name(tcn) == 0 {
-                            pv.def_pkg = pkg.pkgpath
+                        var tn_p str = tcn
+                        var dp_p str = ""
+                        var is_xi_p i64 = 0
+                        if pr.ty.kind == 0 && len(pr.ty.pkg) > 0 && !is_nil(pkg) && map_has(pkg.imports, pr.ty.pkg) == 1 {
+                            dp_p = map_get(pkg.imports, pr.ty.pkg)
+                            tn_p = pr.ty.name
+                            if map_has(m.pkgs, dp_p) == 1 {
+                                xpk_p := map_get(m.pkgs, dp_p)
+                                if !is_nil(xpk_p) && map_has(xpk_p.ifaces, pr.ty.name) == 1 {
+                                    is_xi_p = 1
+                                }
+                            }
+                        } else if !is_nil(pkg) && gno_is_builtin_type_name(tcn) == 0 {
+                            dp_p = pkg.pkgpath
+                        }
+                        if is_xi_p == 0 {
+                            pv.type_name = tn_p
+                            if len(dp_p) > 0 {
+                                pv.def_pkg = dp_p
+                            }
                         }
                     }
                 }
@@ -3001,10 +3029,23 @@ func eval_call_fnval_ex(
             if is_nil(lookup_iface_decl(m, pkg, rty0)) && rty0.name != "any" && rty0.name != "error" && rty0.kind != 7 && gno_is_iface_tn(pkg, type_to_str(rty0)) == 0 {
                 rtcn := gno_resolve_alias_tn(pkg, canonical_type_str(m, pkg, rty0))
                 if len(rtcn) > 0 && rtcn != "any" && rtcn != "nil" && (out_val.kind == 1 || out_val.kind == 2 || out_val.kind == 3 || out_val.kind == 4 || out_val.kind == 5 || out_val.kind == 6 || out_val.kind == 8 || out_val.kind == 9 || out_val.kind == 11) {
-                    out_val = val_copy(mut m, out_val)
-                    out_val.type_name = rtcn
-                    if !is_nil(pkg) && gno_is_builtin_type_name(rtcn) == 0 {
-                        out_val.def_pkg = pkg.pkgpath
+                    var tn_r str = rtcn
+                    var dp_r str = ""
+                    var is_xi_r i64 = 0
+                    if rty0.kind == 0 && len(rty0.pkg) > 0 && !is_nil(pkg) && map_has(pkg.imports, rty0.pkg) == 1 {
+                        dp_r = map_get(pkg.imports, rty0.pkg)
+                        tn_r = rty0.name
+                        if map_has(m.pkgs, dp_r) == 1 {
+                            xpk_r := map_get(m.pkgs, dp_r)
+                            if !is_nil(xpk_r) && map_has(xpk_r.ifaces, rty0.name) == 1 { is_xi_r = 1 }
+                        }
+                    } else if !is_nil(pkg) && gno_is_builtin_type_name(rtcn) == 0 {
+                        dp_r = pkg.pkgpath
+                    }
+                    if is_xi_r == 0 {
+                        out_val = val_copy(mut m, out_val)
+                        out_val.type_name = tn_r
+                        if len(dp_r) > 0 { out_val.def_pkg = dp_r }
                     }
                 }
             }
@@ -3016,12 +3057,25 @@ func eval_call_fnval_ex(
                     rtcn := gno_resolve_alias_tn(pkg, canonical_type_str(m, pkg, rtyk))
                     evk := heap_get(m, out_val.elems[rk])
                     if len(rtcn) > 0 && rtcn != "any" && rtcn != "nil" && (evk.kind == 1 || evk.kind == 2 || evk.kind == 3 || evk.kind == 4 || evk.kind == 5 || evk.kind == 6 || evk.kind == 8 || evk.kind == 9 || evk.kind == 11) {
-                        var evc Ref[GnoVal] = val_copy(mut m, evk)
-                        evc.type_name = rtcn
-                        if !is_nil(pkg) && gno_is_builtin_type_name(rtcn) == 0 {
-                            evc.def_pkg = pkg.pkgpath
+                        var tn_k str = rtcn
+                        var dp_k str = ""
+                        var is_xi_k i64 = 0
+                        if rtyk.kind == 0 && len(rtyk.pkg) > 0 && !is_nil(pkg) && map_has(pkg.imports, rtyk.pkg) == 1 {
+                            dp_k = map_get(pkg.imports, rtyk.pkg)
+                            tn_k = rtyk.name
+                            if map_has(m.pkgs, dp_k) == 1 {
+                                xpk_k := map_get(m.pkgs, dp_k)
+                                if !is_nil(xpk_k) && map_has(xpk_k.ifaces, rtyk.name) == 1 { is_xi_k = 1 }
+                            }
+                        } else if !is_nil(pkg) && gno_is_builtin_type_name(rtcn) == 0 {
+                            dp_k = pkg.pkgpath
                         }
-                        heap_set(mut m, out_val.elems[rk], evc)
+                        if is_xi_k == 0 {
+                            var evc Ref[GnoVal] = val_copy(mut m, evk)
+                            evc.type_name = tn_k
+                            if len(dp_k) > 0 { evc.def_pkg = dp_k }
+                            heap_set(mut m, out_val.elems[rk], evc)
+                        }
                     }
                 }
                 rk++
@@ -4700,7 +4754,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             }
         }
     }
-    return val_nil(), 0
+    return eval_stdlib_extra_call(mut m, pkg_alias, fn_name, args)
 }
 
 func eval_comp_lit(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVal] {
@@ -5416,6 +5470,45 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
             if e.x.name == "strconv" && e.name == "IntSize" {
                 return val_int(64, "int")
             }
+            if e.x.name == "binary" {
+                if e.name == "BigEndian" {
+                    var bv Ref[GnoVal] = make_val(6, "binary.ByteOrder")
+                    bv.ival = 1
+                    return bv
+                }
+                if e.name == "LittleEndian" {
+                    var bv Ref[GnoVal] = make_val(6, "binary.ByteOrder")
+                    bv.ival = 0
+                    return bv
+                }
+            }
+            if e.x.name == "base64" {
+                if e.name == "StdEncoding" {
+                    var bv Ref[GnoVal] = make_val(6, "base64.Encoding")
+                    bv.ival = 0
+                    return bv
+                }
+                if e.name == "RawStdEncoding" {
+                    var bv Ref[GnoVal] = make_val(6, "base64.Encoding")
+                    bv.ival = 1
+                    return bv
+                }
+                if e.name == "URLEncoding" {
+                    var bv Ref[GnoVal] = make_val(6, "base64.Encoding")
+                    bv.ival = 2
+                    return bv
+                }
+                if e.name == "RawURLEncoding" {
+                    var bv Ref[GnoVal] = make_val(6, "base64.Encoding")
+                    bv.ival = 3
+                    return bv
+                }
+            }
+            if e.x.name == "utf8" {
+                if e.name == "RuneError" { return val_int(65533, "int32") }
+                if e.name == "RuneSelf" { return val_int(128, "int") }
+                if e.name == "UTFMax" { return val_int(4, "int") }
+            }
             var fv Ref[GnoVal] = make_val(9, "stdlib:" + e.name)
             fv.pkg_name = e.x.name
             fv.fn_id = m.next_fn_id
@@ -5584,6 +5677,58 @@ func eval_selector_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64, for_d
         m.next_fn_id = m.next_fn_id + 1
         tfv.maker_pkg = m.cur_pkg
         return tfv
+    }
+    var unwr_t str = bv.type_name
+    if bv.kind == 7 && bv.target_cell >= 0 {
+        unwr_t = heap_get(m, bv.target_cell).type_name
+    }
+    if unwr_t == "strings.Replacer" {
+        var efv Ref[GnoVal] = make_val(9, "strrep_method:" + e.name)
+        efv.bound_recv = bc
+        efv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        efv.maker_pkg = m.cur_pkg
+        return efv
+    }
+    if unwr_t == "regexp.Regexp" {
+        var efv Ref[GnoVal] = make_val(9, "regexp_method:" + e.name)
+        efv.bound_recv = bc
+        efv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        efv.maker_pkg = m.cur_pkg
+        return efv
+    }
+    if unwr_t == "binary.ByteOrder" {
+        var efv Ref[GnoVal] = make_val(9, "binary_method:" + e.name)
+        efv.bound_recv = bc
+        efv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        efv.maker_pkg = m.cur_pkg
+        return efv
+    }
+    if unwr_t == "base64.Encoding" {
+        var efv Ref[GnoVal] = make_val(9, "base64_method:" + e.name)
+        efv.bound_recv = bc
+        efv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        efv.maker_pkg = m.cur_pkg
+        return efv
+    }
+    if unwr_t == "url.Values" {
+        var efv Ref[GnoVal] = make_val(9, "urlval_method:" + e.name)
+        efv.bound_recv = bc
+        efv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        efv.maker_pkg = m.cur_pkg
+        return efv
+    }
+    if unwr_t == "url.URL" && (e.name == "Query" || e.name == "String") {
+        var efv Ref[GnoVal] = make_val(9, "urlobj_method:" + e.name)
+        efv.bound_recv = bc
+        efv.fn_id = m.next_fn_id
+        m.next_fn_id = m.next_fn_id + 1
+        efv.maker_pkg = m.cur_pkg
+        return efv
     }
 
     // 4. Direct method lookup on receiver type
@@ -7148,7 +7293,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
     // Stdlib package call: fmt, ufmt, chain, runtime, testing, strings, strconv, errors, sort, math, bytes, bufio
     if !is_nil(e.x) && e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 {
         alias := e.x.x.name
-        if alias == "fmt" || alias == "ufmt" || alias == "chain" || alias == "runtime" || alias == "unsafe" || alias == "testing" || alias == "banker" || alias == "strings" || alias == "strconv" || alias == "errors" || alias == "sort" || alias == "math" || alias == "bytes" || alias == "bufio" || alias == "io" || alias == "overflow" || alias == "time" || alias == "hex" || alias == "utf8" {
+        if alias == "fmt" || alias == "ufmt" || alias == "chain" || alias == "runtime" || alias == "unsafe" || alias == "testing" || alias == "banker" || alias == "strings" || alias == "strconv" || alias == "errors" || alias == "sort" || alias == "math" || alias == "bytes" || alias == "bufio" || alias == "io" || alias == "overflow" || alias == "time" || alias == "hex" || alias == "utf8" || alias == "binary" || alias == "base64" || alias == "sha256" || alias == "bech32" || alias == "url" || alias == "regexp" || alias == "params" || alias == "markdown" || alias == "html" {
             var args []Ref[GnoVal] = make([]Ref[GnoVal], 0)
             var i i64 = 0
             for i < len(e.args) {
@@ -9464,11 +9609,26 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
                         if vv.kind == 1 { fv = f64(vv.ival) }
                         if tcn == "float32" { fv = f64(f32(fv)) }
                         vv = val_float(fv, tcn)
-                    } else if len(tcn) > 0 && tcn != "any" && tcn != "nil" && gno_is_iface_tn(pkg, tcn) == 0 && (vv.kind == 4 || vv.kind == 5 || vv.kind == 6 || vv.kind == 8 || vv.kind == 9) {
+                    } else if len(tcn) > 0 && tcn != "any" && tcn != "nil" && gno_is_iface_tn(pkg, tcn) == 0 && (vv.kind == 1 || vv.kind == 2 || vv.kind == 3 || vv.kind == 4 || vv.kind == 5 || vv.kind == 6 || vv.kind == 8 || vv.kind == 9) {
                         if vd.ty.kind == 0 {
                             var ndp_v str = ""
-                            if gno_is_builtin_type_name(tcn) == 0 { ndp_v = ppath }
-                            vv = val_retype_header(vv, tcn, ndp_v)
+                            var tn_v str = tcn
+                            var is_xi i64 = 0
+                            if len(vd.ty.pkg) > 0 && map_has(pkg.imports, vd.ty.pkg) == 1 {
+                                ndp_v = map_get(pkg.imports, vd.ty.pkg)
+                                tn_v = vd.ty.name
+                                if map_has(m.pkgs, ndp_v) == 1 {
+                                    xpk_v := map_get(m.pkgs, ndp_v)
+                                    if !is_nil(xpk_v) && map_has(xpk_v.ifaces, vd.ty.name) == 1 {
+                                        is_xi = 1
+                                    }
+                                }
+                            } else if gno_is_builtin_type_name(tcn) == 0 {
+                                ndp_v = ppath
+                            }
+                            if is_xi == 0 {
+                                vv = val_retype_header(vv, tn_v, ndp_v)
+                            }
                         } else if vv.type_name != tcn && !(vv.kind == 9 && str_find(vv.type_name, ":") >= 0) {
                             vv = val_retype_header(vv, tcn, "")
                         }

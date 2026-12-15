@@ -12,7 +12,7 @@ build: gnovm
 gnovm:
 	@mkdir -p $(CERT_DIR)
 	@$(AIONC) check --emit-cert $(CERT_DIR)/avl.cert.json $(STDLIB)/avl
-	@$(AIONC) check --dep-cert $(CERT_DIR)/avl.cert.json --emit-cert $(CERT_DIR)/gnovm.cert.json packages/gnovm
+	@$(AIONC) check --gnoprove --gnoprove-fn bc_verify_code_stream,bi_limbs_canonical,store_pkg_seq_bump --dep-cert $(CERT_DIR)/avl.cert.json --emit-cert $(CERT_DIR)/gnovm.cert.json packages/gnovm
 	@$(AIONC) build --dep-cert $(CERT_DIR)/avl.cert.json --dep-cert $(CERT_DIR)/gnovm.cert.json apps/gnovm-runner/main.ao -o $(GNOVM)
 	@echo "Built $(GNOVM) (certified packages/gnovm)"
 

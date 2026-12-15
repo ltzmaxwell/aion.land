@@ -41,7 +41,11 @@ verify_pkg() {
 
     if [ "$run_tests" = "yes" ]; then
         local test_out
-        test_out="$("$AIONC" test "$pkg_dir")"
+        if [ "${#dep_flags[@]}" -gt 0 ]; then
+            test_out="$("$AIONC" test "${dep_flags[@]}" "$pkg_dir")"
+        else
+            test_out="$("$AIONC" test "$pkg_dir")"
+        fi
         echo "  test:  $test_out"
         if [[ "$test_out" != *"0 leaks"* ]]; then
             echo "FAIL: $pkg_dir reported memory leaks!" >&2
@@ -212,9 +216,10 @@ echo "--- Building & Smoke-Testing CLI Binaries (gnoland, gnokey, gnoweb) ---"
     --dep-cert "$CERTS/utf8.cert.json" \
     --dep-cert "$CERTS/json.cert.json" \
     --dep-cert "$CERTS/llm.cert.json" \
+    --c-src apps/gnoland/net_sigpipe.c \
     -o ./bin/gnoland apps/gnoland/main.ao
-"$AIONC" build "${ALL_AL_DEPS[@]}" -o ./bin/gnokey  apps/gnokey/main.ao
-"$AIONC" build "${ALL_AL_DEPS[@]}" -o ./bin/gnoweb  apps/gnoweb/main.ao
+"$AIONC" build "${ALL_AL_DEPS[@]}" --c-src apps/gnoland/net_sigpipe.c -o ./bin/gnokey  apps/gnokey/main.ao
+"$AIONC" build "${ALL_AL_DEPS[@]}" --c-src apps/gnoland/net_sigpipe.c -o ./bin/gnoweb  apps/gnoweb/main.ao
 
 gnoland_out="$(./bin/gnoland start --chain-id aionland-smoke --smoke)"
 echo "  gnoland: $gnoland_out"

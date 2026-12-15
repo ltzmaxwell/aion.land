@@ -1,0 +1,1493 @@
+package gnovm
+
+// Extended Gno Stdlib Implementations for 1:1 Upstream gno.land Realm Parity:
+//   - regexp (pure-Aion backtracking engine: (?i), ^, $, ., \d/\w/\s, [...], [^...], *, +, ?, {m,n}, (...), |)
+//   - net/url (Parse, ParseQuery, QueryEscape, QueryUnescape, url.Values, url.URL)
+//   - encoding/binary (BigEndian & LittleEndian Uint16/Uint32/Uint64 + Put*)
+//   - encoding/base64 (StdEncoding, RawStdEncoding, URLEncoding)
+//   - crypto/sha256 (Sum256)
+//   - unicode/utf8 (AppendRune, EncodeRune, DecodeRuneInString)
+//   - strconv extras (Quote, ParseBool, FormatFloat, AppendFloat)
+
+// =========================================================================
+// 1. Pure-Aion Backtracking Regex Engine (supports r/sys/users, boards2, etc.)
+// =========================================================================
+
+func re_lower_byte(b i64) i64 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+func re_match_escape(esc i64, ch i64, ci i64) i64 {
+    if esc == 100 { // \d
+        if ch >= 48 && ch <= 57 { return 1 }
+        return 0
+    }
+    if esc == 119 { // \w
+        if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 { return 1 }
+        return 0
+    }
+    if esc == 115 { // \s
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { return 1 }
+        return 0
+    }
+    if ci == 1 {
+        if re_lower_byte(esc) == re_lower_byte(ch) { return 1 }
+        return 0
+    }
+    if esc == ch { return 1 }
+    return 0
+}
+
+func re_match_class(pat str, cstart i64, cend i64, ch i64, ci i64) i64 {
+    var pos i64 = cstart
+    var neg i64 = 0
+    if pos < cend && str_byte(pat, pos) == 94 { // '^'
+        neg = 1
+        pos++
+    }
+    var tch i64 = ch
+    if ci == 1 { tch = re_lower_byte(ch) }
+    var matched i64 = 0
+    for pos < cend {
+        var b i64 = str_byte(pat, pos)
+        if b == 92 && pos + 1 < cend {
+            nxt := str_byte(pat, pos + 1)
+            if re_match_escape(nxt, ch, ci) == 1 { matched = 1 }
+            pos = pos + 2
+            continue
+        }
+        if pos + 2 < cend && str_byte(pat, pos + 1) == 45 { // a-z
+            var hi i64 = str_byte(pat, pos + 2)
+            var lo i64 = b
+            if ci == 1 {
+                lo = re_lower_byte(lo)
+                hi = re_lower_byte(hi)
+            }
+            if tch >= lo && tch <= hi { matched = 1 }
+            pos = pos + 3
+            continue
+        }
+        var cmp_b i64 = b
+        if ci == 1 { cmp_b = re_lower_byte(b) }
+        if tch == cmp_b { matched = 1 }
+        pos++
+    }
+    if neg == 1 {
+        if matched == 1 { return 0 }
+        return 1
+    }
+    return matched
+}
+
+// Finds matching closing ')' for '(' at open_pos.
+func re_find_group_end(pat str, open_pos i64, pend i64) i64 {
+    var depth i64 = 0
+    var i i64 = open_pos
+    var in_cls i64 = 0
+    for i < pend {
+        b := str_byte(pat, i)
+        if b == 92 && i + 1 < pend {
+            i = i + 2
+            continue
+        }
+        if b == 91 && in_cls == 0 {
+            in_cls = 1
+        } else if b == 93 && in_cls == 1 {
+            in_cls = 0
+        } else if in_cls == 0 {
+            if b == 40 { depth++ }
+            if b == 41 {
+                depth--
+                if depth == 0 { return i }
+            }
+        }
+        i++
+    }
+    return pend
+}
+
+// Finds matching closing ']' for '[' at open_pos.
+func re_find_class_end(pat str, open_pos i64, pend i64) i64 {
+    var i i64 = open_pos + 1
+    if i < pend && str_byte(pat, i) == 94 { i++ }
+    if i < pend && str_byte(pat, i) == 93 { i++ }
+    for i < pend {
+        b := str_byte(pat, i)
+        if b == 92 && i + 1 < pend {
+            i = i + 2
+            continue
+        }
+        if b == 93 { return i }
+        i++
+    }
+    return pend
+}
+
+// Parses optional quantifier starting at qpos: returns (min_r, max_r (-1=inf), next_pos).
+func re_parse_quant(pat str, qpos i64, pend i64) (i64, i64, i64) {
+    if qpos >= pend {
+        return 1, 1, qpos
+    }
+    b := str_byte(pat, qpos)
+    if b == 42 { return 0, -1, qpos + 1 } // '*'
+    if b == 43 { return 1, -1, qpos + 1 } // '+'
+    if b == 63 { return 0, 1, qpos + 1 }  // '?'
+    if b == 123 { // '{m}', '{m,}', '{m,n}'
+        var p i64 = qpos + 1
+        var m_start i64 = p
+        for p < pend && str_byte(pat, p) >= 48 && str_byte(pat, p) <= 57 { p++ }
+        if p > m_start && p < pend {
+            min_v := str_to_i64(str_slice(pat, m_start, p))
+            if str_byte(pat, p) == 125 {
+                return min_v, min_v, p + 1
+            }
+            if str_byte(pat, p) == 44 {
+                p++
+                var n_start i64 = p
+                for p < pend && str_byte(pat, p) >= 48 && str_byte(pat, p) <= 57 { p++ }
+                if p < pend && str_byte(pat, p) == 125 {
+                    if p == n_start {
+                        return min_v, -1, p + 1
+                    }
+                    max_v := str_to_i64(str_slice(pat, n_start, p))
+                    return min_v, max_v, p + 1
+                }
+            }
+        }
+    }
+    return 1, 1, qpos
+}
+
+// Matches a single atom [astart, aend) at text[tpos]; returns (matched, next_tpos).
+func re_match_atom(pat str, astart i64, aend i64, text str, tpos i64, ci i64, depth i64) (i64, i64) {
+    if astart >= aend || depth > 64 {
+        return 0, tpos
+    }
+    b := str_byte(pat, astart)
+    if b == 40 { // group (...)
+        g_end := aend - 1
+        var gs i64 = astart + 1
+        if gs + 1 < g_end && str_byte(pat, gs) == 63 && str_byte(pat, gs + 1) == 58 {
+            gs = gs + 2 // non-capturing (?:...)
+        }
+        return re_match_alt(pat, gs, g_end, text, tpos, ci, depth + 1, 0)
+    }
+    if tpos >= len(text) {
+        return 0, tpos
+    }
+    ch := str_byte(text, tpos)
+    if b == 46 { // '.'
+        if ch != 10 { return 1, tpos + 1 }
+        return 0, tpos
+    }
+    if b == 91 { // [...]
+        if re_match_class(pat, astart + 1, aend - 1, ch, ci) == 1 {
+            return 1, tpos + 1
+        }
+        return 0, tpos
+    }
+    if b == 92 && astart + 1 < aend {
+        if re_match_escape(str_byte(pat, astart + 1), ch, ci) == 1 {
+            return 1, tpos + 1
+        }
+        return 0, tpos
+    }
+    if ci == 1 {
+        if re_lower_byte(b) == re_lower_byte(ch) { return 1, tpos + 1 }
+        return 0, tpos
+    }
+    if b == ch { return 1, tpos + 1 }
+    return 0, tpos
+}
+
+// Matches sequence pat[ppos..pend) starting at text[tpos].
+func re_match_seq(pat str, ppos i64, pend i64, text str, tpos i64, ci i64, depth i64, require_end i64) (i64, i64) {
+    if depth > 64 { return 0, tpos }
+    if ppos >= pend {
+        if require_end == 1 && tpos != len(text) {
+            return 0, tpos
+        }
+        return 1, tpos
+    }
+    b := str_byte(pat, ppos)
+    if b == 94 { // '^'
+        if tpos != 0 { return 0, tpos }
+        return re_match_seq(pat, ppos + 1, pend, text, tpos, ci, depth, require_end)
+    }
+    if b == 36 { // '$'
+        if tpos != len(text) { return 0, tpos }
+        return re_match_seq(pat, ppos + 1, pend, text, tpos, ci, depth, require_end)
+    }
+    // Parse one atom [ppos, aend)
+    var aend i64 = ppos + 1
+    if b == 92 && ppos + 1 < pend {
+        aend = ppos + 2
+    } else if b == 91 {
+        ce := re_find_class_end(pat, ppos, pend)
+        if ce < pend { aend = ce + 1 } else { aend = pend }
+    } else if b == 40 {
+        ge := re_find_group_end(pat, ppos, pend)
+        if ge < pend { aend = ge + 1 } else { aend = pend }
+    }
+    min_r, max_r, next_p := re_parse_quant(pat, aend, pend)
+
+    // Collect greedy repetition endpoints [end_0, end_1, ...]
+    var ends []i64 = make([]i64, 0)
+    push(mut ends, tpos)
+    var cur i64 = tpos
+    var count i64 = 0
+    for max_r < 0 || count < max_r {
+        ok, nxt := re_match_atom(pat, ppos, aend, text, cur, ci, depth + 1)
+        if ok == 0 { break }
+        if nxt == cur && count >= min_r { break } // guard zero-width infinite loop
+        cur = nxt
+        count++
+        push(mut ends, cur)
+    }
+    // Backtrack from longest match down to min_r
+    var k i64 = len(ends) - 1
+    for k >= min_r {
+        ok_rest, end_pos := re_match_seq(pat, next_p, pend, text, ends[k], ci, depth + 1, require_end)
+        if ok_rest == 1 {
+            return 1, end_pos
+        }
+        k--
+    }
+    return 0, tpos
+}
+
+// Splits top-level '|' branches in pat[pstart..pend) and tries each in order.
+func re_match_alt(pat str, pstart i64, pend i64, text str, tpos i64, ci i64, depth i64, require_end i64) (i64, i64) {
+    if depth > 64 { return 0, tpos }
+    var seg_start i64 = pstart
+    var i i64 = pstart
+    var paren i64 = 0
+    var in_cls i64 = 0
+    for i <= pend {
+        var is_sep i64 = 0
+        if i == pend {
+            is_sep = 1
+        } else {
+            b := str_byte(pat, i)
+            if b == 92 && i + 1 < pend {
+                i = i + 2
+                continue
+            }
+            if b == 91 && in_cls == 0 { in_cls = 1 }
+            else if b == 93 && in_cls == 1 { in_cls = 0 }
+            else if in_cls == 0 {
+                if b == 40 { paren++ }
+                else if b == 41 && paren > 0 { paren-- }
+                else if b == 124 && paren == 0 { is_sep = 1 }
+            }
+        }
+        if is_sep == 1 {
+            ok, ep := re_match_seq(pat, seg_start, i, text, tpos, ci, depth + 1, require_end)
+            if ok == 1 { return 1, ep }
+            seg_start = i + 1
+        }
+        i++
+    }
+    return 0, tpos
+}
+
+// Returns (found, match_start, match_end) for Go-style regexp search.
+func re_find_bounds(raw_pat str, text str) (i64, i64, i64) {
+    var pat str = raw_pat
+    var ci i64 = 0
+    if len(pat) >= 4 && str_slice(pat, 0, 4) == "(?i)" {
+        ci = 1
+        pat = str_slice(pat, 4, len(pat))
+    }
+    var anchored_start i64 = 0
+    if len(pat) > 0 && str_byte(pat, 0) == 94 {
+        anchored_start = 1
+    }
+    if anchored_start == 1 {
+        ok, ep := re_match_alt(pat, 0, len(pat), text, 0, ci, 0, 0)
+        if ok == 1 { return 1, 0, ep }
+        return 0, 0, 0
+    }
+    var start i64 = 0
+    for start <= len(text) {
+        ok, ep := re_match_alt(pat, 0, len(pat), text, start, ci, 0, 0)
+        if ok == 1 { return 1, start, ep }
+        start++
+    }
+    return 0, 0, 0
+}
+
+// =========================================================================
+// 2. URL Query Encoding/Decoding Helpers (net/url)
+// =========================================================================
+
+func stdlib_hex_nib(b i64) i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    return -1
+}
+
+func stdlib_url_unescape(s str, plus_as_space i64) (str, str) {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    n := len(s)
+    for i < n {
+        b := str_byte(s, i)
+        if b == 43 && plus_as_space == 1 {
+            push(mut out, u8(32))
+            i++
+        } else if b == 37 {
+            if i + 2 >= n {
+                return "", "invalid URL escape"
+            }
+            hi := stdlib_hex_nib(str_byte(s, i + 1))
+            lo := stdlib_hex_nib(str_byte(s, i + 2))
+            if hi < 0 || lo < 0 {
+                return "", "invalid URL escape"
+            }
+            push(mut out, u8(hi * 16 + lo))
+            i = i + 3
+        } else {
+            push(mut out, u8(b))
+            i++
+        }
+    }
+    return bytes_to_str(out), ""
+}
+
+func stdlib_url_escape(s str) str {
+    hx := "0123456789ABCDEF"
+    var out str = ""
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        unres := (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if unres {
+            out = out + str_slice(s, i, i + 1)
+        } else if b == 32 {
+            out = out + "+"
+        } else {
+            out = out + "%" + str_slice(hx, b / 16, b / 16 + 1) + str_slice(hx, b % 16, b % 16 + 1)
+        }
+        i++
+    }
+    return out
+}
+
+func stdlib_parse_url_values(mut m Ref[GnoMachine], raw_q str) Ref[GnoVal] {
+    var mv Ref[GnoVal] = make_val(8, "url.Values")
+    mv.key_type = "string"
+    mv.elem_type = "[]string"
+    if len(raw_q) == 0 {
+        return mv
+    }
+    var pos i64 = 0
+    n := len(raw_q)
+    for pos <= n {
+        var end i64 = pos
+        for end < n && str_byte(raw_q, end) != 38 && str_byte(raw_q, end) != 59 {
+            end++
+        }
+        part := str_slice(raw_q, pos, end)
+        if len(part) > 0 {
+            eq := str_find(part, "=")
+            var k_raw str = part
+            var v_raw str = ""
+            if eq >= 0 {
+                k_raw = str_slice(part, 0, eq)
+                v_raw = str_slice(part, eq + 1, len(part))
+            }
+            k, _ := stdlib_url_unescape(k_raw, 1)
+            v, _ := stdlib_url_unescape(v_raw, 1)
+            if map_has(mv.map_entries, k) == 1 {
+                sc := map_get(mv.map_entries, k)
+                var sl Ref[GnoVal] = heap_get(m, sc)
+                if sl.kind == 5 && sl.arr_cell >= 0 {
+                    var arr Ref[GnoVal] = heap_get(m, sl.arr_cell)
+                    push(mut arr.elems, heap_alloc(mut m, val_str(v)))
+                    sl.length = sl.length + 1
+                    sl.capacity = len(arr.elems)
+                }
+            } else {
+                var arr Ref[GnoVal] = make_val(4, "[]string")
+                push(mut arr.elems, heap_alloc(mut m, val_str(v)))
+                var sl Ref[GnoVal] = make_val(5, "[]string")
+                sl.arr_cell = heap_alloc(mut m, arr)
+                sl.offset = 0
+                sl.length = 1
+                sl.capacity = 1
+                map_set(mut mv.map_entries, k, heap_alloc(mut m, sl))
+                map_set(mut mv.map_key_cells, k, heap_alloc(mut m, val_str(k)))
+                push(mut mv.map_keys, k)
+            }
+        }
+        if end == n { break }
+        pos = end + 1
+    }
+    return mv
+}
+
+// =========================================================================
+// 3. Base64 & UTF-8 Rune Encoding Helpers
+// =========================================================================
+
+func stdlib_b64_encode(bz []u8, raw_no_pad i64, url_safe i64) str {
+    var alpha str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    if url_safe == 1 {
+        alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    }
+    n := len(bz)
+    if n == 0 { return "" }
+    var out str = ""
+    var i i64 = 0
+    for i < n {
+        b0 := i64(bz[i])
+        var b1 i64 = 0
+        var b2 i64 = 0
+        has1 := i + 1 < n
+        has2 := i + 2 < n
+        if has1 { b1 = i64(bz[i + 1]) }
+        if has2 { b2 = i64(bz[i + 2]) }
+        c0 := (b0 / 4) % 64
+        c1 := ((b0 % 4) * 16 + (b1 / 16)) % 64
+        c2 := ((b1 % 16) * 4 + (b2 / 64)) % 64
+        c3 := b2 % 64
+        out = out + str_slice(alpha, c0, c0 + 1) + str_slice(alpha, c1, c1 + 1)
+        if has1 {
+            out = out + str_slice(alpha, c2, c2 + 1)
+        } else if raw_no_pad == 0 {
+            out = out + "="
+        }
+        if has2 {
+            out = out + str_slice(alpha, c3, c3 + 1)
+        } else if raw_no_pad == 0 {
+            out = out + "="
+        }
+        i = i + 3
+    }
+    return out
+}
+
+func stdlib_b64_decode(s str, url_safe i64) ([]u8, str) {
+    var out []u8 = make([]u8, 0)
+    var buf i64 = 0
+    var bits i64 = 0
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        if b == 61 { break }
+        if b == 10 || b == 13 {
+            i++
+            continue
+        }
+        var v i64 = -1
+        if b >= 65 && b <= 90 { v = b - 65 }
+        else if b >= 97 && b <= 122 { v = b - 71 }
+        else if b >= 48 && b <= 57 { v = b + 4 }
+        else if (url_safe == 0 && b == 43) || (url_safe == 1 && b == 45) { v = 62 }
+        else if (url_safe == 0 && b == 47) || (url_safe == 1 && b == 95) { v = 63 }
+        if v < 0 { return make([]u8, 0), "illegal base64 data" }
+        buf = (buf * 64) + v
+        bits = bits + 6
+        if bits >= 8 {
+            bits = bits - 8
+            var div i64 = 1
+            var k i64 = 0
+            for k < bits {
+                div = div * 2
+                k++
+            }
+            push(mut out, u8((buf / div) % 256))
+            buf = buf % div
+        }
+        i++
+    }
+    return out, ""
+}
+
+func stdlib_encode_utf8_rune(r i64) []u8 {
+    var out []u8 = make([]u8, 0)
+    var cp i64 = r
+    if cp < 0 || cp > 1114111 { cp = 65533 }
+    if cp < 128 {
+        push(mut out, u8(cp))
+    } else if cp < 2048 {
+        push(mut out, u8(192 | (cp >> 6)))
+        push(mut out, u8(128 | (cp & 63)))
+    } else if cp < 65536 {
+        push(mut out, u8(224 | (cp >> 12)))
+        push(mut out, u8(128 | ((cp >> 6) & 63)))
+        push(mut out, u8(128 | (cp & 63)))
+    } else {
+        push(mut out, u8(240 | (cp >> 18)))
+        push(mut out, u8(128 | ((cp >> 12) & 63)))
+        push(mut out, u8(128 | ((cp >> 6) & 63)))
+        push(mut out, u8(128 | (cp & 63)))
+    }
+    return out
+}
+
+func stdlib_strconv_quote(s str) str {
+    var out str = "\""
+    var i i64 = 0
+    for i < len(s) {
+        b := str_byte(s, i)
+        if b == 34 { out = out + "\\\"" }
+        else if b == 92 { out = out + "\\\\" }
+        else if b == 10 { out = out + "\\n" }
+        else if b == 13 { out = out + "\\r" }
+        else if b == 9 { out = out + "\\t" }
+        else { out = out + str_slice(s, i, i + 1) }
+        i++
+    }
+    return out + "\""
+}
+
+// =========================================================================
+// 4. Unified Dispatcher for Extended Stdlib Package Calls & Methods
+// =========================================================================
+
+func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, args []Ref[GnoVal]) (Ref[GnoVal], i64) {
+    if pkg_alias == "strconv" {
+        if fn_name == "Quote" && len(args) >= 1 {
+            return val_str(stdlib_strconv_quote(args[0].sval)), 1
+        }
+        if fn_name == "ParseBool" && len(args) >= 1 {
+            s := args[0].sval
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            if s == "1" || s == "t" || s == "T" || s == "true" || s == "TRUE" || s == "True" {
+                push(mut mv.elems, heap_alloc(mut m, val_bool(1)))
+                push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            } else if s == "0" || s == "f" || s == "F" || s == "false" || s == "FALSE" || s == "False" {
+                push(mut mv.elems, heap_alloc(mut m, val_bool(0)))
+                push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_bool(0)))
+                push(mut mv.elems, heap_alloc(mut m, val_str("strconv.ParseBool: invalid syntax")))
+            }
+            return mv, 1
+        }
+        if fn_name == "FormatFloat" && len(args) >= 1 {
+            var x f64 = args[0].fval
+            if args[0].kind == 1 { x = f64(args[0].ival) }
+            return val_str(f64_to_str(x)), 1
+        }
+        if fn_name == "AppendFloat" && len(args) >= 2 {
+            var x f64 = args[1].fval
+            if args[1].kind == 1 { x = f64(args[1].ival) }
+            fs := f64_to_str(x)
+            var dst Ref[GnoVal] = args[0]
+            var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            if dst.kind == 5 && dst.arr_cell >= 0 {
+                oarr := heap_get(m, dst.arr_cell)
+                var k i64 = 0
+                for k < dst.length {
+                    push(mut arr.elems, oarr.elems[dst.offset + k])
+                    k++
+                }
+            }
+            var j i64 = 0
+            for j < len(fs) {
+                push(mut arr.elems, heap_alloc(mut m, val_int(str_byte(fs, j), "uint8")))
+                j++
+            }
+            var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.arr_cell = heap_alloc(mut m, arr)
+            sl.offset = 0
+            sl.length = len(arr.elems)
+            sl.capacity = len(arr.elems)
+            return sl, 1
+        }
+    }
+    if pkg_alias == "utf8" {
+        if fn_name == "AppendRune" && len(args) >= 2 {
+            rb := stdlib_encode_utf8_rune(args[1].ival)
+            var dst Ref[GnoVal] = args[0]
+            var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            if dst.kind == 5 && dst.arr_cell >= 0 {
+                oarr := heap_get(m, dst.arr_cell)
+                var k i64 = 0
+                for k < dst.length {
+                    push(mut arr.elems, oarr.elems[dst.offset + k])
+                    k++
+                }
+            }
+            var j i64 = 0
+            for j < len(rb) {
+                push(mut arr.elems, heap_alloc(mut m, val_int(i64(rb[j]), "uint8")))
+                j++
+            }
+            var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.arr_cell = heap_alloc(mut m, arr)
+            sl.offset = 0
+            sl.length = len(arr.elems)
+            sl.capacity = len(arr.elems)
+            return sl, 1
+        }
+        if fn_name == "EncodeRune" && len(args) >= 2 {
+            rb := stdlib_encode_utf8_rune(args[1].ival)
+            if args[0].kind == 5 && args[0].arr_cell >= 0 {
+                arr := heap_get(m, args[0].arr_cell)
+                var j i64 = 0
+                for j < len(rb) && j < args[0].length {
+                    heap_set(mut m, arr.elems[args[0].offset + j], val_int(i64(rb[j]), "uint8"))
+                    j++
+                }
+            }
+            return val_int(len(rb), "int"), 1
+        }
+        if fn_name == "DecodeRuneInString" && len(args) >= 1 {
+            s := args[0].sval
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            if len(s) == 0 {
+                push(mut mv.elems, heap_alloc(mut m, val_int(65533, "int32")))
+                push(mut mv.elems, heap_alloc(mut m, val_int(0, "int")))
+                return mv, 1
+            }
+            b0 := str_byte(s, 0)
+            var cp i64 = b0
+            var sz i64 = 1
+            if b0 < 128 {
+                cp = b0
+                sz = 1
+            } else if (b0 & 224) == 192 && len(s) >= 2 {
+                cp = ((b0 & 31) << 6) | (str_byte(s, 1) & 63)
+                sz = 2
+            } else if (b0 & 240) == 224 && len(s) >= 3 {
+                cp = ((b0 & 15) << 12) | ((str_byte(s, 1) & 63) << 6) | (str_byte(s, 2) & 63)
+                sz = 3
+            } else if (b0 & 248) == 240 && len(s) >= 4 {
+                cp = ((b0 & 7) << 18) | ((str_byte(s, 1) & 63) << 12) | ((str_byte(s, 2) & 63) << 6) | (str_byte(s, 3) & 63)
+                sz = 4
+            } else {
+                cp = 65533
+                sz = 1
+            }
+            push(mut mv.elems, heap_alloc(mut m, val_int(cp, "int32")))
+            push(mut mv.elems, heap_alloc(mut m, val_int(sz, "int")))
+            return mv, 1
+        }
+    }
+    if pkg_alias == "regexp" {
+        if fn_name == "MustCompile" && len(args) >= 1 {
+            var rv Ref[GnoVal] = make_val(6, "regexp.Regexp")
+            rv.sval = args[0].sval
+            return val_ptr(heap_alloc(mut m, rv), "*regexp.Regexp"), 1
+        }
+        if fn_name == "Compile" && len(args) >= 1 {
+            var rv Ref[GnoVal] = make_val(6, "regexp.Regexp")
+            rv.sval = args[0].sval
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, val_ptr(heap_alloc(mut m, rv), "*regexp.Regexp")))
+            push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            return mv, 1
+        }
+        if fn_name == "MatchString" && len(args) >= 2 {
+            ok, _, _ := re_find_bounds(args[0].sval, args[1].sval)
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, val_bool(ok)))
+            push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            return mv, 1
+        }
+    }
+    if pkg_alias == "url" {
+        if fn_name == "ParseQuery" && len(args) >= 1 {
+            vals := stdlib_parse_url_values(mut m, args[0].sval)
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, vals))
+            push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            return mv, 1
+        }
+        if fn_name == "QueryEscape" && len(args) >= 1 {
+            return val_str(stdlib_url_escape(args[0].sval)), 1
+        }
+        if fn_name == "QueryUnescape" && len(args) >= 1 {
+            u, e := stdlib_url_unescape(args[0].sval, 1)
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, val_str(u)))
+            if len(e) > 0 {
+                push(mut mv.elems, heap_alloc(mut m, val_str(e)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            }
+            return mv, 1
+        }
+        if fn_name == "Parse" && len(args) >= 1 {
+            raw := args[0].sval
+            var scheme str = ""
+            var host str = ""
+            var path str = raw
+            var rawq str = ""
+            var frag str = ""
+            hi := str_find(path, "#")
+            if hi >= 0 {
+                frag = str_slice(path, hi + 1, len(path))
+                path = str_slice(path, 0, hi)
+            }
+            qi := str_find(path, "?")
+            if qi >= 0 {
+                rawq = str_slice(path, qi + 1, len(path))
+                path = str_slice(path, 0, qi)
+            }
+            si := str_find(path, "://")
+            if si >= 0 {
+                scheme = str_slice(path, 0, si)
+                rest := str_slice(path, si + 3, len(path))
+                sl := str_find(rest, "/")
+                if sl >= 0 {
+                    host = str_slice(rest, 0, sl)
+                    path = str_slice(rest, sl, len(rest))
+                } else {
+                    host = rest
+                    path = ""
+                }
+            }
+            var uv Ref[GnoVal] = make_val(6, "url.URL")
+            uv.sval = raw
+            map_set(mut uv.field_cells, "Scheme", heap_alloc(mut m, val_str(scheme)))
+            map_set(mut uv.field_cells, "Host", heap_alloc(mut m, val_str(host)))
+            map_set(mut uv.field_cells, "Path", heap_alloc(mut m, val_str(path)))
+            map_set(mut uv.field_cells, "RawQuery", heap_alloc(mut m, val_str(rawq)))
+            map_set(mut uv.field_cells, "Fragment", heap_alloc(mut m, val_str(frag)))
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, val_ptr(heap_alloc(mut m, uv), "*url.URL")))
+            push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            return mv, 1
+        }
+    }
+    if pkg_alias == "sha256" {
+        if fn_name == "Sum256" && len(args) >= 1 {
+            var bs []u8 = make([]u8, 0)
+            if args[0].kind == 5 && args[0].arr_cell >= 0 {
+                arr := heap_get(m, args[0].arr_cell)
+                var k i64 = 0
+                for k < args[0].length {
+                    push(mut bs, u8(heap_get(m, arr.elems[args[0].offset + k]).ival & 255))
+                    k++
+                }
+            } else if args[0].kind == 3 {
+                bs = str_to_bytes(args[0].sval)
+            }
+            hx := sha256_hex(bytes_to_str(bs))
+            var arr_o Ref[GnoVal] = make_val(4, "[32]uint8")
+            var k i64 = 0
+            for k < 32 && k * 2 + 1 < len(hx) {
+                hi := stdlib_hex_nib(str_byte(hx, k * 2))
+                lo := stdlib_hex_nib(str_byte(hx, k * 2 + 1))
+                push(mut arr_o.elems, heap_alloc(mut m, val_int(hi * 16 + lo, "uint8")))
+                k++
+            }
+            return arr_o, 1
+        }
+    }
+    if pkg_alias == "strings" {
+        if fn_name == "ContainsAny" && len(args) >= 2 {
+            s := args[0].sval
+            chars := args[1].sval
+            var i i64 = 0
+            for i < len(s) {
+                b := str_byte(s, i)
+                var j i64 = 0
+                for j < len(chars) {
+                    if str_byte(chars, j) == b {
+                        return val_bool(1), 1
+                    }
+                    j++
+                }
+                i++
+            }
+            return val_bool(0), 1
+        }
+        if fn_name == "ContainsRune" && len(args) >= 2 {
+            s := args[0].sval
+            rb := stdlib_encode_utf8_rune(args[1].ival)
+            needle := bytes_to_str(rb)
+            if str_find(s, needle) >= 0 {
+                return val_bool(1), 1
+            }
+            return val_bool(0), 1
+        }
+        if fn_name == "NewReplacer" {
+            var rv Ref[GnoVal] = make_val(6, "strings.Replacer")
+            var ai i64 = 0
+            for ai < len(args) {
+                push(mut rv.elems, heap_alloc(mut m, val_str(args[ai].sval)))
+                ai++
+            }
+            return val_ptr(heap_alloc(mut m, rv), "*strings.Replacer"), 1
+        }
+    }
+    if pkg_alias == "html" {
+        if fn_name == "EscapeString" && len(args) >= 1 {
+            return val_str(stdlib_html_escape(args[0].sval)), 1
+        }
+        if fn_name == "UnescapeString" && len(args) >= 1 {
+            return val_str(stdlib_html_unescape(args[0].sval)), 1
+        }
+    }
+    if pkg_alias == "markdown" {
+        if fn_name == "StripBidiAndZeroWidth" && len(args) >= 1 {
+            return val_str(stdlib_md_strip_bidi(args[0].sval)), 1
+        }
+        if fn_name == "NormalizeBreaks" && len(args) >= 1 {
+            return val_str(stdlib_md_normalize_breaks(args[0].sval)), 1
+        }
+        if fn_name == "EscapeInline" && len(args) >= 1 {
+            return val_str(stdlib_md_escape_inline(args[0].sval, 0)), 1
+        }
+        if fn_name == "EscapeTitle" && len(args) >= 1 {
+            return val_str(stdlib_md_escape_inline(args[0].sval, 1)), 1
+        }
+        if fn_name == "PercentEncodeURL" && len(args) >= 1 {
+            return val_str(stdlib_md_percent_encode_url(args[0].sval)), 1
+        }
+        if fn_name == "MatchCharsetN" && len(args) >= 7 {
+            ok := stdlib_md_match_charset_n(args[0].sval, args[1].ival, args[2].ival, args[3].ival, args[4].ival, args[5].ival, args[6].ival)
+            return val_bool(ok), 1
+        }
+        if fn_name == "CodeFence" && len(args) >= 2 {
+            return val_str(stdlib_md_code_fence(args[0].sval, args[1].ival)), 1
+        }
+        if fn_name == "EscapeBlockHazards" && len(args) >= 1 {
+            return val_str(stdlib_md_escape_block(args[0].sval, 1)), 1
+        }
+        if fn_name == "EscapeBlockHazardsRich" && len(args) >= 1 {
+            return val_str(stdlib_md_escape_block(args[0].sval, 0)), 1
+        }
+        if fn_name == "MaxForeignBlocksPerConvert" {
+            return val_int(256, "int"), 1
+        }
+    }
+    return val_nil(), 0
+}
+
+func stdlib_html_escape(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        c := str_byte(s, i)
+        if c == 38 { // '&'
+            out = append_bytes(out, str_to_bytes("&amp;"))
+        } else if c == 39 { // '\''
+            out = append_bytes(out, str_to_bytes("&#39;"))
+        } else if c == 60 { // '<'
+            out = append_bytes(out, str_to_bytes("&lt;"))
+        } else if c == 62 { // '>'
+            out = append_bytes(out, str_to_bytes("&gt;"))
+        } else if c == 34 { // '"'
+            out = append_bytes(out, str_to_bytes("&#34;"))
+        } else {
+            push(mut out, u8(c))
+        }
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func stdlib_html_unescape(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        if str_byte(s, i) == 38 {
+            if i + 5 <= len(s) && str_slice(s, i, i + 5) == "&amp;" {
+                push(mut out, u8(38))
+                i = i + 5
+                continue
+            }
+            if i + 4 <= len(s) && str_slice(s, i, i + 4) == "&lt;" {
+                push(mut out, u8(60))
+                i = i + 4
+                continue
+            }
+            if i + 4 <= len(s) && str_slice(s, i, i + 4) == "&gt;" {
+                push(mut out, u8(62))
+                i = i + 4
+                continue
+            }
+            if i + 5 <= len(s) && (str_slice(s, i, i + 5) == "&#34;" || str_slice(s, i, i + 5) == "&quot") {
+                if str_slice(s, i, i + 5) == "&#34;" {
+                    push(mut out, u8(34))
+                    i = i + 5
+                    continue
+                }
+            }
+            if i + 6 <= len(s) && str_slice(s, i, i + 6) == "&quot;" {
+                push(mut out, u8(34))
+                i = i + 6
+                continue
+            }
+            if i + 5 <= len(s) && str_slice(s, i, i + 5) == "&#39;" {
+                push(mut out, u8(39))
+                i = i + 5
+                continue
+            }
+        }
+        push(mut out, u8(str_byte(s, i)))
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func append_bytes(dst []u8, src []u8) []u8 {
+    var out []u8 = dst
+    var i i64 = 0
+    for i < len(src) {
+        push(mut out, src[i])
+        i++
+    }
+    return out
+}
+
+func stdlib_md_strip_bidi(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        b0 := str_byte(s, i)
+        if b0 == 226 && i + 2 < len(s) { // 0xE2
+            b1 := str_byte(s, i + 1)
+            b2 := str_byte(s, i + 2)
+            // U+200B..U+200F = E2 80 8B..8F
+            if b1 == 128 && b2 >= 139 && b2 <= 143 {
+                i = i + 3
+                continue
+            }
+            // U+202A..U+202E = E2 80 AA..AE
+            if b1 == 128 && b2 >= 170 && b2 <= 174 {
+                i = i + 3
+                continue
+            }
+            // U+2066..U+2069 = E2 81 A6..A9
+            if b1 == 129 && b2 >= 166 && b2 <= 169 {
+                i = i + 3
+                continue
+            }
+        }
+        if b0 == 239 && i + 2 < len(s) && str_byte(s, i + 1) == 187 && str_byte(s, i + 2) == 191 { // U+FEFF = EF BB BF
+            i = i + 3
+            continue
+        }
+        push(mut out, u8(b0))
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func stdlib_md_normalize_breaks(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        c := str_byte(s, i)
+        if c == 13 { // '\r'
+            push(mut out, u8(10))
+            if i + 1 < len(s) && str_byte(s, i + 1) == 10 {
+                i = i + 2
+                continue
+            }
+            i++
+            continue
+        }
+        push(mut out, u8(c))
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func stdlib_md_is_inline_esc(c i64, include_quotes i64) i64 {
+    if c == 92 || c == 42 || c == 95 || c == 91 || c == 93 || c == 40 || c == 41 || c == 126 || c == 62 || c == 45 || c == 43 || c == 46 || c == 33 || c == 96 || c == 35 || c == 60 || c == 38 {
+        return 1
+    }
+    if include_quotes == 1 && (c == 34 || c == 39) {
+        return 1
+    }
+    return 0
+}
+
+func stdlib_md_escape_inline(s str, include_quotes i64) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        c := str_byte(s, i)
+        if c == 0 {
+            push(mut out, u8(239))
+            push(mut out, u8(191))
+            push(mut out, u8(189))
+            i++
+            continue
+        }
+        if stdlib_md_is_inline_esc(c, include_quotes) == 1 {
+            push(mut out, u8(92))
+        }
+        push(mut out, u8(c))
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func stdlib_md_is_hex(c i64) i64 {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) {
+        return 1
+    }
+    return 0
+}
+
+func stdlib_md_hex_upper(n i64) u8 {
+    if n < 10 { return u8(48 + n) }
+    return u8(65 + n - 10)
+}
+
+func stdlib_md_starts_entity(s str, idx i64) i64 {
+    var i i64 = idx + 1
+    if i + 1 < len(s) && str_byte(s, i) == 92 && str_byte(s, i + 1) == 35 {
+        i++
+    }
+    if i >= len(s) { return 0 }
+    if str_byte(s, i) == 35 { // '#'
+        i++
+        if i < len(s) && (str_byte(s, i) == 120 || str_byte(s, i) == 88) {
+            i++
+            st := i
+            for i < len(s) && stdlib_md_is_hex(str_byte(s, i)) == 1 { i++ }
+            if i <= st { return 0 }
+        } else {
+            st := i
+            for i < len(s) && str_byte(s, i) >= 48 && str_byte(s, i) <= 57 { i++ }
+            if i <= st { return 0 }
+        }
+        if i + 1 < len(s) && str_byte(s, i) == 92 && str_byte(s, i + 1) == 59 { return 1 }
+        if i < len(s) && str_byte(s, i) == 59 { return 1 }
+        return 0
+    }
+    c0 := str_byte(s, i)
+    if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) { return 0 }
+    i++
+    for i < len(s) {
+        ch := str_byte(s, i)
+        if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) {
+            i++
+        } else {
+            break
+        }
+    }
+    if i + 1 < len(s) && str_byte(s, i) == 92 && str_byte(s, i + 1) == 59 { return 1 }
+    if i < len(s) && str_byte(s, i) == 59 { return 1 }
+    return 0
+}
+
+func stdlib_md_percent_encode_url(s str) str {
+    var out []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(s) {
+        c := str_byte(s, i)
+        var enc i64 = 0
+        if c <= 32 || c == 127 || c >= 128 {
+            enc = 1
+        } else if c == 34 || c == 39 || c == 40 || c == 41 || c == 60 || c == 62 || c == 92 || c == 96 || c == 123 || c == 124 || c == 125 || c == 94 {
+            enc = 1
+        } else if c == 38 && stdlib_md_starts_entity(s, i) == 1 {
+            enc = 1
+        } else if c == 37 {
+            if i + 2 >= len(s) || stdlib_md_is_hex(str_byte(s, i + 1)) == 0 || stdlib_md_is_hex(str_byte(s, i + 2)) == 0 {
+                enc = 1
+            }
+        }
+        if enc == 1 {
+            push(mut out, u8(37))
+            push(mut out, stdlib_md_hex_upper((c >> 4) & 15))
+            push(mut out, stdlib_md_hex_upper(c & 15))
+        } else {
+            push(mut out, u8(c))
+        }
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func stdlib_md_in_bitmap(c i64, lo i64, hi i64) i64 {
+    if c < 0 || c >= 128 { return 0 }
+    if c < 64 {
+        if ((u64(lo) >> u64(c)) & u64(1)) != u64(0) { return 1 }
+        return 0
+    }
+    if ((u64(hi) >> u64(c - 64)) & u64(1)) != u64(0) { return 1 }
+    return 0
+}
+
+func stdlib_md_match_charset_n(s str, first_lo i64, first_hi i64, rest_lo i64, rest_hi i64, min_len i64, max_len i64) i64 {
+    n := len(s)
+    if n < min_len || n > max_len { return 0 }
+    if n == 0 {
+        if min_len == 0 { return 1 }
+        return 0
+    }
+    if stdlib_md_in_bitmap(str_byte(s, 0), first_lo, first_hi) == 0 { return 0 }
+    var i i64 = 1
+    for i < n {
+        if stdlib_md_in_bitmap(str_byte(s, i), rest_lo, rest_hi) == 0 { return 0 }
+        i++
+    }
+    return 1
+}
+
+func stdlib_md_code_fence(content str, min_count i64) str {
+    var mc i64 = min_count
+    if mc < 1 { mc = 1 }
+    if mc > 1024 { mc = 1024 }
+    var longest i64 = 0
+    var cur i64 = 0
+    var i i64 = 0
+    for i < len(content) {
+        if str_byte(content, i) == 96 { // '`'
+            cur++
+            if cur > longest { longest = cur }
+        } else {
+            cur = 0
+        }
+        i++
+    }
+    var n i64 = longest + 1
+    if mc > n { n = mc }
+    var out []u8 = make([]u8, 0)
+    var k i64 = 0
+    for k < n {
+        push(mut out, u8(96))
+        k++
+    }
+    return bytes_to_str(out)
+}
+
+func stdlib_md_escape_block(s str, strict i64) str {
+    // Fold U+0085, U+2028, U+2029 -> '\n', replace NUL with U+FFFD, escape line-leading hazards in strict mode.
+    var out []u8 = make([]u8, 0)
+    var line_start i64 = 1
+    var i i64 = 0
+    for i < len(s) {
+        c := str_byte(s, i)
+        if c == 0 {
+            push(mut out, u8(239))
+            push(mut out, u8(191))
+            push(mut out, u8(189))
+            line_start = 0
+            i++
+            continue
+        }
+        if c == 194 && i + 1 < len(s) && str_byte(s, i + 1) == 133 { // U+0085
+            push(mut out, u8(10))
+            line_start = 1
+            i = i + 2
+            continue
+        }
+        if c == 226 && i + 2 < len(s) && str_byte(s, i + 1) == 128 && (str_byte(s, i + 2) == 168 || str_byte(s, i + 2) == 169) {
+            push(mut out, u8(10))
+            line_start = 1
+            i = i + 3
+            continue
+        }
+        if line_start == 1 && strict == 1 {
+            if c == 35 || c == 62 || c == 124 || c == 45 || c == 42 || c == 43 || c == 61 { // # > | - * + =
+                push(mut out, u8(92))
+            }
+        }
+        if line_start == 1 && c == 60 && i + 5 <= len(s) {
+            sub5 := str_slice(s, i, i + 5)
+            if sub5 == "<gno-" || sub5 == "</gno" || sub5 == "<!--" {
+                push(mut out, u8(92))
+            }
+        }
+        push(mut out, u8(c))
+        if c == 10 {
+            line_start = 1
+        } else if c != 32 && c != 9 {
+            line_start = 0
+        }
+        i++
+    }
+    return bytes_to_str(out)
+}
+
+func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_cell i64, args []Ref[GnoVal]) Ref[GnoVal] {
+    if recv_cell < 0 { return val_nil() }
+    var rv Ref[GnoVal] = heap_get(m, recv_cell)
+    if rv.kind == 7 && rv.target_cell >= 0 {
+        rv = heap_get(m, rv.target_cell)
+    }
+    if prefix == "strrep_method:" {
+        if mn == "Replace" && len(args) >= 1 {
+            s := args[0].sval
+            var out str = ""
+            var i i64 = 0
+            for i < len(s) {
+                var matched i64 = 0
+                var k i64 = 0
+                for k + 1 < len(rv.elems) {
+                    old_s := heap_get(m, rv.elems[k]).sval
+                    new_s := heap_get(m, rv.elems[k + 1]).sval
+                    if len(old_s) > 0 && i + len(old_s) <= len(s) && str_slice(s, i, i + len(old_s)) == old_s {
+                        out = out + new_s
+                        i = i + len(old_s)
+                        matched = 1
+                        break
+                    }
+                    k = k + 2
+                }
+                if matched == 0 {
+                    out = out + str_slice(s, i, i + 1)
+                    i++
+                }
+            }
+            return val_str(out)
+        }
+        return val_str("")
+    }
+    if prefix == "regexp_method:" {
+        pat := rv.sval
+        if mn == "MatchString" && len(args) >= 1 {
+            ok, _, _ := re_find_bounds(pat, args[0].sval)
+            return val_bool(ok)
+        }
+        if mn == "FindString" && len(args) >= 1 {
+            s := args[0].sval
+            ok, st, en := re_find_bounds(pat, s)
+            if ok == 1 { return val_str(str_slice(s, st, en)) }
+            return val_str("")
+        }
+        if mn == "ReplaceAllString" && len(args) >= 2 {
+            s := args[0].sval
+            repl := args[1].sval
+            var out str = ""
+            var rest str = s
+            var guard i64 = 0
+            for len(rest) > 0 && guard < 1000 {
+                ok, st, en := re_find_bounds(pat, rest)
+                if ok == 0 {
+                    out = out + rest
+                    break
+                }
+                out = out + str_slice(rest, 0, st) + repl
+                if en <= st {
+                    if st < len(rest) {
+                        out = out + str_slice(rest, st, st + 1)
+                        rest = str_slice(rest, st + 1, len(rest))
+                    } else {
+                        break
+                    }
+                } else {
+                    rest = str_slice(rest, en, len(rest))
+                }
+                guard++
+            }
+            return val_str(out)
+        }
+        if mn == "String" { return val_str(pat) }
+    }
+    if prefix == "binary_method:" {
+        is_be := rv.ival == 1
+        if mn == "PutUint64" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 8 {
+            arr := heap_get(m, args[0].arr_cell)
+            v := u64(args[1].ival)
+            var i i64 = 0
+            for i < 8 {
+                var sh u64 = u64(i * 8)
+                if is_be { sh = u64((7 - i) * 8) }
+                heap_set(mut m, arr.elems[args[0].offset + i], val_int(i64((v >> sh) & u64(255)), "uint8"))
+                i++
+            }
+            return val_nil()
+        }
+        if mn == "Uint64" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 8 {
+            arr := heap_get(m, args[0].arr_cell)
+            var acc u64 = u64(0)
+            var i i64 = 0
+            for i < 8 {
+                bv := u64(heap_get(m, arr.elems[args[0].offset + i]).ival & 255)
+                var sh u64 = u64(i * 8)
+                if is_be { sh = u64((7 - i) * 8) }
+                acc = acc | (bv << sh)
+                i++
+            }
+            return val_int(i64(acc), "uint64")
+        }
+        if mn == "PutUint32" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 4 {
+            arr := heap_get(m, args[0].arr_cell)
+            v := u64(args[1].ival)
+            var i i64 = 0
+            for i < 4 {
+                var sh u64 = u64(i * 8)
+                if is_be { sh = u64((3 - i) * 8) }
+                heap_set(mut m, arr.elems[args[0].offset + i], val_int(i64((v >> sh) & u64(255)), "uint8"))
+                i++
+            }
+            return val_nil()
+        }
+        if mn == "Uint32" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 4 {
+            arr := heap_get(m, args[0].arr_cell)
+            var acc u64 = u64(0)
+            var i i64 = 0
+            for i < 4 {
+                bv := u64(heap_get(m, arr.elems[args[0].offset + i]).ival & 255)
+                var sh u64 = u64(i * 8)
+                if is_be { sh = u64((3 - i) * 8) }
+                acc = acc | (bv << sh)
+                i++
+            }
+            return val_int(i64(acc), "uint32")
+        }
+        if mn == "PutUint16" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 2 {
+            arr := heap_get(m, args[0].arr_cell)
+            v := u64(args[1].ival)
+            var i i64 = 0
+            for i < 2 {
+                var sh u64 = u64(i * 8)
+                if is_be { sh = u64((1 - i) * 8) }
+                heap_set(mut m, arr.elems[args[0].offset + i], val_int(i64((v >> sh) & u64(255)), "uint8"))
+                i++
+            }
+            return val_nil()
+        }
+        if mn == "Uint16" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 && args[0].length >= 2 {
+            arr := heap_get(m, args[0].arr_cell)
+            var acc u64 = u64(0)
+            var i i64 = 0
+            for i < 2 {
+                bv := u64(heap_get(m, arr.elems[args[0].offset + i]).ival & 255)
+                var sh u64 = u64(i * 8)
+                if is_be { sh = u64((1 - i) * 8) }
+                acc = acc | (bv << sh)
+                i++
+            }
+            return val_int(i64(acc), "uint16")
+        }
+    }
+    if prefix == "base64_method:" {
+        raw_np := rv.ival % 2
+        url_s := rv.ival / 2
+        if mn == "EncodeToString" && len(args) >= 1 {
+            var bs []u8 = make([]u8, 0)
+            if args[0].kind == 5 && args[0].arr_cell >= 0 {
+                arr := heap_get(m, args[0].arr_cell)
+                var k i64 = 0
+                for k < args[0].length {
+                    push(mut bs, u8(heap_get(m, arr.elems[args[0].offset + k]).ival & 255))
+                    k++
+                }
+            }
+            return val_str(stdlib_b64_encode(bs, raw_np, url_s))
+        }
+        if mn == "DecodeString" && len(args) >= 1 {
+            bz, err := stdlib_b64_decode(args[0].sval, url_s)
+            var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            var k i64 = 0
+            for k < len(bz) {
+                push(mut arr.elems, heap_alloc(mut m, val_int(i64(bz[k]), "uint8")))
+                k++
+            }
+            var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.arr_cell = heap_alloc(mut m, arr)
+            sl.offset = 0
+            sl.length = len(bz)
+            sl.capacity = len(bz)
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, sl))
+            if len(err) > 0 {
+                push(mut mv.elems, heap_alloc(mut m, val_str(err)))
+            } else {
+                push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            }
+            return mv
+        }
+    }
+    if prefix == "urlval_method:" {
+        if mn == "Get" && len(args) >= 1 {
+            k := args[0].sval
+            if map_has(rv.map_entries, k) == 1 {
+                sl := heap_get(m, map_get(rv.map_entries, k))
+                if sl.kind == 5 && sl.arr_cell >= 0 && sl.length > 0 {
+                    arr := heap_get(m, sl.arr_cell)
+                    return heap_get(m, arr.elems[sl.offset])
+                }
+            }
+            return val_str("")
+        }
+        if mn == "Has" && len(args) >= 1 {
+            if map_has(rv.map_entries, args[0].sval) == 1 { return val_bool(1) }
+            return val_bool(0)
+        }
+        if mn == "Set" && len(args) >= 2 {
+            k := args[0].sval
+            v := args[1].sval
+            var arr Ref[GnoVal] = make_val(4, "[]string")
+            push(mut arr.elems, heap_alloc(mut m, val_str(v)))
+            var sl Ref[GnoVal] = make_val(5, "[]string")
+            sl.arr_cell = heap_alloc(mut m, arr)
+            sl.length = 1
+            sl.capacity = 1
+            if map_has(rv.map_entries, k) == 0 {
+                push(mut rv.map_keys, k)
+                map_set(mut rv.map_key_cells, k, heap_alloc(mut m, val_str(k)))
+            }
+            map_set(mut rv.map_entries, k, heap_alloc(mut m, sl))
+            return val_nil()
+        }
+        if mn == "Add" && len(args) >= 2 {
+            k := args[0].sval
+            v := args[1].sval
+            if map_has(rv.map_entries, k) == 1 {
+                var sl Ref[GnoVal] = heap_get(m, map_get(rv.map_entries, k))
+                if sl.kind == 5 && sl.arr_cell >= 0 {
+                    var arr Ref[GnoVal] = heap_get(m, sl.arr_cell)
+                    push(mut arr.elems, heap_alloc(mut m, val_str(v)))
+                    sl.length = sl.length + 1
+                    sl.capacity = len(arr.elems)
+                }
+            } else {
+                var arr Ref[GnoVal] = make_val(4, "[]string")
+                push(mut arr.elems, heap_alloc(mut m, val_str(v)))
+                var sl Ref[GnoVal] = make_val(5, "[]string")
+                sl.arr_cell = heap_alloc(mut m, arr)
+                sl.length = 1
+                sl.capacity = 1
+                map_set(mut rv.map_entries, k, heap_alloc(mut m, sl))
+                map_set(mut rv.map_key_cells, k, heap_alloc(mut m, val_str(k)))
+                push(mut rv.map_keys, k)
+            }
+            return val_nil()
+        }
+        if mn == "Encode" {
+            var out str = ""
+            var first i64 = 1
+            var i i64 = 0
+            for i < len(rv.map_keys) {
+                k := rv.map_keys[i]
+                if map_has(rv.map_entries, k) == 1 {
+                    sl := heap_get(m, map_get(rv.map_entries, k))
+                    if sl.kind == 5 && sl.arr_cell >= 0 {
+                        arr := heap_get(m, sl.arr_cell)
+                        var j i64 = 0
+                        for j < sl.length {
+                            if first == 0 { out = out + "&" }
+                            first = 0
+                            out = out + stdlib_url_escape(k) + "=" + stdlib_url_escape(heap_get(m, arr.elems[sl.offset + j]).sval)
+                            j++
+                        }
+                    }
+                }
+                i++
+            }
+            return val_str(out)
+        }
+    }
+    if prefix == "urlobj_method:" {
+        if mn == "Query" {
+            var rq str = ""
+            if map_has(rv.field_cells, "RawQuery") == 1 {
+                rq = heap_get(m, map_get(rv.field_cells, "RawQuery")).sval
+            }
+            return stdlib_parse_url_values(mut m, rq)
+        }
+        if mn == "String" { return val_str(rv.sval) }
+    }
+    return val_nil()
+}

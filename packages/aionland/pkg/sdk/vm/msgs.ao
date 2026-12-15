@@ -410,13 +410,22 @@ func msg_reject_package_validate(m MsgRejectPackage) str {
 // =========================================================================
 
 func enc_str_field(mut out []u8, fnum i64, s str) {
+    if len(s) > 0 {
+        _ = amino.encode_field_key(mut out, fnum, amino.TYP3_BYTE_LENGTH)
+        amino.encode_string(mut out, s)
+    }
+}
+
+func enc_rep_str_field(mut out []u8, fnum i64, s str) {
     _ = amino.encode_field_key(mut out, fnum, amino.TYP3_BYTE_LENGTH)
     amino.encode_string(mut out, s)
 }
 
 func enc_bytes_field(mut out []u8, fnum i64, b []u8) {
-    _ = amino.encode_field_key(mut out, fnum, amino.TYP3_BYTE_LENGTH)
-    amino.encode_byte_slice(mut out, b)
+    if len(b) > 0 {
+        _ = amino.encode_field_key(mut out, fnum, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut out, b)
+    }
 }
 
 func encode_mem_package(mp MemPackage) []u8 {
@@ -578,7 +587,7 @@ func encode_msg_call(m VMMsgCall) []u8 {
     enc_str_field(mut out, 5, m.func_name)
     var i i64 = 0
     for i < len(m.args) {
-        enc_str_field(mut out, 6, m.args[i])
+        enc_rep_str_field(mut out, 6, m.args[i])
         i++
     }
     return out

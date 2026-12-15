@@ -343,9 +343,30 @@ type BcTxSnapshot struct {
     pkg_keys   []str
 }
 
-// Deep snapshot copy that bypasses R3 foreign-copy guards (internal VM state checkpoint only!).
+// Graph-isomorphic deep snapshot cloner with shared cell memoization:
+// preserves shared pointer aliasing across globals (e.g. Token.ledger == privateLedger == userTeller.Token.ledger)
+// AND cyclic object graphs (Token <-> PrivateLedger) 1:1 across simulate/rollback!
+func bc_snap_clone_cell(mut m Ref[GnoMachine], cell_id i64, mut cmap Map[i64, i64], depth i64) i64 {
+    if cell_id < 0 {
+        return -1
+    }
+    if map_has(cmap, cell_id) == 1 {
+        return map_get(cmap, cell_id)
+    }
+    nc := heap_alloc(mut m, val_nil())
+    map_set(mut cmap, cell_id, nc)
+    cv := bc_snap_copy_memo(mut m, heap_get(m, cell_id), mut cmap, depth)
+    heap_set(mut m, nc, cv)
+    return nc
+}
+
 func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
-    if is_nil(v) || depth > 16 {
+    var cmap Map[i64, i64] = make(Map[i64, i64])
+    return bc_snap_copy_memo(mut m, v, mut cmap, depth)
+}
+
+func bc_snap_copy_memo(mut m Ref[GnoMachine], v Ref[GnoVal], mut cmap Map[i64, i64], depth i64) Ref[GnoVal] {
+    if is_nil(v) || depth > 64 {
         return v
     }
     switch v.kind {
@@ -399,8 +420,7 @@ func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
         c.iface_slot = v.iface_slot
         var i i64 = 0
         for i < len(v.elems) {
-            ec := bc_snap_copy(mut m, heap_get(m, v.elems[i]), depth + 1)
-            push(mut c.elems, heap_alloc(mut m, ec))
+            push(mut c.elems, bc_snap_clone_cell(mut m, v.elems[i], mut cmap, depth + 1))
             i++
         }
         return c
@@ -416,12 +436,7 @@ func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
         c.alloc_gen = v.alloc_gen
         c.ro_tainted = v.ro_tainted
         c.iface_slot = v.iface_slot
-        if v.arr_cell >= 0 {
-            ba := bc_snap_copy(mut m, heap_get(m, v.arr_cell), depth + 1)
-            c.arr_cell = heap_alloc(mut m, ba)
-        } else {
-            c.arr_cell = -1
-        }
+        c.arr_cell = bc_snap_clone_cell(mut m, v.arr_cell, mut cmap, depth + 1)
         return c
     case 6:
         var c Ref[GnoVal] = make_val(6, v.type_name)
@@ -440,8 +455,7 @@ func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
             fnm := v.field_names[i]
             push(mut c.field_names, fnm)
             fc := map_get(v.field_cells, fnm)
-            fv := bc_snap_copy(mut m, heap_get(m, fc), depth + 1)
-            map_set(mut c.field_cells, fnm, heap_alloc(mut m, fv))
+            map_set(mut c.field_cells, fnm, bc_snap_clone_cell(mut m, fc, mut cmap, depth + 1))
             i++
         }
         return c
@@ -449,14 +463,15 @@ func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
         if v.target_cell < 0 {
             var c Ref[GnoVal] = val_ptr(-1, v.type_name)
             c.def_pkg = v.def_pkg
+            c.elem_type = v.elem_type
             c.is_global = v.is_global
             c.owner_pkg = v.owner_pkg
             c.alloc_gen = v.alloc_gen
             c.iface_slot = v.iface_slot
             return c
         }
-        tv := bc_snap_copy(mut m, heap_get(m, v.target_cell), depth + 1)
-        var c Ref[GnoVal] = val_ptr(heap_alloc(mut m, tv), v.type_name)
+        nc := bc_snap_clone_cell(mut m, v.target_cell, mut cmap, depth + 1)
+        var c Ref[GnoVal] = val_ptr(nc, v.type_name)
         c.def_pkg = v.def_pkg
         c.elem_type = v.elem_type
         c.is_global = v.is_global
@@ -482,11 +497,39 @@ func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
                 k := v.map_keys[i]
                 if map_has(v.map_entries, k) == 1 {
                     push(mut c.map_keys, k)
-                    mv := bc_snap_copy(mut m, heap_get(m, map_get(v.map_entries, k)), depth + 1)
-                    map_set(mut c.map_entries, k, heap_alloc(mut m, mv))
+                    map_set(mut c.map_entries, k, bc_snap_clone_cell(mut m, map_get(v.map_entries, k), mut cmap, depth + 1))
+                    if map_has(v.map_key_cells, k) == 1 {
+                        map_set(mut c.map_key_cells, k, bc_snap_clone_cell(mut m, map_get(v.map_key_cells, k), mut cmap, depth + 1))
+                    }
                 }
                 i++
             }
+        }
+        return c
+    case 9:
+        if v.bound_recv < 0 && len(v.bc_upvals) == 0 {
+            return v
+        }
+        var c Ref[GnoVal] = make_val(9, v.type_name)
+        c.def_pkg = v.def_pkg
+        c.pkg_name = v.pkg_name
+        c.maker_pkg = v.maker_pkg
+        c.fn_decl = v.fn_decl
+        c.fn_lit = v.fn_lit
+        c.env_id = v.env_id
+        c.fn_id = v.fn_id
+        c.bc_fn_id = v.bc_fn_id
+        c.is_method_val = v.is_method_val
+        c.iface_slot = v.iface_slot
+        c.is_global = v.is_global
+        c.owner_pkg = v.owner_pkg
+        c.alloc_gen = v.alloc_gen
+        c.ro_tainted = v.ro_tainted
+        c.bound_recv = bc_snap_clone_cell(mut m, v.bound_recv, mut cmap, depth + 1)
+        var ui i64 = 0
+        for ui < len(v.bc_upvals) {
+            push(mut c.bc_upvals, bc_snap_clone_cell(mut m, v.bc_upvals[ui], mut cmap, depth + 1))
+            ui++
         }
         return c
     default:
@@ -495,9 +538,10 @@ func bc_snap_copy(mut m Ref[GnoMachine], v Ref[GnoVal], depth i64) Ref[GnoVal] {
 }
 
 // Begin an atomic persistence envelope: seed initial realm globals into `m.store` if absent,
-// then snapshot the persistent `std/avl` Merkle root, all realm global cells, and bank coins.
+// then snapshot the persistent `std/avl` Merkle root, all realm global cells (graph-isomorphically!), and bank coins.
 func bc_tx_begin(mut m Ref[GnoMachine]) Ref[BcTxSnapshot] {
     var vsnaps []BcVarSnap = make([]BcVarSnap, 0)
+    var cmap Map[i64, i64] = make(Map[i64, i64])
     pks := bc_sort_strs(map_keys(m.pkgs))
     var pi i64 = 0
     for pi < len(pks) {
@@ -517,7 +561,7 @@ func bc_tx_begin(mut m Ref[GnoMachine]) Ref[BcTxSnapshot] {
                         old_enc = bc_encode_val(m, gv, 0)
                         _ = store_put(mut m.store, skey, old_enc)
                     }
-                    saved := bc_snap_copy(mut m, gv, 0)
+                    saved := bc_snap_copy_memo(mut m, gv, mut cmap, 0)
                     push(mut vsnaps, BcVarSnap{
                         pkg_path: ppath,
                         var_name: vnm,

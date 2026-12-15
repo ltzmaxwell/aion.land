@@ -173,7 +173,11 @@ func run_live_daemon(mut d Ref[LiveDaemon], stop_ch Chan[i64]) str {
                     return 0
                 }
                 has_sc := netnode.node_has_sync_commit_channel(rem_ni)
-                _ = chan_send(conn_ch, PeerConnectedEvent{peer_id: rem_id, addr_key: "", fd: cfd, sc: sc, supports_sync_commit: has_sc})
+                sc_val := SecretConnection{
+                    recv_key: sc.recv_key, send_key: sc.send_key, challenge: sc.challenge,
+                    rem_pubkey: sc.rem_pubkey, recv_nonce: sc.recv_nonce, send_nonce: sc.send_nonce,
+                }
+                _ = chan_send(conn_ch, PeerConnectedEvent{peer_id: rem_id, addr_key: "", fd: cfd, sc: sc_val, supports_sync_commit: has_sc})
                 return 0
             })
         }
@@ -217,7 +221,11 @@ func run_live_daemon(mut d Ref[LiveDaemon], stop_ch Chan[i64]) str {
                                         with mut cur := connected_addrs {
                                             push(mut cur, addr)
                                         }
-                                        _ = chan_send(conn_ch, PeerConnectedEvent{peer_id: rem_id, addr_key: addr, fd: cfd, sc: sc, supports_sync_commit: has_sc})
+                                        sc_val := SecretConnection{
+                                            recv_key: sc.recv_key, send_key: sc.send_key, challenge: sc.challenge,
+                                            rem_pubkey: sc.rem_pubkey, recv_nonce: sc.recv_nonce, send_nonce: sc.send_nonce,
+                                        }
+                                        _ = chan_send(conn_ch, PeerConnectedEvent{peer_id: rem_id, addr_key: addr, fd: cfd, sc: sc_val, supports_sync_commit: has_sc})
                                     } else {
                                         _ = tcp_close(cfd)
                                     }
@@ -289,25 +297,25 @@ func run_live_daemon(mut d Ref[LiveDaemon], stop_ch Chan[i64]) str {
 
                     fd := ev.fd
                     pid := ev.peer_id
-                    sc_rx_init := new(SecretConnection{
+                    sc_rx_val := SecretConnection{
                         recv_key: ev.sc.recv_key,
                         send_key: make([]u8, 0),
                         challenge: ev.sc.challenge,
                         rem_pubkey: ev.sc.rem_pubkey,
                         recv_nonce: ev.sc.recv_nonce,
                         send_nonce: 0,
-                    })
-                    sc_tx_init := new(SecretConnection{
+                    }
+                    sc_tx_val := SecretConnection{
                         recv_key: make([]u8, 0),
                         send_key: ev.sc.send_key,
                         challenge: ev.sc.challenge,
                         rem_pubkey: ev.sc.rem_pubkey,
                         recv_nonce: 0,
                         send_nonce: ev.sc.send_nonce,
-                    })
+                    }
                     _ = tcp_set_timeout(fd, 15000)
                     _ = thread_spawn(func() i64 {
-                        var sc_tx Ref[SecretConnection] = sc_tx_init
+                        var sc_tx Ref[SecretConnection] = new(sc_tx_val)
                         for true {
                             out_m, ok_s := chan_recv(send_ch)
                             if !ok_s { break }
@@ -322,7 +330,7 @@ func run_live_daemon(mut d Ref[LiveDaemon], stop_ch Chan[i64]) str {
                         return 0
                     })
                     _ = thread_spawn(func() i64 {
-                        var sc_rx Ref[SecretConnection] = sc_rx_init
+                        var sc_rx Ref[SecretConnection] = new(sc_rx_val)
                         var rx_buf []u8 = make([]u8, 0)
                         for true {
                             if sig_shutdown_requested() != 0 { break }

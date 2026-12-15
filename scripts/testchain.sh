@@ -292,8 +292,8 @@ func Render(p string) string { return \"# Deployed from Playground!\" }" \
     wait_next_block
     echo "  Track 4 Tendermint JSON-RPC 2.0 POST / with BASE64-encoded tx:"
     BOB_ACC="$(./bin/gnokey query account --remote 127.0.0.1:26657 "$BOB_ADDR")"
-    BOB_NUM="$(echo "$BOB_ACC" | sed -n 's/.*"account_number":\([0-9]*\).*/\1/p' | head -n 1)"
-    BOB_SEQ="$(echo "$BOB_ACC" | sed -n 's/.*"sequence":\([0-9]*\).*/\1/p' | head -n 1)"
+    BOB_NUM="$(echo "$BOB_ACC" | sed -n 's/.*"account_number":\{0,1\}"\{0,1\}\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    BOB_SEQ="$(echo "$BOB_ACC" | sed -n 's/.*"sequence":\{0,1\}"\{0,1\}\([0-9][0-9]*\).*/\1/p' | head -n 1)"
     TX_HEX="$(./bin/gnokey maketx send aion-dev-bob "$CHAIN_ID" "$BOB_NUM" "$BOB_SEQ" "$ALICE_ADDR" 777ugnot 200000 1000 | sed -n 's/.*tx_hex=\([0-9a-f]*\).*/\1/p' | head -n 1)"
     TX_B64="$(python3 -c "import base64, sys; print(base64.b64encode(bytes.fromhex(sys.argv[1])).decode())" "$TX_HEX")"
     B64_RESP="$(curl -sf -X POST "http://127.0.0.1:26657/" -H "Content-Type: application/json" \

@@ -44,7 +44,11 @@ verify_pkg() {
 
     if [ "$run_tests" = "yes" ]; then
         local test_out
-        test_out="$("$AIONC" test "$pkg_dir")"
+        if [ "${#dep_flags[@]}" -gt 0 ]; then
+            test_out="$("$AIONC" test "${dep_flags[@]}" "$pkg_dir")"
+        else
+            test_out="$("$AIONC" test "$pkg_dir")"
+        fi
         echo "  test:  $test_out"
         if [[ "$test_out" != *"0 leaks"* ]]; then
             echo "FAIL: $pkg_dir reported memory leaks!" >&2
@@ -308,7 +312,7 @@ verify_shell_pkg() {
         exit 1
     fi
     local test_out
-    test_out="$("$AIONC" test "$pkg_dir")"
+    test_out="$("$AIONC" test "${dep_flags[@]}" "$pkg_dir")"
     echo "  test:  $test_out"
     if [[ "$test_out" != *"0 leaks"* ]]; then
         echo "FAIL: $pkg_dir reported memory leaks!" >&2

@@ -819,8 +819,16 @@ func f32_to_str(x f64) str {
 }
 
 func val_format(m Ref[GnoMachine], v Ref[GnoVal]) str {
+    var seen Map[i64, i64] = make(Map[i64, i64])
+    return val_format_rec(m, v, mut seen, 0)
+}
+
+func val_format_rec(m Ref[GnoMachine], v Ref[GnoVal], mut seen Map[i64, i64], depth i64) str {
     if is_nil(v) || v.kind == 0 {
         return "<nil>"
+    }
+    if depth >= 32 {
+        return "<...>"
     }
     switch v.kind {
     case 1:
@@ -854,7 +862,7 @@ func val_format(m Ref[GnoMachine], v Ref[GnoVal]) str {
             if i > 0 {
                 s = s + " "
             }
-            s = s + val_format(m, heap_get(m, v.elems[i]))
+            s = s + val_format_rec(m, heap_get(m, v.elems[i]), mut seen, depth + 1)
             i++
         }
         return s + "]"
@@ -871,7 +879,7 @@ func val_format(m Ref[GnoMachine], v Ref[GnoVal]) str {
             }
             idx := v.offset + i
             if idx >= 0 && idx < len(arr.elems) {
-                s = s + val_format(m, heap_get(m, arr.elems[idx]))
+                s = s + val_format_rec(m, heap_get(m, arr.elems[idx]), mut seen, depth + 1)
             }
             i++
         }
@@ -908,7 +916,7 @@ func val_format(m Ref[GnoMachine], v Ref[GnoVal]) str {
                 s = s + " "
             }
             fc := map_get(v.field_cells, v.field_names[i])
-            s = s + val_format(m, heap_get(m, fc))
+            s = s + val_format_rec(m, heap_get(m, fc), mut seen, depth + 1)
             i++
         }
         return s + "}"
@@ -916,7 +924,13 @@ func val_format(m Ref[GnoMachine], v Ref[GnoVal]) str {
         if v.target_cell < 0 {
             return "<nil>"
         }
-        return "&" + val_format(m, heap_get(m, v.target_cell))
+        if map_has(seen, v.target_cell) == 1 && map_get(seen, v.target_cell) == 1 {
+            return "&0x" + i64_to_str(v.target_cell)
+        }
+        map_set(mut seen, v.target_cell, 1)
+        inner := val_format_rec(m, heap_get(m, v.target_cell), mut seen, depth + 1)
+        map_set(mut seen, v.target_cell, 0)
+        return "&" + inner
     case 8:
         var items_nil []i64 = make([]i64, 0)
         var items_k []str = make([]str, 0)
@@ -929,7 +943,7 @@ func val_format(m Ref[GnoMachine], v Ref[GnoVal]) str {
                 var is_nk i64 = 0
                 if map_has(v.map_key_cells, k) == 1 {
                     kv := heap_get(m, map_get(v.map_key_cells, k))
-                    ks_disp = val_format(m, kv)
+                    ks_disp = val_format_rec(m, kv, mut seen, depth + 1)
                     if is_nil(kv) || kv.kind == 0 {
                         is_nk = 1
                     }
@@ -938,7 +952,7 @@ func val_format(m Ref[GnoMachine], v Ref[GnoVal]) str {
                 }
                 push(mut items_nil, is_nk)
                 push(mut items_k, ks_disp)
-                push(mut items_d, ks_disp + ":" + val_format(m, heap_get(m, map_get(v.map_entries, k))))
+                push(mut items_d, ks_disp + ":" + val_format_rec(m, heap_get(m, map_get(v.map_entries, k)), mut seen, depth + 1))
             }
             i++
         }
@@ -1096,10 +1110,22 @@ func val_has_nan(m Ref[GnoMachine], v Ref[GnoVal], depth i64) i64 {
 }
 
 func val_format_plus(m Ref[GnoMachine], v Ref[GnoVal]) str {
+    var seen Map[i64, i64] = make(Map[i64, i64])
+    return val_format_plus_rec(m, v, mut seen, 0)
+}
+
+func val_format_plus_rec(m Ref[GnoMachine], v Ref[GnoVal], mut seen Map[i64, i64], depth i64) str {
     if is_nil(v) || v.kind == 0 { return "<nil>" }
+    if depth >= 32 { return "<...>" }
     if v.kind == 7 {
         if v.target_cell < 0 { return "<nil>" }
-        return "&" + val_format_plus(m, heap_get(m, v.target_cell))
+        if map_has(seen, v.target_cell) == 1 && map_get(seen, v.target_cell) == 1 {
+            return "&0x" + i64_to_str(v.target_cell)
+        }
+        map_set(mut seen, v.target_cell, 1)
+        inner := val_format_plus_rec(m, heap_get(m, v.target_cell), mut seen, depth + 1)
+        map_set(mut seen, v.target_cell, 0)
+        return "&" + inner
     }
     if v.kind == 6 && v.type_name != "time.Time" {
         var s str = "{"
@@ -1108,12 +1134,12 @@ func val_format_plus(m Ref[GnoMachine], v Ref[GnoVal]) str {
             if i > 0 { s = s + " " }
             fnm := v.field_names[i]
             fc := map_get(v.field_cells, fnm)
-            s = s + fnm + ":" + val_format_plus(m, heap_get(m, fc))
+            s = s + fnm + ":" + val_format_plus_rec(m, heap_get(m, fc), mut seen, depth + 1)
             i++
         }
         return s + "}"
     }
-    return val_format(m, v)
+    return val_format_rec(m, v, mut seen, depth)
 }
 
 func val_map_key(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {

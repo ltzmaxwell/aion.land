@@ -122,6 +122,14 @@ func parse_type(mut p Ref[Parser]) Ref[GnoType] {
     var ty Ref[GnoType] = nil
     t := p_cur(p)
 
+    if t.kind == 10 {
+        // Parenthesized type: (T) e.g. `case (interface{ String() string }):`
+        p_advance(mut p)
+        inner := parse_type(mut p)
+        p_expect(mut p, 11, ")")
+        return inner
+    }
+
     if t.kind == 22 {
         // *T
         p_advance(mut p)
