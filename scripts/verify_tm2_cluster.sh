@@ -294,16 +294,22 @@ echo "  val0 /health:   $(curl -sf http://127.0.0.1:27666/health)"
 echo "  val0 /net_info: $(curl -sf http://127.0.0.1:27666/net_info)"
 echo "  val0 /status:   $(curl -sf http://127.0.0.1:27666/status)"
 
+tx_commit_height() {
+    echo "$1" | tail -n 1 | python3 -c 'import sys,json; print(int(json.load(sys.stdin)["result"]["height"]))' 2>/dev/null || echo 0
+}
+
 echo "========================================================================="
 echo " [3/7] Submitting Real Ed25519 Signed Bank MsgSend Txs via HTTP JSON-RPC"
 echo "========================================================================="
-TX1_RESP="$("$TM2D" tx-send --rpc-host 127.0.0.1 --rpc-port 27666 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 0 --to "$BOB_ADDR" --amount 250000ugnot --fee 1000ugnot --memo "live-tx1" --mode commit)"
+TX1_RESP="$("$TM2D" tx-send --rpc-host 127.0.0.1 --rpc-port 27666 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 0 --to "$BOB_ADDR" --amount 250000ugnot --fee 1000ugnot --memo "live-tx1" --mode commit 2>&1)" || { echo "FAIL: TX1 command failed: $TX1_RESP" >&2; exit 1; }
 echo "  TX1 commit resp: $(echo "$TX1_RESP" | tail -n 1)"
 echo "$TX1_RESP" | grep -q '"code":0' || { echo "FAIL: TX1 did not commit with code 0" >&2; exit 1; }
+wait_height 27667 "$(tx_commit_height "$TX1_RESP")"
 
-TX2_RESP="$("$TM2D" tx-send --rpc-host 127.0.0.1 --rpc-port 27667 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 1 --to "$BOB_ADDR" --amount 100000ugnot --fee 1000ugnot --memo "live-tx2" --mode commit)"
+TX2_RESP="$("$TM2D" tx-send --rpc-host 127.0.0.1 --rpc-port 27667 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 1 --to "$BOB_ADDR" --amount 100000ugnot --fee 1000ugnot --memo "live-tx2" --mode commit 2>&1)" || { echo "FAIL: TX2 command failed: $TX2_RESP" >&2; exit 1; }
 echo "  TX2 commit resp: $(echo "$TX2_RESP" | tail -n 1)"
 echo "$TX2_RESP" | grep -q '"code":0' || { echo "FAIL: TX2 did not commit with code 0" >&2; exit 1; }
+wait_height 27666 "$(tx_commit_height "$TX2_RESP")"
 
 # Query Alice & Bob accounts via live HTTP abci_query with verified IAVL+ Merkle proofs!
 QA_RESP="$(curl -sf "http://127.0.0.1:27666/abci_query?path=auth&data=$ALICE_KEY_HEX")"
@@ -331,17 +337,20 @@ func Get() int {
 }
 EOF
 
-TX3_RESP="$("$TM2D" tx-addpkg --rpc-host 127.0.0.1 --rpc-port 27666 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 2 --pkg-path gno.land/r/demo/counter --src-file "$CLUSTER_DIR/counter.gno" --fee 1000ugnot --mode commit)"
+TX3_RESP="$("$TM2D" tx-addpkg --rpc-host 127.0.0.1 --rpc-port 27666 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 2 --pkg-path gno.land/r/demo/counter --src-file "$CLUSTER_DIR/counter.gno" --fee 1000ugnot --mode commit 2>&1)" || { echo "FAIL: TX3 command failed: $TX3_RESP" >&2; exit 1; }
 echo "  TX3 MsgAddPackage resp: $(echo "$TX3_RESP" | tail -n 1)"
 echo "$TX3_RESP" | grep -q '"code":0' || { echo "FAIL: MsgAddPackage failed" >&2; exit 1; }
+wait_height 27667 "$(tx_commit_height "$TX3_RESP")"
 
-TX4_RESP="$("$TM2D" tx-call --rpc-host 127.0.0.1 --rpc-port 27667 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 3 --pkg-path gno.land/r/demo/counter --func Inc --args 7 --fee 1000ugnot --mode commit)"
+TX4_RESP="$("$TM2D" tx-call --rpc-host 127.0.0.1 --rpc-port 27667 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 3 --pkg-path gno.land/r/demo/counter --func Inc --args 7 --fee 1000ugnot --mode commit 2>&1)" || { echo "FAIL: TX4 command failed: $TX4_RESP" >&2; exit 1; }
 echo "  TX4 MsgCall Inc(7) resp: $(echo "$TX4_RESP" | tail -n 1)"
 echo "$TX4_RESP" | grep -q '"code":0' || { echo "FAIL: MsgCall Inc(7) failed" >&2; exit 1; }
+wait_height 27668 "$(tx_commit_height "$TX4_RESP")"
 
-TX5_RESP="$("$TM2D" tx-call --rpc-host 127.0.0.1 --rpc-port 27668 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 4 --pkg-path gno.land/r/demo/counter --func Inc --args 35 --fee 1000ugnot --mode commit)"
+TX5_RESP="$("$TM2D" tx-call --rpc-host 127.0.0.1 --rpc-port 27668 --chain-id gnoland-live --from-seed "$ALICE_SEED" --acc-num 0 --seq 4 --pkg-path gno.land/r/demo/counter --func Inc --args 35 --fee 1000ugnot --mode commit 2>&1)" || { echo "FAIL: TX5 command failed: $TX5_RESP" >&2; exit 1; }
 echo "  TX5 MsgCall Inc(35) resp: $(echo "$TX5_RESP" | tail -n 1)"
 echo "$TX5_RESP" | grep -q '"code":0' || { echo "FAIL: MsgCall Inc(35) failed" >&2; exit 1; }
+wait_height 27666 "$(tx_commit_height "$TX5_RESP")"
 
 QEVAL_HEX="$(python3 -c 'print(b"gno.land/r/demo/counter|Get".hex())')"
 VMROOT_HEX="$(python3 -c 'print(b"vm/root/gno.land/r/demo/counter".hex())')"
