@@ -27,7 +27,7 @@ func last_slash(s str) i64 {
 
 func is_stdlib_import(ip str) i64 {
     switch ip {
-    case "fmt", "strings", "strconv", "errors", "sort", "math", "bytes", "bufio", "time", "io", "unicode", "testing", "runtime", "ufmt", "gno.land/p/nt/ufmt", "gno.land/p/nt/ufmt/v0", "chain", "chain/runtime", "chain/runtime/unsafe", "chain/banker":
+    case "fmt", "strings", "strconv", "errors", "sort", "math", "bytes", "bufio", "time", "io", "unicode", "testing", "runtime", "ufmt", "gno.land/p/nt/ufmt", "gno.land/p/nt/ufmt/v0", "chain", "chain/runtime", "chain/runtime/unsafe", "chain/banker", "crypto/keccak256", "crypto/modexp", "encoding/json", "encoding/hex":
         return 1
     default:
         return 0

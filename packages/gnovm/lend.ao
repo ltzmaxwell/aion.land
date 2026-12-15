@@ -953,7 +953,7 @@ func helper_get_or_new(mut ctx Ref[HelperCtx], vid i64, blk_id i64) Ref[HelperUs
 
 func is_stdlib_alias(name str) i64 {
     switch name {
-    case "fmt", "strings", "strconv", "errors", "sort", "math", "bytes", "bufio", "io", "unicode", "time", "overflow", "utf8", "hex", "binary", "base64", "sha256", "bech32", "url", "regexp", "params", "markdown", "html", "json", "path":
+    case "fmt", "strings", "strconv", "errors", "sort", "math", "bytes", "bufio", "io", "unicode", "time", "overflow", "utf8", "hex", "binary", "base64", "sha256", "keccak256", "modexp", "bech32", "url", "regexp", "params", "markdown", "html", "json", "path":
         return 1
     default:
         return 0

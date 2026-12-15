@@ -312,8 +312,8 @@ func encode_vote_amino(v Vote) []u8 {
         amino.encode_byte_slice(mut buf, bid_bz)
     }
     var ts_bz []u8 = make([]u8, 0)
-    if v.timestamp_sec != 0 {
-        _ = amino.encode_time_value(mut ts_bz, v.timestamp_sec, 0)
+    if v.timestamp_sec != 0 || v.timestamp_nsec != 0 {
+        _ = amino.encode_time_value(mut ts_bz, v.timestamp_sec, v.timestamp_nsec)
     }
     if len(ts_bz) > 0 {
         _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
@@ -370,6 +370,7 @@ func decode_vote_amino(buf []u8) (Vote, str) {
             ts, te := amino.decode_time_value(bs)
             if te != "" { return empty, te }
             v.timestamp_sec = ts.seconds
+            v.timestamp_nsec = ts.nanos
             off = off + n
         } else if fn == 6 && tp == amino.TYP3_BYTE_LENGTH {
             s, n, e := amino.decode_string_at(buf, off)
@@ -419,8 +420,8 @@ func encode_proposal_amino(p Proposal) []u8 {
         amino.encode_byte_slice(mut buf, bid_bz)
     }
     var ts_bz []u8 = make([]u8, 0)
-    if p.timestamp_sec != 0 {
-        _ = amino.encode_time_value(mut ts_bz, p.timestamp_sec, 0)
+    if p.timestamp_sec != 0 || p.timestamp_nsec != 0 {
+        _ = amino.encode_time_value(mut ts_bz, p.timestamp_sec, p.timestamp_nsec)
     }
     if len(ts_bz) > 0 {
         _ = amino.encode_field_key(mut buf, 6, amino.TYP3_BYTE_LENGTH)
@@ -436,7 +437,7 @@ func encode_proposal_amino(p Proposal) []u8 {
 func decode_proposal_amino(buf []u8) (Proposal, str) {
     empty := Proposal{
         height: 0, round: 0, pol_round: 0,
-        block_id: zero_block_id(), timestamp_sec: 0, signature: make([]u8, 0),
+        block_id: zero_block_id(), timestamp_sec: 0, timestamp_nsec: 0, signature: make([]u8, 0),
     }
     var p Proposal = empty
     var off i64 = 0
@@ -476,6 +477,7 @@ func decode_proposal_amino(buf []u8) (Proposal, str) {
             ts, te := amino.decode_time_value(bs)
             if te != "" { return empty, te }
             p.timestamp_sec = ts.seconds
+            p.timestamp_nsec = ts.nanos
             off = off + n
         } else if fn == 7 && tp == amino.TYP3_BYTE_LENGTH {
             bs, n, e := amino.decode_byte_slice_at(buf, off)
@@ -504,8 +506,8 @@ func encode_header_amino(h Header) []u8 {
         amino.encode_varint(mut buf, h.height)
     }
     var ts_bz []u8 = make([]u8, 0)
-    if h.time_sec != 0 {
-        _ = amino.encode_time_value(mut ts_bz, h.time_sec, 0)
+    if h.time_sec != 0 || h.time_nsec != 0 {
+        _ = amino.encode_time_value(mut ts_bz, h.time_sec, h.time_nsec)
     }
     if len(ts_bz) > 0 {
         _ = amino.encode_field_key(mut buf, 4, amino.TYP3_BYTE_LENGTH)
@@ -565,7 +567,7 @@ func encode_header_amino(h Header) []u8 {
 
 func empty_header() Header {
     return Header{
-        version: "", chain_id: "", height: 0, time_sec: 0, num_txs: 0, total_txs: 0,
+        version: "", chain_id: "", height: 0, time_sec: 0, time_nsec: 0, num_txs: 0, total_txs: 0,
         app_version: "", last_block_id: zero_block_id(), last_commit_hash: make([]u8, 0),
         data_hash: make([]u8, 0), validators_hash: make([]u8, 0),
         next_validators_hash: make([]u8, 0), consensus_hash: make([]u8, 0),
@@ -603,6 +605,7 @@ func decode_header_amino(buf []u8) (Header, str) {
             ts, te := amino.decode_time_value(bs)
             if te != "" { return empty, te }
             h.time_sec = ts.seconds
+            h.time_nsec = ts.nanos
             off = off + n
         } else if fn == 5 && tp == amino.TYP3_VARINT {
             v, n, e := amino.decode_varint_at(buf, off)
@@ -858,7 +861,7 @@ func encode_proposal_msg_any(p Proposal) []u8 {
 func decode_proposal_msg_value(val []u8) (Proposal, str) {
     empty := Proposal{
         height: 0, round: 0, pol_round: 0,
-        block_id: zero_block_id(), timestamp_sec: 0, signature: make([]u8, 0),
+        block_id: zero_block_id(), timestamp_sec: 0, timestamp_nsec: 0, signature: make([]u8, 0),
     }
     var off i64 = 0
     for off < len(val) {
@@ -881,7 +884,7 @@ func decode_proposal_msg_value(val []u8) (Proposal, str) {
 func decode_proposal_msg_any(buf []u8) (Proposal, str) {
     empty := Proposal{
         height: 0, round: 0, pol_round: 0,
-        block_id: zero_block_id(), timestamp_sec: 0, signature: make([]u8, 0),
+        block_id: zero_block_id(), timestamp_sec: 0, timestamp_nsec: 0, signature: make([]u8, 0),
     }
     env, err := amino.unmarshal_any(buf, 0)
     if err != "" { return empty, err }
@@ -1138,4 +1141,162 @@ func decode_vote_set_bits_any(buf []u8) (i64, i64, i64, BlockID, Ref[BitArray], 
         }
     }
     return height, round, vtype, bid, votes, ""
+}
+
+// NewRoundStepMessage (`/tm.NewRoundStepMessage`) decoder
+func decode_new_round_step_value(val []u8) (i64, i64, i64, i64, i64, str) {
+    var height i64 = 0
+    var round i64 = 0
+    var step i64 = 0
+    var secs i64 = 0
+    var lcr i64 = 0
+    var off i64 = 0
+    for off < len(val) {
+        fn, tp, hl, err := amino.decode_field_key_at(val, off)
+        if err != "" { return 0, 0, 0, 0, 0, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, 0, e }
+            height = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, 0, e }
+            round = v
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_VARINT {
+            u, n, e := amino.decode_uvarint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, 0, e }
+            step = i64(u)
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, 0, e }
+            secs = v
+            off = off + n
+        } else if fn == 5 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, 0, e }
+            lcr = v
+            off = off + n
+        } else {
+            return 0, 0, 0, 0, 0, "unexpected field in NewRoundStepMessage"
+        }
+    }
+    return height, round, step, secs, lcr, ""
+}
+
+// HasVoteMessage (`/tm.HasVoteMessage`) decoder
+func decode_has_vote_value(val []u8) (i64, i64, i64, i64, str) {
+    var height i64 = 0
+    var round i64 = 0
+    var vtype i64 = 0
+    var idx i64 = 0
+    var off i64 = 0
+    for off < len(val) {
+        fn, tp, hl, err := amino.decode_field_key_at(val, off)
+        if err != "" { return 0, 0, 0, 0, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, e }
+            height = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, e }
+            round = v
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_VARINT {
+            u, n, e := amino.decode_uvarint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, e }
+            vtype = i64(u)
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, 0, 0, e }
+            idx = v
+            off = off + n
+        } else {
+            return 0, 0, 0, 0, "unexpected field in HasVoteMessage"
+        }
+    }
+    return height, round, vtype, idx, ""
+}
+
+// NewValidBlockMessage (`/tm.NewValidBlockMessage`) encoder & decoder
+func encode_new_valid_block_any(height i64, round i64, psh PartSetHeader, parts Ref[BitArray], is_commit bool) []u8 {
+    var val []u8 = make([]u8, 0)
+    if height != 0 {
+        _ = amino.encode_field_key(mut val, 1, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, height)
+    }
+    if round != 0 {
+        _ = amino.encode_field_key(mut val, 2, amino.TYP3_VARINT)
+        amino.encode_varint(mut val, round)
+    }
+    psh_bz := encode_part_set_header_amino(psh)
+    if len(psh_bz) > 0 {
+        _ = amino.encode_field_key(mut val, 3, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut val, psh_bz)
+    }
+    ba_bz := encode_bit_array_amino(parts)
+    if len(ba_bz) > 0 {
+        _ = amino.encode_field_key(mut val, 4, amino.TYP3_BYTE_LENGTH)
+        amino.encode_byte_slice(mut val, ba_bz)
+    }
+    if is_commit {
+        _ = amino.encode_field_key(mut val, 5, amino.TYP3_VARINT)
+        amino.encode_uvarint(mut val, 1)
+    }
+    return amino.marshal_any(TYPE_URL_NEW_VALID_BLOCK, val)
+}
+
+func decode_new_valid_block_value(val []u8) (i64, i64, PartSetHeader, Ref[BitArray], bool, str) {
+    empty_psh := PartSetHeader{total: 0, hash: make([]u8, 0)}
+    var height i64 = 0
+    var round i64 = 0
+    var psh PartSetHeader = empty_psh
+    var parts Ref[BitArray] = nil
+    var is_commit bool = false
+    var off i64 = 0
+    for off < len(val) {
+        fn, tp, hl, err := amino.decode_field_key_at(val, off)
+        if err != "" { return 0, 0, empty_psh, nil, false, err }
+        off = off + hl
+        if fn == 1 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, empty_psh, nil, false, e }
+            height = v
+            off = off + n
+        } else if fn == 2 && tp == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(val, off)
+            if e != "" { return 0, 0, empty_psh, nil, false, e }
+            round = v
+            off = off + n
+        } else if fn == 3 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(val, off)
+            if e != "" { return 0, 0, empty_psh, nil, false, e }
+            ph, pe := decode_part_set_header_amino(bs)
+            if pe != "" { return 0, 0, empty_psh, nil, false, pe }
+            psh = ph
+            off = off + n
+        } else if fn == 4 && tp == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(val, off)
+            if e != "" { return 0, 0, empty_psh, nil, false, e }
+            ba, bae := decode_bit_array_amino(bs)
+            if bae != "" { return 0, 0, empty_psh, nil, false, bae }
+            parts = ba
+            off = off + n
+        } else if fn == 5 && tp == amino.TYP3_VARINT {
+            u, n, e := amino.decode_uvarint_at(val, off)
+            if e != "" { return 0, 0, empty_psh, nil, false, e }
+            is_commit = u != 0
+            off = off + n
+        } else {
+            return 0, 0, empty_psh, nil, false, "unexpected field in NewValidBlockMessage"
+        }
+    }
+    return height, round, psh, parts, is_commit, ""
 }

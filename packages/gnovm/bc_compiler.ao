@@ -300,6 +300,14 @@ func bcc_is_stdlib_pkg_alias(c Ref[BcFnCompiler], alias str) i64 {
        alias == "bufio" || alias == "io" || alias == "unicode" || alias == "time" {
         return 1
     }
+    if alias == "keccak256" || alias == "modexp" || alias == "json" || alias == "hex" {
+        if !is_nil(c.pkg) && map_has(c.pkg.imports, alias) == 1 {
+            ipath := map_get(c.pkg.imports, alias)
+            if ipath == "crypto/keccak256" || ipath == "crypto/modexp" || ipath == "encoding/json" || ipath == "encoding/hex" {
+                return 1
+            }
+        }
+    }
     return 0
 }
 

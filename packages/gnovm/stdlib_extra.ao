@@ -931,9 +931,63 @@ func eval_stdlib_extra_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, a
             return val_str(""), 1
         }
     }
+    if pkg_alias == "keccak256" {
+        if fn_name == "Sum256" && len(args) >= 1 {
+            bs := stdlib_val_to_bytes(m, args[0])
+            dig := stdlib_keccak256(bs)
+            var arr_o Ref[GnoVal] = make_val(4, "[32]uint8")
+            var k i64 = 0
+            for k < 32 {
+                push(mut arr_o.elems, heap_alloc(mut m, val_int(i64(dig[k]), "uint8")))
+                k++
+            }
+            return arr_o, 1
+        }
+    }
+    if pkg_alias == "modexp" {
+        if fn_name == "ModExp" && len(args) >= 3 {
+            b_bs := stdlib_val_to_bytes(m, args[0])
+            e_bs := stdlib_val_to_bytes(m, args[1])
+            m_bs := stdlib_val_to_bytes(m, args[2])
+            if len(b_bs) > 1024 || len(e_bs) > 1024 || len(m_bs) > 1024 {
+                return val_nil(), 1
+            }
+            out_bs := stdlib_modexp(b_bs, e_bs, m_bs)
+            var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            var k i64 = 0
+            for k < len(out_bs) {
+                push(mut arr.elems, heap_alloc(mut m, val_int(i64(out_bs[k]), "uint8")))
+                k++
+            }
+            var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.arr_cell = heap_alloc(mut m, arr)
+            sl.offset = 0
+            sl.length = len(arr.elems)
+            sl.capacity = len(arr.elems)
+            return sl, 1
+        }
+    }
     if pkg_alias == "json" {
         if fn_name == "Marshal" && len(args) >= 1 {
             js := stdlib_json_marshal(m, args[0], 0)
+            var arr Ref[GnoVal] = make_val(4, "[]uint8")
+            var j i64 = 0
+            for j < len(js) {
+                push(mut arr.elems, heap_alloc(mut m, val_int(str_byte(js, j), "uint8")))
+                j++
+            }
+            var sl Ref[GnoVal] = make_val(5, "[]uint8")
+            sl.arr_cell = heap_alloc(mut m, arr)
+            sl.offset = 0
+            sl.length = len(arr.elems)
+            sl.capacity = len(arr.elems)
+            var mv Ref[GnoVal] = make_val(10, "multi")
+            push(mut mv.elems, heap_alloc(mut m, sl))
+            push(mut mv.elems, heap_alloc(mut m, val_nil()))
+            return mv, 1
+        }
+        if fn_name == "MarshalIndent" && len(args) >= 3 {
+            js := stdlib_json_marshal_indent(m, args[0], 0, args[1].sval, args[2].sval)
             var arr Ref[GnoVal] = make_val(4, "[]uint8")
             var j i64 = 0
             for j < len(js) {
@@ -1110,10 +1164,17 @@ func stdlib_json_marshal(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
         for i < len(v.field_names) {
             fnm := v.field_names[i]
             if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
-                if first == 0 { out = out + "," }
-                first = 0
-                cid := map_get(v.field_cells, fnm)
-                out = out + "\"" + stdlib_json_escape_str(fnm) + "\":" + stdlib_json_marshal(m, heap_get(m, cid), depth + 1)
+                raw_tag := stdlib_lookup_struct_field_tag(m, v.type_name, fnm)
+                jname, omitempty, skip := stdlib_parse_json_tag(raw_tag, fnm)
+                if skip == 0 {
+                    cid := map_get(v.field_cells, fnm)
+                    fval := heap_get(m, cid)
+                    if omitempty == 0 || stdlib_json_val_is_empty(m, fval) == 0 {
+                        if first == 0 { out = out + "," }
+                        first = 0
+                        out = out + "\"" + stdlib_json_escape_str(jname) + "\":" + stdlib_json_marshal(m, fval, depth + 1)
+                    }
+                }
             }
             i++
         }
@@ -1262,15 +1323,37 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, dst Ref[Gno
             var fdst Ref[GnoVal] = val_nil()
             var target_fn str = ""
             if use_struct == 1 {
+                // Pass 1: exact match against `json:"name"` struct tag (skipping `json:"-"`)
                 var fi i64 = 0
                 for fi < len(obj.field_names) {
                     fnm := obj.field_names[fi]
-                    if fnm == k || stdlib_ascii_lower(fnm) == stdlib_ascii_lower(k) {
-                        target_fn = fnm
-                        fdst = heap_get(m, map_get(obj.field_cells, fnm))
-                        break
+                    if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
+                        raw_tag := stdlib_lookup_struct_field_tag(m, obj.type_name, fnm)
+                        jname, _, skip := stdlib_parse_json_tag(raw_tag, fnm)
+                        if skip == 0 && jname == k {
+                            target_fn = fnm
+                            fdst = heap_get(m, map_get(obj.field_cells, fnm))
+                            break
+                        }
                     }
                     fi++
+                }
+                // Pass 2: case-insensitive fallback matching Go encoding/json rules
+                if len(target_fn) == 0 {
+                    fi = 0
+                    for fi < len(obj.field_names) {
+                        fnm := obj.field_names[fi]
+                        if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
+                            raw_tag := stdlib_lookup_struct_field_tag(m, obj.type_name, fnm)
+                            jname, _, skip := stdlib_parse_json_tag(raw_tag, fnm)
+                            if skip == 0 && (stdlib_ascii_lower(jname) == stdlib_ascii_lower(k) || stdlib_ascii_lower(fnm) == stdlib_ascii_lower(k)) {
+                                target_fn = fnm
+                                fdst = heap_get(m, map_get(obj.field_cells, fnm))
+                                break
+                            }
+                        }
+                        fi++
+                    }
                 }
             }
             v, np2, e2 := stdlib_json_parse_val(mut m, s, i + 1, fdst)
@@ -2157,4 +2240,458 @@ func eval_time_method(tv Ref[GnoVal], tmn str, args []Ref[GnoVal]) Ref[GnoVal] {
     if tmn == "Minute" { return val_int(mm, "int") }
     if tmn == "Second" { return val_int(ss, "int") }
     return val_str(gno_format_time_layout(tv.ival, "2006-01-02T15:04:05Z"))
+}
+
+// =========================================================================
+// 7. Milestone D Natives: crypto/keccak256, crypto/modexp, encoding/json Tags
+// =========================================================================
+
+func stdlib_val_to_bytes(m Ref[GnoMachine], v Ref[GnoVal]) []u8 {
+    var bs []u8 = make([]u8, 0)
+    if is_nil(v) { return bs }
+    if v.kind == 5 && v.arr_cell >= 0 {
+        arr := heap_get(m, v.arr_cell)
+        var k i64 = 0
+        for k < v.length {
+            push(mut bs, u8(heap_get(m, arr.elems[v.offset + k]).ival & 255))
+            k++
+        }
+        return bs
+    }
+    if v.kind == 4 {
+        var k i64 = 0
+        for k < len(v.elems) {
+            push(mut bs, u8(heap_get(m, v.elems[k]).ival & 255))
+            k++
+        }
+        return bs
+    }
+    if v.kind == 3 {
+        return str_to_bytes(v.sval)
+    }
+    return bs
+}
+
+// Pure-Aion Legacy Keccak-256 (Keccak-f[1600], 24 rounds, rate=136B, domain byte 0x01).
+// Matches Ethereum / gnolang/gno/gnovm/stdlibs/crypto/keccak256 byte-for-byte!
+func stdlib_keccak_rotl64(x u64, n i64) u64 {
+    if n <= 0 || n >= 64 { return x }
+    un := u64(n)
+    return (x << un) | (x >> (u64(64) - un))
+}
+
+func stdlib_keccak_rc(r i64) u64 {
+    hi := u64(1) << 63
+    if r == 0 { return u64(1) }
+    if r == 1 { return u64(32898) }
+    if r == 2 { return hi | u64(32906) }
+    if r == 3 { return hi | u64(2147516416) }
+    if r == 4 { return u64(32907) }
+    if r == 5 { return u64(2147483649) }
+    if r == 6 { return hi | u64(2147516545) }
+    if r == 7 { return hi | u64(32777) }
+    if r == 8 { return u64(138) }
+    if r == 9 { return u64(136) }
+    if r == 10 { return u64(2147516425) }
+    if r == 11 { return u64(2147483658) }
+    if r == 12 { return u64(2147516555) }
+    if r == 13 { return hi | u64(139) }
+    if r == 14 { return hi | u64(32905) }
+    if r == 15 { return hi | u64(32771) }
+    if r == 16 { return hi | u64(32770) }
+    if r == 17 { return hi | u64(128) }
+    if r == 18 { return u64(32778) }
+    if r == 19 { return hi | u64(2147483658) }
+    if r == 20 { return hi | u64(2147516545) }
+    if r == 21 { return hi | u64(32896) }
+    if r == 22 { return u64(2147483649) }
+    return hi | u64(2147516424)
+}
+
+func stdlib_keccak_f1600(mut st []u64) {
+    var c []u64 = make([]u64, 5)
+    var b []u64 = make([]u64, 5)
+    var rnd i64 = 0
+    for rnd < 24 {
+        // Theta
+        var x i64 = 0
+        for x < 5 {
+            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20]
+            x++
+        }
+        x = 0
+        for x < 5 {
+            d := c[(x + 4) % 5] ^ stdlib_keccak_rotl64(c[(x + 1) % 5], 1)
+            var y i64 = 0
+            for y < 25 {
+                st[x + y] = st[x + y] ^ d
+                y = y + 5
+            }
+            x++
+        }
+        // Rho + Pi
+        var cur u64 = st[1]
+        var px i64 = 1
+        var py i64 = 0
+        var t i64 = 0
+        for t < 24 {
+            nx := py
+            ny := (2 * px + 3 * py) % 5
+            idx := nx + 5 * ny
+            tmp := st[idx]
+            rot := ((t + 1) * (t + 2) / 2) % 64
+            st[idx] = stdlib_keccak_rotl64(cur, rot)
+            cur = tmp
+            px = nx
+            py = ny
+            t++
+        }
+        // Chi
+        var yoff i64 = 0
+        for yoff < 25 {
+            x = 0
+            for x < 5 {
+                b[x] = st[yoff + x]
+                x++
+            }
+            x = 0
+            all_ones := (u64(4294967295) << 32) | u64(4294967295)
+            for x < 5 {
+                not_next := all_ones ^ b[(x + 1) % 5]
+                st[yoff + x] = b[x] ^ (not_next & b[(x + 2) % 5])
+                x++
+            }
+            yoff = yoff + 5
+        }
+        // Iota
+        st[0] = st[0] ^ stdlib_keccak_rc(rnd)
+        rnd++
+    }
+}
+
+func stdlib_keccak256(data []u8) []u8 {
+    var st []u64 = make([]u64, 25)
+    var rate i64 = 136
+    var off i64 = 0
+    for off + rate <= len(data) {
+        var i i64 = 0
+        for i < 17 {
+            base := off + i * 8
+            var lane u64 = u64(data[base]) |
+                (u64(data[base + 1]) << 8) |
+                (u64(data[base + 2]) << 16) |
+                (u64(data[base + 3]) << 24) |
+                (u64(data[base + 4]) << 32) |
+                (u64(data[base + 5]) << 40) |
+                (u64(data[base + 6]) << 48) |
+                (u64(data[base + 7]) << 56)
+            st[i] = st[i] ^ lane
+            i++
+        }
+        stdlib_keccak_f1600(mut st)
+        off = off + rate
+    }
+    var blk []u8 = make([]u8, 136)
+    rem := len(data) - off
+    var j i64 = 0
+    for j < rem {
+        blk[j] = data[off + j]
+        j++
+    }
+    // Legacy Keccak-256 domain separator 0x01 (distinct from NIST SHA3 0x06!)
+    blk[rem] = u8(i64(blk[rem]) ^ 1)
+    blk[135] = u8(i64(blk[135]) ^ 128)
+    var i i64 = 0
+    for i < 17 {
+        base := i * 8
+        var lane u64 = u64(blk[base]) |
+            (u64(blk[base + 1]) << 8) |
+            (u64(blk[base + 2]) << 16) |
+            (u64(blk[base + 3]) << 24) |
+            (u64(blk[base + 4]) << 32) |
+            (u64(blk[base + 5]) << 40) |
+            (u64(blk[base + 6]) << 48) |
+            (u64(blk[base + 7]) << 56)
+        st[i] = st[i] ^ lane
+        i++
+    }
+    stdlib_keccak_f1600(mut st)
+    var out []u8 = make([]u8, 32)
+    i = 0
+    for i < 4 {
+        lane := st[i]
+        out[i * 8] = u8(lane & u64(255))
+        out[i * 8 + 1] = u8((lane >> 8) & u64(255))
+        out[i * 8 + 2] = u8((lane >> 16) & u64(255))
+        out[i * 8 + 3] = u8((lane >> 24) & u64(255))
+        out[i * 8 + 4] = u8((lane >> 32) & u64(255))
+        out[i * 8 + 5] = u8((lane >> 40) & u64(255))
+        out[i * 8 + 6] = u8((lane >> 48) & u64(255))
+        out[i * 8 + 7] = u8((lane >> 56) & u64(255))
+        i++
+    }
+    return out
+}
+
+// Pure-Aion EIP-198 / EIP-7823 Modular Exponentiation using const_arith.ao's verified GnoBigInt.
+func stdlib_be_bytes_to_bi(bs []u8) Ref[GnoBigInt] {
+    var acc Ref[GnoBigInt] = bi_zero()
+    var i i64 = 0
+    for i < len(bs) {
+        acc = bi_mul_small(acc, 256)
+        b := i64(bs[i])
+        if b != 0 {
+            acc = bi_add(acc, bi_from_i64(b))
+        }
+        i++
+    }
+    return acc
+}
+
+func stdlib_bi_to_be_bytes_padded(a Ref[GnoBigInt], width i64) []u8 {
+    var out []u8 = make([]u8, width)
+    var cur Ref[GnoBigInt] = bi_copy(a)
+    var idx i64 = width - 1
+    for idx >= 0 && cur.sign != 0 {
+        q, r := bi_divmod_small(cur, 256)
+        out[idx] = u8(r & 255)
+        cur = q
+        idx--
+    }
+    return out
+}
+
+func stdlib_modexp(base_bs []u8, exp_bs []u8, mod_bs []u8) []u8 {
+    mlen := len(mod_bs)
+    if mlen == 0 {
+        return make([]u8, 0)
+    }
+    m_bi := stdlib_be_bytes_to_bi(mod_bs)
+    if m_bi.sign == 0 {
+        return make([]u8, mlen)
+    }
+    b_bi := stdlib_be_bytes_to_bi(base_bs)
+    e_bi := stdlib_be_bytes_to_bi(exp_bs)
+    _, cur_b0 := bi_divmod(b_bi, m_bi)
+    _, res0 := bi_divmod(bi_from_i64(1), m_bi)
+    var cur_b Ref[GnoBigInt] = cur_b0
+    var cur_e Ref[GnoBigInt] = e_bi
+    var res Ref[GnoBigInt] = res0
+    for cur_e.sign != 0 {
+        if bi_is_odd(cur_e) == 1 {
+            _, res = bi_divmod(bi_mul(res, cur_b), m_bi)
+        }
+        cur_e = bi_shr(cur_e, 1)
+        if cur_e.sign != 0 {
+            _, cur_b = bi_divmod(bi_mul(cur_b, cur_b), m_bi)
+        }
+    }
+    return stdlib_bi_to_be_bytes_padded(res, mlen)
+}
+
+// =========================================================================
+// 8. encoding/json Struct Tag Reflection (json:"name,omitempty" & MarshalIndent)
+// =========================================================================
+
+func stdlib_find_field_tag_in_pkg(pkg Ref[GnoPkg], short_type str, field_name str) str {
+    if is_nil(pkg) { return "" }
+    if map_has(pkg.structs, short_type) == 1 {
+        sd := map_get(pkg.structs, short_type)
+        if !is_nil(sd) {
+            var i i64 = 0
+            for i < len(sd.fields) {
+                f := sd.fields[i]
+                if !is_nil(f) && f.name == field_name {
+                    return f.tag
+                }
+                i++
+            }
+        }
+    }
+    return ""
+}
+
+func stdlib_lookup_struct_field_tag(m Ref[GnoMachine], type_name str, field_name str) str {
+    if is_nil(m) || len(type_name) == 0 { return "" }
+    // Strip optional package prefix (e.g., "pkg.User" -> "User", or "gno.land/r/a.User" -> "User")
+    var short_t str = type_name
+    var last_dot i64 = -1
+    var i i64 = 0
+    for i < len(type_name) {
+        if str_byte(type_name, i) == 46 { last_dot = i }
+        i++
+    }
+    if last_dot >= 0 && last_dot + 1 < len(type_name) {
+        short_t = str_slice(type_name, last_dot + 1, len(type_name))
+    }
+    if map_has(m.pkgs, m.cur_pkg) == 1 {
+        t := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, m.cur_pkg), short_t, field_name)
+        if len(t) > 0 { return t }
+    }
+    if last_dot > 0 {
+        ppref := str_slice(type_name, 0, last_dot)
+        if map_has(m.pkgs, ppref) == 1 {
+            t := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, ppref), short_t, field_name)
+            if len(t) > 0 { return t }
+        }
+    }
+    pks := map_keys(m.pkgs)
+    var pi i64 = 0
+    for pi < len(pks) {
+        t := stdlib_find_field_tag_in_pkg(map_get(m.pkgs, pks[pi]), short_t, field_name)
+        if len(t) > 0 { return t }
+        pi++
+    }
+    return ""
+}
+
+// Parses Go struct tag (e.g. `json:"user_name,omitempty"` or `json:"-"`) -> (json_name, omitempty, skip)
+func stdlib_parse_json_tag(raw_tag str, default_name str) (str, i64, i64) {
+    if len(raw_tag) == 0 {
+        return default_name, 0, 0
+    }
+    pat := "json:\""
+    idx := str_find(raw_tag, pat)
+    if idx < 0 {
+        return default_name, 0, 0
+    }
+    start := idx + len(pat)
+    var end i64 = start
+    for end < len(raw_tag) && str_byte(raw_tag, end) != 34 {
+        end++
+    }
+    spec := str_slice(raw_tag, start, end)
+    if spec == "-" {
+        return "", 0, 1
+    }
+    comma := str_find(spec, ",")
+    var jname str = spec
+    var opts str = ""
+    if comma >= 0 {
+        jname = str_slice(spec, 0, comma)
+        opts = str_slice(spec, comma + 1, len(spec))
+    }
+    if len(jname) == 0 {
+        jname = default_name
+    }
+    var omitempty i64 = 0
+    if str_find(opts, "omitempty") >= 0 {
+        omitempty = 1
+    }
+    return jname, omitempty, 0
+}
+
+func stdlib_json_val_is_empty(m Ref[GnoMachine], v Ref[GnoVal]) i64 {
+    if is_nil(v) || v.kind == 0 { return 1 }
+    if v.kind == 7 {
+        if v.target_cell < 0 { return 1 }
+        return 0
+    }
+    if v.kind == 1 || v.kind == 2 {
+        if v.ival == 0 { return 1 }
+        return 0
+    }
+    if v.kind == 3 {
+        if len(v.sval) == 0 { return 1 }
+        return 0
+    }
+    if v.kind == 11 {
+        if v.fval == 0.0 { return 1 }
+        return 0
+    }
+    if v.kind == 5 {
+        if v.length == 0 { return 1 }
+        return 0
+    }
+    if v.kind == 8 {
+        if len(v.map_keys) == 0 { return 1 }
+        return 0
+    }
+    return 0
+}
+
+func stdlib_json_repeat(s str, n i64) str {
+    var out str = ""
+    var i i64 = 0
+    for i < n {
+        out = out + s
+        i++
+    }
+    return out
+}
+
+func stdlib_json_marshal_indent(m Ref[GnoMachine], v Ref[GnoVal], depth i64, prefix str, indent str) str {
+    if is_nil(v) || v.kind == 0 || depth > 24 { return "null" }
+    if v.kind == 7 {
+        if v.target_cell < 0 { return "null" }
+        return stdlib_json_marshal_indent(m, heap_get(m, v.target_cell), depth + 1, prefix, indent)
+    }
+    if v.kind == 1 || v.kind == 2 || v.kind == 3 || v.kind == 11 {
+        return stdlib_json_marshal(m, v, depth)
+    }
+    nl := "\n" + prefix
+    pad_in := stdlib_json_repeat(indent, depth + 1)
+    pad_out := stdlib_json_repeat(indent, depth)
+    if v.kind == 4 {
+        if len(v.elems) == 0 { return "[]" }
+        var out str = "["
+        var i i64 = 0
+        for i < len(v.elems) {
+            if i > 0 { out = out + "," }
+            out = out + nl + pad_in + stdlib_json_marshal_indent(m, heap_get(m, v.elems[i]), depth + 1, prefix, indent)
+            i++
+        }
+        return out + nl + pad_out + "]"
+    }
+    if v.kind == 5 {
+        if v.arr_cell < 0 { return "null" }
+        if v.length == 0 { return "[]" }
+        arr := heap_get(m, v.arr_cell)
+        var out str = "["
+        var i i64 = 0
+        for i < v.length {
+            if i > 0 { out = out + "," }
+            out = out + nl + pad_in + stdlib_json_marshal_indent(m, heap_get(m, arr.elems[v.offset + i]), depth + 1, prefix, indent)
+            i++
+        }
+        return out + nl + pad_out + "]"
+    }
+    if v.kind == 6 {
+        var out str = "{"
+        var first i64 = 1
+        var i i64 = 0
+        for i < len(v.field_names) {
+            fnm := v.field_names[i]
+            if len(fnm) > 0 && str_byte(fnm, 0) >= 65 && str_byte(fnm, 0) <= 90 {
+                raw_tag := stdlib_lookup_struct_field_tag(m, v.type_name, fnm)
+                jname, omitempty, skip := stdlib_parse_json_tag(raw_tag, fnm)
+                if skip == 0 {
+                    cid := map_get(v.field_cells, fnm)
+                    fval := heap_get(m, cid)
+                    if omitempty == 0 || stdlib_json_val_is_empty(m, fval) == 0 {
+                        if first == 0 { out = out + "," }
+                        first = 0
+                        out = out + nl + pad_in + "\"" + stdlib_json_escape_str(jname) + "\": " + stdlib_json_marshal_indent(m, fval, depth + 1, prefix, indent)
+                    }
+                }
+            }
+            i++
+        }
+        if first == 1 { return "{}" }
+        return out + nl + pad_out + "}"
+    }
+    if v.kind == 8 {
+        if len(v.map_keys) == 0 { return "{}" }
+        var out str = "{"
+        var i i64 = 0
+        for i < len(v.map_keys) {
+            if i > 0 { out = out + "," }
+            k := v.map_keys[i]
+            cid := map_get(v.map_entries, k)
+            out = out + nl + pad_in + "\"" + stdlib_json_escape_str(k) + "\": " + stdlib_json_marshal_indent(m, heap_get(m, cid), depth + 1, prefix, indent)
+            i++
+        }
+        return out + nl + pad_out + "}"
+    }
+    return "null"
 }

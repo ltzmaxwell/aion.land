@@ -432,6 +432,7 @@ func parse_struct_fields(mut p Ref[Parser]) []Ref[GnoField] {
             break
         }
         fline := p_cur(p).line
+        before_cnt := len(fields)
         // Check embedded field like *Base, mut *Base, *pkg.Base, Base, or pkg.Base vs named field(s) a, b Type
         if p_cur(p).kind == 22 || (p.is_v3 == 1 && p_is_kw(p, "mut") == 1 && p_peek(p, 1).kind == 22) {
             ft := parse_type(mut p)
@@ -439,15 +440,15 @@ func parse_struct_fields(mut p Ref[Parser]) []Ref[GnoField] {
             if len(ename) == 0 && !is_nil(ft.elem) {
                 ename = ft.elem.name
             }
-            push(mut fields, new(GnoField{name: ename, ty: ft, is_embedded: 1, line: fline}))
+            push(mut fields, new(GnoField{name: ename, ty: ft, is_embedded: 1, line: fline, tag: ""}))
         } else if p_cur(p).kind == 1 {
             // Could be: Name Type | Name1, Name2 Type | EmbeddedType | pkg.EmbeddedType
             if p_peek(p, 1).kind == 6 || p_peek(p, 1).kind == 13 || p_peek(p, 1).kind == 4 {
                 et := parse_type(mut p)
-                push(mut fields, new(GnoField{name: et.name, ty: et, is_embedded: 1, line: fline}))
+                push(mut fields, new(GnoField{name: et.name, ty: et, is_embedded: 1, line: fline, tag: ""}))
             } else if p_peek(p, 1).kind == 17 {
                 et := parse_type(mut p)
-                push(mut fields, new(GnoField{name: et.name, ty: et, is_embedded: 1, line: fline}))
+                push(mut fields, new(GnoField{name: et.name, ty: et, is_embedded: 1, line: fline, tag: ""}))
             } else {
                 var names []str = make([]str, 0)
                 push(mut names, p_advance(mut p).text)
@@ -458,7 +459,7 @@ func parse_struct_fields(mut p Ref[Parser]) []Ref[GnoField] {
                 ft := parse_type(mut p)
                 var i i64 = 0
                 for i < len(names) {
-                    push(mut fields, new(GnoField{name: names[i], ty: ft, is_embedded: 0, line: fline}))
+                    push(mut fields, new(GnoField{name: names[i], ty: ft, is_embedded: 0, line: fline, tag: ""}))
                     i++
                 }
             }
@@ -466,9 +467,15 @@ func parse_struct_fields(mut p Ref[Parser]) []Ref[GnoField] {
             p_err(mut p, "unexpected token in struct: '" + p_cur(p).text + "'")
             p_advance(mut p)
         }
-        // Optional struct tag string
+        // Optional struct tag string (preserved on GnoField.tag for encoding/json reflection)
         if p_cur(p).kind == 4 {
-            p_advance(mut p)
+            tag_txt := p_advance(mut p).text
+            var ti i64 = before_cnt
+            for ti < len(fields) {
+                var ff Ref[GnoField] = fields[ti]
+                ff.tag = tag_txt
+                ti++
+            }
         }
         p_eat_semi(mut p)
     }

@@ -45,6 +45,7 @@ type GnoField struct {
     ty          Ref[GnoType]
     is_embedded i64
     line        i64
+    tag         str
 }
 
 type GnoParam struct {

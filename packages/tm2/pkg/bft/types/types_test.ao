@@ -423,3 +423,108 @@ func test_upstream_go_consensus_wire_and_block_amino_parity() {
     cm2_dec, cm2e := decode_commit_amino(cm2_bz)
     assert(cm2e == "" && len(cm2_dec.precommits) == 2 && cm2_dec.has_vote[0] == 1 && cm2_dec.has_vote[1] == 0)
 }
+
+func test_go_tm2_exact_wire_and_hash_parity() {
+    // Exact vectors captured live from upstream Go /Users/maxwell/aion/.upstream_gno (tm2/pkg/bft/consensus & types)
+    // Pubkey: EeHMa9vkeV+Zcia6iz3ehGz4wx5U8C1ILxjC+IhIVpY=
+    pk_bz := crypto.hex_to_bytes("11e1cc6bdbe4795f997226ba8b3dde846cf8c31e54f02d482f18c2f888485696")
+    assert(len(pk_bz) == 32)
+    pk := PubKeyEd25519{data: pk_bz}
+    addr := crypto.ed25519_pubkey_address(pk)
+    assert(crypto.address_to_bech32(addr) == "g18ccw8e0w0q8pyehrnu7lc3rx6fyt05lg44n5mc")
+
+    var raw_vals []Validator = make([]Validator, 0)
+    push(mut raw_vals, new_validator(pk, 10))
+    vs, vse := new_validator_set(raw_vals)
+    assert(vse == "")
+    assert(crypto.bytes_to_hex(valset_hash(vs)) == "37279e6057c2d0e094a48a607af3b28f555fd4cd12bfbeb350fcd1e463be3fca")
+
+    var pk_urls []str = make([]str, 0)
+    push(mut pk_urls, "/tm.PubKeyEd25519")
+    cp := ConsensusParams{
+        block: BlockParams{max_tx_bytes: 1000000, max_data_bytes: 2000000, max_block_bytes: 0, max_gas: 3000000000, time_iota_ms: 100},
+        validator: ValidatorParams{pub_key_type_urls: pk_urls},
+    }
+    cph := consensus_params_hash(cp)
+    assert(crypto.bytes_to_hex(cph) == "b8999a3ff98fcddce6035b77ffacf9416385173978bf5e10b130af8ef26867b0")
+
+    // Exact Block 1 from live upstream Go gnoland (2026-12-15T06:01:23.521867Z -> sec=1797314483, nsec=521867000)
+    hdr1 := Header{
+        version: "v1.0.0-rc.0",
+        chain_id: "dev",
+        height: 1,
+        time_sec: 1797314483,
+        time_nsec: 521867000,
+        num_txs: 0,
+        total_txs: 0,
+        app_version: "",
+        last_block_id: zero_block_id(),
+        last_commit_hash: make([]u8, 0),
+        data_hash: make([]u8, 0),
+        validators_hash: valset_hash(vs),
+        next_validators_hash: valset_hash(vs),
+        consensus_hash: cph,
+        app_hash: make([]u8, 0),
+        last_results_hash: make([]u8, 0),
+        proposer_address: addr,
+    }
+    blk1 := make_block(hdr1, make([]Bytes, 0), empty_commit())
+    b1h := block_hash(blk1)
+    assert(crypto.bytes_to_hex(b1h) == "9bf8b405953765fed177e505416cec3bc6027ec725308edb8d6ea1bef6a48038")
+    ps := block_make_part_set(blk1, BLOCK_PART_SIZE_BYTES)
+    psh := part_set_header(ps)
+    assert(psh.total == 1)
+    assert(crypto.bytes_to_hex(psh.hash) == "c673514110e9d03e73e831a94c44afbaec58a46de80771a9f6079a2b93ec3932")
+
+    // Exact ConsensusReactor wire messages with real nanoseconds!
+    nrs_bz := encode_new_round_step_any(1, 0, 3, 2, -1)
+    assert(crypto.bytes_to_hex(nrs_bz) == "0a172f746d2e4e6577526f756e64537465704d65737361676512080802180320042801")
+    nrs_env, nrse := amino.unmarshal_any(nrs_bz, 0)
+    assert(nrse == "" && nrs_env.type_url == TYPE_URL_NEW_ROUND_STEP)
+    nh, nr, ns, nsec_s, nlcr, nderr := decode_new_round_step_value(nrs_env.value)
+    assert(nderr == "" && nh == 1 && nr == 0 && ns == 3 && nsec_s == 2 && nlcr == -1)
+
+    hv_bz := encode_has_vote_any(1, 0, PREVOTE_TYPE, 1)
+    assert(crypto.bytes_to_hex(hv_bz) == "0a122f746d2e486173566f74654d6573736167651206080218012002")
+
+    bid1 := BlockID{hash: b1h, parts_header: psh}
+    var psg []u8 = make([]u8, 0)
+    push(mut psg, 1)
+    push(mut psg, 2)
+    push(mut psg, 3)
+    push(mut psg, 4)
+    prop := Proposal{
+        height: 1, round: 0, pol_round: -1, block_id: bid1,
+        timestamp_sec: 1797314483, timestamp_nsec: 521867000, signature: psg,
+    }
+    psb, psbe := proposal_sign_bytes("dev", prop)
+    assert(psbe == "")
+    assert(crypto.bytes_to_hex(psb) == "73082011010000000000000020ffffffffffffffffff012a480a209bf8b405953765fed177e505416cec3bc6027ec725308edb8d6ea1bef6a48038122408011220c673514110e9d03e73e831a94c44afbaec58a46de80771a9f6079a2b93ec3932320c08b3af83d90610f89decf8013a03646576")
+    pmsg := encode_proposal_msg_any(prop)
+    assert(crypto.bytes_to_hex(pmsg) == "0a132f746d2e50726f706f73616c4d65737361676512660a640820100220012a480a209bf8b405953765fed177e505416cec3bc6027ec725308edb8d6ea1bef6a48038122408021220c673514110e9d03e73e831a94c44afbaec58a46de80771a9f6079a2b93ec3932320c08b3af83d90610f89decf8013a0401020304")
+    pdec, pde := decode_proposal_msg_any(pmsg)
+    assert(pde == "" && pdec.timestamp_sec == 1797314483 && pdec.timestamp_nsec == 521867000 && pdec.pol_round == -1)
+
+    var vsg []u8 = make([]u8, 0)
+    push(mut vsg, 5)
+    push(mut vsg, 6)
+    push(mut vsg, 7)
+    push(mut vsg, 8)
+    vt := Vote{
+        vote_type: PREVOTE_TYPE, height: 1, round: 0, block_id: bid1,
+        timestamp_sec: 1797314485, timestamp_nsec: 458971000,
+        validator_address: addr, validator_index: 0, signature: vsg,
+    }
+    vsb, vsbe := vote_sign_bytes("dev", vt)
+    assert(vsbe == "")
+    assert(crypto.bytes_to_hex(vsb) == "68080111010000000000000022480a209bf8b405953765fed177e505416cec3bc6027ec725308edb8d6ea1bef6a48038122408011220c673514110e9d03e73e831a94c44afbaec58a46de80771a9f6079a2b93ec39322a0c08b5af83d90610f8aeedda013203646576")
+    vmsg := encode_vote_msg_any(vt)
+    assert(crypto.bytes_to_hex(vmsg) == "0a0f2f746d2e566f74654d657373616765128f010a8c010801100222480a209bf8b405953765fed177e505416cec3bc6027ec725308edb8d6ea1bef6a48038122408021220c673514110e9d03e73e831a94c44afbaec58a46de80771a9f6079a2b93ec39322a0c08b5af83d90610f8aeedda0132286731386363773865307730713870796568726e75376c633372783666797430356c6734346e356d63420405060708")
+    vdec, vde := decode_vote_msg_any(vmsg)
+    assert(vde == "" && vdec.timestamp_sec == 1797314485 && vdec.timestamp_nsec == 458971000)
+
+    var ba Ref[BitArray] = bitarray.new_bit_array(1)
+    _ = bitarray.set_index(mut ba, 0, true)
+    nvb_bz := encode_new_valid_block_any(1, 0, psh, ba, false)
+    assert(crypto.bytes_to_hex(nvb_bz) == "0a182f746d2e4e657756616c6964426c6f636b4d657373616765122f08021a2408021220c673514110e9d03e73e831a94c44afbaec58a46de80771a9f6079a2b93ec393222050802120101")
+}

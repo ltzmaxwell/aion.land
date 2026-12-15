@@ -40,7 +40,7 @@ Go's `+`, `-`, `*` silently wrap modulo $2^{64}$ on overflow. Consensus and econ
 
 ### What Aion gives by construction
 1. **Default trapping arithmetic (`SPEC.md §3`):** Every `+`, `-`, `*`, and unary `-` traps on signed overflow/underflow or unsigned wraparound unless wrapping is explicitly requested. Silent wraparound (like `UnixNano` wrapping year 2611 into a valid-looking smaller integer) **cannot happen silently**.
-2. **Compile-time SMT verification (`nopanic`, `requires`/`ensures`):** Across `aion.land`, **1,687 proof obligations across 43 certified packages** (`packages/gnovm`: 771, `packages/tm2`: 713 across 28 packages, `packages/aionland`: 203 across 14 packages; plus 189 in `packages/llm`) are statically proved with `status=proven unknown=0` (LIA + Z3) — covering overflow-free gas charging (`gas_charge_step`), coin conservation (`coin_transfer_conserves`), 128-bit gas-price cross-products (`mul_u64_128`), storage deposit bounds, and BFT2 quorum/lock-safety math.
+2. **Compile-time SMT verification (`nopanic`, `requires`/`ensures`):** Across `aion.land`, **1,698 proof obligations across 43 certified packages** (`packages/gnovm`: 771, `packages/tm2`: 724 across 28 packages, `packages/aionland`: 203 across 14 packages; plus 189 in `packages/llm`) are statically proved with `status=proven unknown=0` (LIA + Z3 + Silicon) — covering overflow-free gas charging (`gas_charge_step`), coin conservation (`coin_transfer_conserves`), 128-bit gas-price cross-products (`mul_u64_128`), storage deposit bounds, `blocks.idx` $O(1)$ index offset bounds, auto-compaction thresholds, and BFT2 quorum/lock-safety math.
 
 ### Honest caveat
 - **Trap ≠ Recovery:** Turning silent wraparound into a runtime trap prevents silent state corruption, but an unguarded trap on a consensus path would still halt a validator (DoS). Eliminating the halt requires either explicit input bounds or a `nopanic` SMT proof on that path.
@@ -80,9 +80,20 @@ Go pointers, slices, and maps are freely aliased and mutable across goroutines w
 - **Perceus Copy-on-Write (`[]T` and `Map[K, V]`):** Passing a slice or map to a read-only query shares backing memory in $O(1)$ (`rc_inc`) and automatically copies on write if mutated — a query view cannot corrupt a live map.
 - **Static & runtime aliasing/concurrency safety (`SPEC.md §5`):** Overlapping mutable borrows in a call are rejected at compile time (`E102_MUT_ALIAS`); `Ref[T]` enforces runtime exclusivity (`borrow_state`); and `Ref[T]` / mutable-capturing closures are statically `!Send`, forbidding unsynchronized cross-thread sharing of mutable state (forcing explicit `Mutex[T]`, `Chan[T]`, or immutable value snapshots).
 
+- **Live implementation in `apps/gnoland/main.ao` (`RpcPool` + `Mutex[RpcReadSnapshot]`):** Both `gnoland start` and `gnoland consensus-val` spawn a dedicated TCP acceptor thread + **4 concurrent OS HTTP RPC worker threads** (`thread_spawn`). Every worker thread reads ONLY an immutable `Send` value struct (`RpcReadSnapshot`, containing zero `Ref[T]` fields) published under `Mutex[RpcReadSnapshot]` after each committed block; write RPCs (`/broadcast_tx_*`) and dynamic uncached queries serialize safely over a typed `Chan[str]` to the main app thread. Attempting to capture `Ref[GnoLandNode]` or `Ref[GnoLandApp]` in any RPC worker thread is rejected at compile time with **`E112_THREAD_UNSAFE_CAPTURE`**.
+
+### Live Concurrent Query Benchmark (`scripts/bench_concurrent.sh`, 50 Clients × 2,000 Requests During Active Block Production)
+
+Measured on Apple Silicon macOS hammering `/status`, JSON-RPC `abci_query` (`bank/balances`, `auth/accounts`), and `/block?height=1` with **50 concurrent clients** while blocks actively commit:
+
+| Client | Reqs (50 conc.) | Errors | Throughput | p50 | p95 | p99 | Blocks Committed | Live RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Upstream Go `gnoland`** | 2,000 | 0 | 6,772.8 req/s | 6.45 ms | 12.53 ms | 15.23 ms | +1 (no stall) | 338.9–385.0 MB |
+| **Pure-Aion `gnoland` (4-thread `RpcPool`)** | 2,000 | **0** | **5,641.1 req/s** | **7.93 ms** | **13.37 ms** | **16.73 ms** | **+1 (no stall)** | **5.7–5.9 MB** (~60× lower) |
+
 ### Honest caveat
-- Today, `apps/gnoland/main.ao` runs a single-threaded P2P/RPC event loop — which naturally avoids intra-process data races, but trades off multi-core concurrent RPC query throughput compared to Go's goroutine-per-connection server.
-- Even with multi-threaded Aion RPC workers (where `!Send` statically blocks `checkState`/`cacheNodes`-style in-memory races), **on-disk** snapshot isolation against external files/DB handles still requires an explicit MVCC/snapshot architecture.
+- Hot read paths (`/status`, `/block`, `/validators`, `/metrics`, tracked `bank/balances/*`, `auth/accounts/*`, `vm/qpaths`) run lock-free across the 4 OS worker threads from `RpcReadSnapshot`; dynamic uncached VM queries (`vm/qeval`, `.app/simulate`, arbitrary `vm/qrender` query args) and writes (`/broadcast_tx_*`) still serialize onto the main app thread via `Chan[str]`.
+- Even with `!Send` statically blocking `checkState`/`cacheNodes`-style in-memory races, **on-disk** snapshot isolation against external files/DB handles still requires an explicit MVCC/snapshot architecture.
 
 ---
 
@@ -99,7 +110,7 @@ Go pointers, slices, and maps are freely aliased and mutable across goroutines w
 - **On-chain `gnoprove` smart-contract verification:** Beyond host safety, `aion.land`'s `VMKeeper` runs static `@requires`/`@ensures` verification on `MsgAddPackage` (and live via `POST /vm/verify` in Playground), rejecting mathematically broken contracts before deployment and attaching cryptographic `cert_hash` badges to proven realms.
 
 ### Honest caveat
-- `nopanic` + SMT proofs in `aion.land` cover the **1,687 safety-kernel obligations**, not every line of the Gno parser, VM interpreter, or HTTP glue. Aion's `Ref[T]` is still nullable outside proved kernels, so nil checks in general application code rely on explicit `is_nil(...)` guards and testing, not a non-null type system.
+- **`nopanic` + SMT proofs in `aion.land` cover the 1,698 safety-kernel obligations**, not every line of the Gno parser, VM interpreter, or HTTP glue. Aion's `Ref[T]` is still nullable outside proved kernels, so nil checks in general application code rely on explicit `is_nil(...)` guards and testing, not a non-null type system.
 
 ---
 
@@ -115,13 +126,23 @@ Measured directly against real upstream Go binaries (`gnolang/gno` HEAD) and Pur
 
 | Metric | Upstream Go (`gnolang/gno`) | Pure-Aion (`aion.land`) | Ratio |
 |---|---:|---:|---:|
-| `gnoland` binary size | 56 MB | **6.1 MB** | **9.2× smaller** |
-| `gnokey` binary size | 38 MB | **997 KB** | **39× smaller** |
+| `gnoland` binary size | 56 MB | **6.5 MB** | **8.6× smaller** |
+| `gnokey` binary size | 38 MB | **952 KB** | **41× smaller** |
 | `gnoweb` binary size | — | **5.2 MB** | — |
 | Cold boot to `/status` (empty genesis) | 0.899 s | **0.068 s** | **13× faster** |
 | Resident RSS (empty genesis) | 327.8 MB | **2.6 MB** | **126× smaller** |
+| Resident RSS (50-client concurrent RPC load) | 338.9–385.0 MB | **5.7–5.9 MB** | **~60× smaller** |
+| Resident RSS (10,000-account + 500-block storage scale) | — | **10.6 MB peak** | Zero GC pauses |
 | Resident RSS (10-realm genesis / 4-node live cluster) | — | **7.7–10 MB / validator** | Zero GC pauses |
 | Memory leak gate across all 43 packages | N/A (tracing GC) | **`0 leaks` enforced in CI** | Deterministic drop |
+
+### Indexed Compacting Persistent Storage Scale (`scripts/bench_storage_scale.sh`)
+`packages/tm2/pkg/storage` provides CRC32C-framed `DiskKV` (with threshold-triggered crash-safe atomic WAL compaction) and `DiskBlockStore` (with a fixed 24-byte/height binary `blocks.idx` offset index for $O(1)$ random-access block seeks and automatic crash rebuild):
+- **10,000 accounts seeded:** `295 ms` (~33,900 accounts/s)
+- **500 blocks + 12,500 hot-account state updates committed:** `754 ms` (~663 blocks/s)
+- **Automatic atomic WAL compaction:** `state.db` shrunk `1,325.5 KB → 823.1 KB` (all 10,000 live keys verified after cold reopen)
+- **$O(1)$ `blocks.idx` cold reopen:** `0 ms` (`blockstore.db.idx` = `12 KB` for 500 heights); **100 random CRC32C-verified block seeks:** `1 ms` (~10 µs/block)
+- **Cold `DiskKV` replay (10,000 live accounts):** `413 ms`; **Peak RSS:** `10.6 MB`
 
 ### Honest breakdown of the RSS difference
 Do **not** attribute the entire `327.8 MB → 2.6 MB` difference solely to "Aion vs. Go GC":
@@ -140,11 +161,11 @@ To keep this evaluation grounded, here are major upstream `gnolang/gno` bug clas
 
 ---
 
-## 8. Honest 1:1 Parity Status (Post-Waves 1–4)
+## 8. Honest 1:1 Parity Status (Post-Phase IV)
 
 | Subsystem | Verified 1:1 Parity | Honest Remaining Differences |
 |---|---|---|
-| **GnoVM & Upstream Realms** | `interrealm_6580_v3` 46/46, `core_run` 19/19, **52/52** unmodified upstream production packages & realms (`boards2/v0`, `wugnot`, `coins`, `blog`, `events`, `home`, `gov/dao/*/v0`, `grc20reg/v0`, `sys/users`) deployed, executed, and rendered | Specialized Go-bridged IBC natives (`crypto/bn254`, `crypto/modexp`) and obscure stdlib edge cases not yet mirrored 1:1 |
-| **TM2 P2P, Consensus & Crypto** | Live mixed Go ↔ Pure-Aion encrypted TCP P2P (`MIXED_P2P_PASS`: X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519 + `NodeInfo` `VersionSet` + `Ping/Pong` + `DiscoveryReactor` `0x50` + `BlockchainReactor` `0x40` + `MempoolReactor` `0x30` tx mined by Go); 4-node chaos failover/halt/WAL/fast-sync; `ProposalPOL` polka-unlock & `EvidencePool` | `apps/gnoland/main.ao` runs a single-threaded event loop; full asynchronous multi-peer `ConsensusReactor` vote-gossip against live Go validators (beyond `p2p-bridge` + `Mempool`/`BlockSync`/`Discovery`) is the next milestone |
-| **Node Ops, `gnokey`, `gnoclient`, ABCI VM** | Disk `config`, disk `secrets init/get/verify`, `--genesis` + `--genesis-txs`, Prometheus `/metrics`, `EndBlocker` (`GasPriceKeeper`, valset, `pkg/upgrades`, `EvidencePool`), full `gnokey` (`generate`/`add`/`export`/`import`/`delete`/`sign`/`verify`/`broadcast`/`--pkgdir`/repeatable `--arg`/`maketx run`), live HTTP JSON-RPC 2.0 `gnoclient`, all 14 ABCI VM queries | No PebbleDB/bptree fast-index LSM backend yet (`DiskKV`/`DiskBlockStore` + IAVL); no hardware Ledger USB HID transport |
+| **GnoVM & Upstream Realms** | `interrealm_6580_v3` 46/46, `interrealm` 226/226, `core_run` 19/19, **52/52** unmodified upstream production packages & realms (`boards2/v0`, `wugnot`, `coins`, `blog`, `events`, `home`, `gov/dao/*/v0`, `grc20reg/v0`, `sys/users`), plus pure-Aion `crypto/keccak256` (Legacy Keccak-256), `crypto/modexp` (EIP-198/EIP-7823 up to 1024B via verified `GnoBigInt`), and `encoding/json` struct-tag reflection (`json:"name,omitempty"`, `json:"-"`, `MarshalIndent`) | Specialized pairing/BLS natives (`crypto/bn254`, `crypto/cometbls`, `crypto/cometblszk`) and obscure stdlib edge cases not yet mirrored 1:1 |
+| **TM2 P2P, Consensus & Crypto** | **Live Mixed Go ↔ Pure-Aion 2-Validator 50/50 BFT2 Consensus (`MIXED_CONSENSUS_PASS`)**: real upstream Go `gnoland` (power 10) + Pure-Aion `gnoland consensus-val` (power 10) co-validate blocks over encrypted `SecretConnection` + `MConnection` (`0x20..0x23`, `0x30`, `0x40`, `0x50`) with nanosecond-exact wire & sign-byte parity; Go commits Pure-Aion's Height-1 proposal in Round 0; 2/2 Ed25519 signatures in `LastCommit` & identical `block_hash`; live `bank.MsgSend` produces identical balances & sequences on both validators; killing Pure-Aion safely halts Go at 10/20 power and restarting resumes consensus. Plus `MIXED_P2P_PASS`, 4-node chaos failover/WAL/fast-sync, `ProposalPOL`, `EvidencePool` | Upstream Go `gnoland` recently replaced IAVL with `tm2/pkg/bptree` (22k LOC B+32 tree; upstream `app.go:122` explicitly notes *"Not state-compatible with IAVL databases"*), whereas `aion.land` uses pure-Aion IAVL; therefore when Pure-Aion proposes `H >= 2`, Go sees a different `AppHash` and cleanly BFT2 round-changes to Round 1 where Go proposes and both validators co-validate & commit |
+| **Concurrent RPC, Storage & Node Ops** | 4-thread snapshot-isolated HTTP RPC worker pool (`BENCH_CONCURRENT_PASS`: 5,641 req/s, 0 errors, 7.93ms p50 / 16.73ms p99 at 5.7–5.9 MB RSS under 50 concurrent clients during block production, static `!Send` isolation); indexed compacting `DiskKV` + `DiskBlockStore` (`blocks.idx` 24B/height $O(1)$ seeks + automatic atomic WAL compaction, `BENCH_STORAGE_SCALE_PASS`: 10k accounts + 500 blocks at 10.6 MB peak RSS); full `gnokey`, live HTTP JSON-RPC 2.0 `gnoclient`, all 14 ABCI VM queries, unified `scripts/ci_drift_gate.sh` | No PebbleDB/`bptree` LSM storage backend yet; no hardware Ledger USB HID transport |
 | **`gnoweb`** | `<gno-form>` `POST` → `303 See Other`, `<gno-foreign>` anti-phishing sandbox, `<gno-frame>`/`<gno-button>`/`<gno-icon>`, `@mention`, ordered/task lists, syntax highlighting, prefilled `$help` wallet-first CLI + `gnoconnect`/Adena meta, `--dev-mode` lockout, `/u/<username>` via `r/sys/users`, LRU cache + `ETag`/`304`, per-request CSP nonces + security headers | No IPFS gateway proxy, PR preview middleware, or upstream client-side JS bundle parity beyond core views |

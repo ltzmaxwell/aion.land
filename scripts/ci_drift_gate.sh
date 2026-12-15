@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# =============================================================================
+# Aion.land Unified Upstream Drift & Full Verification Gate
+#
+# Runs EVERY formal verification, VM parity, TM2 cluster, Aion.land binary,
+# live Go <-> Pure-Aion differential/P2P/consensus interop, concurrency
+# benchmark, storage scale benchmark, and 4-node testchain gate end-to-end.
+# =============================================================================
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+echo "========================================================================="
+echo " Aion.land Unified Upstream Drift Gate (Full Monorepo + Live Go Interop)"
+echo "========================================================================="
+
+echo ""
+echo "=== [1/9] GnoVM Certification (--gnoprove) + Interrealm (226/226) + Core (19/19) + Milestone D Natives ==="
+make gnovm
+python3 scripts/gnovm_test.py interrealm
+python3 scripts/gnovm_test.py core_
+python3 - <<'PY'
+import subprocess
+out = subprocess.check_output(["./bin/gnovm", "packages/gnovm/tests/files/milestone_d_natives.gno"]).decode()
+expected = """keccak_size: 32
+keccak_empty: c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+keccak_abc: 4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45
+keccak_hello: 1c8aff950685c2ed4bc3174f3472287b56d9517b9c948127319a09a7a36deac8
+modexp_max: 1024
+modexp_3_5_13: 09
+modexp_2_256: 00000000000000000000000000000000000000000000000000000000000000bd
+modexp_mod1: 00
+modexp_mod0: 0000
+modexp_oversized_nil: true
+json_marshal: {"user_name":"alice","bio":"builder"} err: <nil>
+json_indent_ok: true
+json_unmarshal: bob 42  true err: <nil>
+"""
+assert out == expected, f"MILESTONE_D_NATIVES MISMATCH:\n{out}"
+print("MILESTONE_D_NATIVES_OK (keccak256 + modexp + encoding/json struct tags)")
+PY
+
+echo ""
+echo "=== [2/9] TM2 1:1 Pure-Aion Full Verification Gate (28 packages + bin/tm2d + 5-process live cluster) ==="
+bash scripts/verify_tm2.sh
+
+echo ""
+echo "=== [3/9] Aion.land 1:1 Full Verification Gate (14 packages + packages/llm + bin/{gnoland,gnokey,gnoweb}) ==="
+bash scripts/verify_aionland.sh
+
+echo ""
+echo "=== [4/9] Live Differential Testbed vs Real Upstream Go gnoland (DIFF_TESTBED_PASS) ==="
+bash scripts/diff_testbed.sh
+
+echo ""
+echo "=== [5/9] Live Mixed Go <-> Pure-Aion Encrypted TCP P2P Gate (MIXED_P2P_PASS) ==="
+bash scripts/mixed_p2p_test.sh
+
+echo ""
+echo "=== [6/9] Live Mixed Go <-> Pure-Aion 2-Validator 50/50 BFT2 Consensus Gate (MIXED_CONSENSUS_PASS) ==="
+bash scripts/mixed_consensus_test.sh
+
+echo ""
+echo "=== [7/9] Live Multi-Threaded Snapshot-Isolated Concurrent RPC Benchmark vs Go (BENCH_CONCURRENT_PASS) ==="
+bash scripts/bench_concurrent.sh
+
+echo ""
+echo "=== [8/9] Indexed Compacting Persistent Storage Scale Benchmark: 10k Accounts + 500 Blocks (BENCH_STORAGE_SCALE_PASS) ==="
+bash scripts/bench_storage_scale.sh
+
+echo ""
+echo "=== [9/9] Local 4-Validator Testchain Lifecycle + Demo + Chaos Failover ==="
+bash scripts/testchain.sh up
+trap 'bash scripts/testchain.sh down >/dev/null 2>&1 || true' EXIT
+bash scripts/testchain.sh demo
+bash scripts/testchain.sh chaos
+bash scripts/testchain.sh down
+trap - EXIT
+
+echo ""
+echo "========================================================================="
+echo "CI_DRIFT_GATE_PASS"
+echo "========================================================================="

@@ -231,3 +231,93 @@ func test_encrypted_gnokey_keystore_bip39_secp256k1() {
     ks, le := keystore_list_keys(base)
     assert(le == "" && len(ks) >= 1)
 }
+
+func test_disk_bs_o1_index_and_auto_compacting_kv() {
+    base := "/tmp/tm2_storage_idx_autocompact_test"
+    assert(init_home_dirs(base) == "")
+    kv_path := base + "/data/auto.db"
+    bs_path := base + "/data/blocks_idx.db"
+    _ = file_remove(kv_path)
+    _ = file_remove(bs_path)
+    _ = file_remove(bs_path + ".idx")
+
+    // 1. Automatic atomic WAL compaction when overwrites exceed threshold!
+    dkv0, e1 := disk_kv_open(kv_path)
+    assert(e1 == "")
+    var dkv Ref[DiskKV] = dkv0
+    disk_kv_set_auto_compact(mut dkv, 64, 3)
+    var r i64 = 0
+    for r < 20 {
+        var k i64 = 0
+        for k < 10 {
+            assert(disk_kv_set_nosync(mut dkv, str_to_bytes("acc/" + i64_to_str(k)), str_to_bytes("bal_" + i64_to_str(r * 10 + k))) == "")
+            k++
+        }
+        assert(disk_kv_flush(mut dkv) == "")
+        r++
+    }
+    assert(dkv.compactions >= 1)
+    assert(dkv.live_keys == 10)
+    // File must remain bounded O(live_keys), NOT O(200 writes)
+    assert(dkv.write_off < 1200)
+    disk_kv_close(mut dkv)
+
+    dkv_re0, e2 := disk_kv_open(kv_path)
+    assert(e2 == "")
+    var dkv_re Ref[DiskKV] = dkv_re0
+    assert(dkv_re.live_keys == 10)
+    v9, ok9 := disk_kv_get(dkv_re, str_to_bytes("acc/9"))
+    assert(ok9 && bytes_to_str(v9) == "bal_199")
+    disk_kv_close(mut dkv_re)
+
+    // 2. DiskBlockStore binary blocks.idx O(1) height seeks + fast cold open + crash-rebuild!
+    pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("idx-bs-seed-12345678901234567890"))
+    pk := crypto.ed25519_privkey_pubkey(pv)
+    addr := crypto.ed25519_pubkey_address(pk)
+    var vals []Validator = make([]Validator, 0)
+    push(mut vals, types.new_validator(pk, 10))
+    gdoc := GenesisDoc{
+        genesis_time_sec: 1700000000, chain_id: "idx-chain", initial_height: 1,
+        consensus_params: abci.default_consensus_params(), validators: vals,
+        app_hash: make([]u8, 0), app_state_json: "{}",
+    }
+    st, ste := state.make_genesis_state(gdoc)
+    assert(ste == "")
+
+    dbs0, bse := disk_bs_open_indexed(bs_path)
+    assert(bse == "")
+    var dbs Ref[DiskBlockStore] = dbs0
+    var h i64 = 1
+    for h <= 50 {
+        var txs []Bytes = make([]Bytes, 0)
+        push(mut txs, Bytes{data: str_to_bytes("tx_at_height_" + i64_to_str(h))})
+        blk := state.state_make_block(st, h, txs, types.empty_commit(), addr, 1700000000 + h)
+        assert(disk_bs_save_block_indexed_only(mut dbs, blk, types.empty_commit(), h == 50) == "")
+        h++
+    }
+    assert(dbs.indexed_height == 50)
+    disk_bs_close(mut dbs)
+
+    // Fast O(1) indexed reopen + O(1) random-access pread at heights 1, 25, 50!
+    dbs2_0, bse2 := disk_bs_open_indexed(bs_path)
+    assert(bse2 == "")
+    var dbs2 Ref[DiskBlockStore] = dbs2_0
+    assert(dbs2.indexed_height == 50)
+    b1, _, err1 := disk_bs_load_block_indexed(dbs2, 1)
+    assert(err1 == "" && b1.header.height == 1 && bytes_to_str(b1.txs[0].data) == "tx_at_height_1")
+    b25, _, err25 := disk_bs_load_block_indexed(dbs2, 25)
+    assert(err25 == "" && b25.header.height == 25 && bytes_to_str(b25.txs[0].data) == "tx_at_height_25")
+    b50, _, err50 := disk_bs_load_block_indexed(dbs2, 50)
+    assert(err50 == "" && b50.header.height == 50 && bytes_to_str(b50.txs[0].data) == "tx_at_height_50")
+    disk_bs_close(mut dbs2)
+
+    // Simulate lost/corrupt blocks.idx -> disk_bs_open_indexed MUST automatically rebuild it!
+    _ = file_remove(bs_path + ".idx")
+    dbs3_0, bse3 := disk_bs_open_indexed(bs_path)
+    assert(bse3 == "")
+    var dbs3 Ref[DiskBlockStore] = dbs3_0
+    assert(dbs3.indexed_height == 50)
+    b37, _, err37 := disk_bs_load_block_indexed(dbs3, 37)
+    assert(err37 == "" && b37.header.height == 37 && bytes_to_str(b37.txs[0].data) == "tx_at_height_37")
+    disk_bs_close(mut dbs3)
+}

@@ -41,6 +41,7 @@ type Header struct {
     chain_id             str
     height               i64
     time_sec             i64
+    time_nsec            i64
     num_txs              i64
     total_txs            i64
     app_version          str
@@ -61,18 +62,20 @@ type Vote struct {
     round             i64
     block_id          BlockID
     timestamp_sec     i64
+    timestamp_nsec    i64
     validator_address Address
     validator_index   i64
     signature         []u8
 }
 
 type Proposal struct {
-    height        i64
-    round         i64
-    pol_round     i64
-    block_id      BlockID
-    timestamp_sec i64
-    signature     []u8
+    height         i64
+    round          i64
+    pol_round      i64
+    block_id       BlockID
+    timestamp_sec  i64
+    timestamp_nsec i64
+    signature      []u8
 }
 
 type Commit struct {
@@ -210,7 +213,9 @@ func vote_sign_bytes(chain_id str, v Vote) ([]u8, str) {
         amino.encode_byte_slice(mut buf, bid_bz)
     }
     var ts_bz []u8 = make([]u8, 0)
-    _ = amino.encode_time_value(mut ts_bz, v.timestamp_sec, 0)
+    if v.timestamp_sec != 0 || v.timestamp_nsec != 0 {
+        _ = amino.encode_time_value(mut ts_bz, v.timestamp_sec, v.timestamp_nsec)
+    }
     if len(ts_bz) > 0 {
         _ = amino.encode_field_key(mut buf, 5, amino.TYP3_BYTE_LENGTH)
         amino.encode_byte_slice(mut buf, ts_bz)
@@ -248,7 +253,9 @@ func proposal_sign_bytes(chain_id str, p Proposal) ([]u8, str) {
         amino.encode_byte_slice(mut buf, bid_bz)
     }
     var ts_bz []u8 = make([]u8, 0)
-    _ = amino.encode_time_value(mut ts_bz, p.timestamp_sec, 0)
+    if p.timestamp_sec != 0 || p.timestamp_nsec != 0 {
+        _ = amino.encode_time_value(mut ts_bz, p.timestamp_sec, p.timestamp_nsec)
+    }
     if len(ts_bz) > 0 {
         _ = amino.encode_field_key(mut buf, 6, amino.TYP3_BYTE_LENGTH)
         amino.encode_byte_slice(mut buf, ts_bz)
@@ -432,13 +439,12 @@ func amino_leaf_sint64(v i64) []u8 {
     return b
 }
 
-func amino_leaf_time_sec(sec i64) []u8 {
-    if sec == 0 {
+func amino_leaf_time(sec i64, nsec i64) []u8 {
+    if sec == 0 && nsec == 0 {
         return make([]u8, 0)
     }
     var b []u8 = make([]u8, 0)
-    _ = amino.encode_field_key(mut b, 1, amino.TYP3_VARINT)
-    amino.encode_uvarint(mut b, u64(sec))
+    _ = amino.encode_time_value(mut b, sec, nsec)
     return b
 }
 
@@ -535,7 +541,7 @@ func header_hash(h Header) []u8 {
     push(mut fields, merkle.bytes_of(amino_leaf_str(h.version)))
     push(mut fields, merkle.bytes_of(amino_leaf_str(h.chain_id)))
     push(mut fields, merkle.bytes_of(amino_leaf_sint64(h.height)))
-    push(mut fields, merkle.bytes_of(amino_leaf_time_sec(h.time_sec)))
+    push(mut fields, merkle.bytes_of(amino_leaf_time(h.time_sec, h.time_nsec)))
     push(mut fields, merkle.bytes_of(amino_leaf_sint64(h.num_txs)))
     push(mut fields, merkle.bytes_of(amino_leaf_sint64(h.total_txs)))
     push(mut fields, merkle.bytes_of(amino_leaf_str(h.app_version)))
@@ -571,10 +577,65 @@ func empty_vote() Vote {
         round: 0,
         block_id: zero_block_id(),
         timestamp_sec: 0,
+        timestamp_nsec: 0,
         validator_address: crypto.zero_address(),
         validator_index: 0,
         signature: make([]u8, 0),
     }
+}
+
+// 1:1 upstream gnolang/gno/tm2/pkg/bft/state MedianTime / tmtime.WeightedMedian.
+// Computes the exact voting-power-weighted median (sec, nsec) across commit precommits.
+func commit_median_time(c Commit, vs Ref[ValidatorSet]) (i64, i64) {
+    if is_nil(vs) || len(c.precommits) == 0 {
+        return 0, 0
+    }
+    var secs []i64 = make([]i64, 0)
+    var nsecs []i64 = make([]i64, 0)
+    var weights []i64 = make([]i64, 0)
+    var total_vp i64 = 0
+    var i i64 = 0
+    for i < len(c.precommits) {
+        if i < len(c.has_vote) && c.has_vote[i] == 1 && i < len(vs.validators) {
+            vp := vs.validators[i].voting_power
+            total_vp = total_vp + vp
+            push(mut secs, c.precommits[i].timestamp_sec)
+            push(mut nsecs, c.precommits[i].timestamp_nsec)
+            push(mut weights, vp)
+        }
+        i++
+    }
+    if len(secs) == 0 {
+        return 0, 0
+    }
+    // Insertion sort ascending by (sec, nsec)
+    i = 1
+    for i < len(secs) {
+        ks := secs[i]
+        kn := nsecs[i]
+        kw := weights[i]
+        var j i64 = i - 1
+        for j >= 0 && (secs[j] > ks || (secs[j] == ks && nsecs[j] > kn)) {
+            secs[j + 1] = secs[j]
+            nsecs[j + 1] = nsecs[j]
+            weights[j + 1] = weights[j]
+            j--
+        }
+        secs[j + 1] = ks
+        nsecs[j + 1] = kn
+        weights[j + 1] = kw
+        i++
+    }
+    var median i64 = total_vp / 2
+    i = 0
+    for i < len(secs) {
+        if median <= weights[i] {
+            return secs[i], nsecs[i]
+        }
+        median = median - weights[i]
+        i++
+    }
+    return secs[len(secs) - 1], nsecs[len(nsecs) - 1]
 }
 
 func empty_commit() Commit {

@@ -1976,6 +1976,17 @@ func bc_exec_loop(
             push(mut stack, cl)
         case BC_LOAD_STDLIB_CONST:
             var scv Ref[GnoVal] = nil
+            if ins.sval == "keccak256" || ins.sval == "sha256" {
+                if ins.sval2 == "Size" {
+                    scv = val_int(32, "int")
+                    scv.is_const = 1
+                }
+            } else if ins.sval == "modexp" {
+                if ins.sval2 == "MaxOperandLen" {
+                    scv = val_int(1024, "int")
+                    scv.is_const = 1
+                }
+            }
             if ins.sval == "math" {
                 switch ins.sval2 {
                 case "MaxInt8": scv = val_int(127, "int")

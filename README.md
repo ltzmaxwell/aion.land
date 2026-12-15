@@ -6,9 +6,9 @@ A pure, zero-GC, capability-isolated, formally verified implementation of the **
 
 ## Why `aion.land`?
 
-1. **Real-World Verification of the Aion Language** — Proves [Aion](https://github.com/ltzmaxwell/aion) at full L1 systems scale: zero-GC memory safety (`0 leaks`), strict capability isolation (`caps strict` on 37/41 package modules), borrow/aliasing discipline, and **1,687 compositional SMT proof obligations** (`status=proven unknown=0`) across 43 certified packages.
-2. **Concrete Language-Level Gains (Backed by Upstream `gnolang/gno` History)** — Eliminates recurring Go-host bug classes by construction: canonical sorted `Map[K, V]` (`gnolang/gno#4580` map-order divergence impossible in host code), default trapping integer math + SMT proofs (`#6504`/`#6164`/`#6034`/`#6176`), transitive `caps strict` banning ambient clock/RNG/I/O, CoW + `mut` exclusivity (`#6011`/`#5431`), zero-GC native binaries (6.1 MB `gnoland` / 997 KB `gnokey`, 2.6–7.7 MB RSS), on-chain `gnoprove` contract verification, and deterministic BFT2 chaos shrinking.
-3. **Independent Second-Client Testbed for `gno.land`** — Passes bidirectional Go ↔ Pure-Aion differential testing (`scripts/diff_testbed.sh`), live encrypted TCP P2P interop (`scripts/mixed_p2p_test.sh`: X25519/ChaCha20-Poly1305/Ed25519 + `MempoolReactor` tx mined by real Go `gnoland`), and deploys/executes/renders **52/52 unmodified upstream production packages & realms** (`boards2/v0`, `wugnot`, `coins`, `blog`, `events`, `home`, `gov/dao/*/v0`, `grc20reg/v0`, `sys/users`).
+1. **Real-World Verification of the Aion Language** — Proves [Aion](https://github.com/ltzmaxwell/aion) at full L1 systems scale: zero-GC memory safety (`0 leaks`), strict capability isolation (`caps strict` on 37/41 package modules), borrow/aliasing + `!Send` thread-safety discipline, and **1,698 compositional SMT proof obligations** (`status=proven unknown=0`) across 43 certified packages.
+2. **Concrete Language-Level Gains (Backed by Upstream `gnolang/gno` History)** — Eliminates recurring Go-host bug classes by construction: canonical sorted `Map[K, V]` (`gnolang/gno#4580` map-order divergence impossible in host code), default trapping integer math + SMT proofs (`#6504`/`#6164`/`#6034`/`#6176`), transitive `caps strict` banning ambient clock/RNG/I/O, CoW + `mut` exclusivity + `!Send` snapshot-isolated 4-thread RPC (`#6011`/`#5431`: **5,641 req/s**, 7.93ms p50 / 16.73ms p99 at **5.7–5.9 MB RSS** vs. Go's 339–385 MB under 50 concurrent clients), indexed compacting persistent storage (`blocks.idx` 0ms cold reopen, 10k accounts + 500 blocks at **10.6 MB** peak RSS), on-chain `gnoprove` contract verification, and deterministic BFT2 chaos shrinking.
+3. **Independent Second-Client Testbed for `gno.land`** — Passes **live mixed Go ↔ Pure-Aion 2-validator 50/50 BFT2 consensus (`scripts/mixed_consensus_test.sh`: `MIXED_CONSENSUS_PASS`)**, bidirectional Go differential testing (`scripts/diff_testbed.sh`), encrypted TCP P2P interop (`scripts/mixed_p2p_test.sh`), **52/52 unmodified upstream production packages & realms** (`boards2/v0`, `wugnot`, `coins`, `blog`, `events`, `home`, `gov/dao/*/v0`, `grc20reg/v0`, `sys/users`), pure-Aion `crypto/keccak256`, `crypto/modexp` (EIP-198/7823), and `encoding/json` struct-tag reflection.
 
 See [`docs/WHY_AION_LAND.md`](docs/WHY_AION_LAND.md) for the rationale and [`docs/LANGUAGE_GAINS.md`](docs/LANGUAGE_GAINS.md) for the primary-source audit of upstream `gnolang/gno` bugs vs. Aion's guarantees (including honest caveats and remaining 1:1 differences).
 
@@ -52,9 +52,13 @@ make tm2-sim
 # Verify the auto-shrinker catches an injected BFT quorum bug
 make tm2-sim-bug
 
-# Full TM2 & aion.land verification gates
+# Full TM2, aion.land, & unified upstream drift gates
 make tm2-verify
 make aionland-verify
+bash scripts/ci_drift_gate.sh            # Runs ALL 9 gates end-to-end (GnoVM, TM2, Aion.land, live Go diff/P2P/consensus, benchmarks, 4-node testchain)
+bash scripts/mixed_consensus_test.sh     # Live 2-validator Go + Pure-Aion 50/50 BFT2 consensus co-validation
+bash scripts/bench_concurrent.sh         # Live 50-client concurrent RPC benchmark vs. Go
+bash scripts/bench_storage_scale.sh      # 10,000-account + 500-block indexed compacting storage scale benchmark
 
 # Boot a live 4-node BFT2 testchain + gnoweb explorer/playground (http://127.0.0.1:8888)
 bash scripts/testchain.sh up
