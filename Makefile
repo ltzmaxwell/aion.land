@@ -1,4 +1,4 @@
-.PHONY: build gnovm gnovm-test ledger tm2-verify aionland-verify tm2-sim tm2-sim-bug clean
+.PHONY: build gnovm gnovm-test ledger tm2-verify aionland-verify gnosight-certs tm2-sim tm2-sim-bug clean
 
 AION_ROOT ?= ../aion
 AIONC ?= $(AION_ROOT)/bin/aionc
@@ -27,6 +27,9 @@ tm2-verify: gnovm
 
 aionland-verify: gnovm tm2-verify
 	@AION_ROOT="$(AION_ROOT)" AIONC="$(AIONC)" STDLIB="$(STDLIB)" bash scripts/verify_aionland.sh
+
+gnosight-certs:
+	@AION_ROOT="$(AION_ROOT)" AIONC="$(AIONC)" STDLIB="$(STDLIB)" bash scripts/export_gnosight_certs.sh
 
 tm2-sim:
 	@$(AIONC) sim --seeds 1..200 --drop-bps 1500 --delay-ms 5..40 --partition --crash-wal apps/tm2-sim/main.ao

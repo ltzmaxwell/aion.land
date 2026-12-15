@@ -100,6 +100,17 @@ jobs:
         working-directory: aion.land
         run: bash scripts/verify_aionland.sh
 
+      - name: "[3b/5] Export Ed25519-Signed GnoSight Proof Certificates (aion/cert/v1)"
+        working-directory: aion.land
+        run: bash scripts/export_gnosight_certs.sh --out-dir /tmp/aionland-gnosight-certs
+
+      - name: Upload GnoSight aion/cert/v1 Proof Bundles
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aionland-gnosight-certs
+          path: /tmp/aionland-gnosight-certs/
+
       - name: "[4/5] Deterministic BFT2 Chaos Sim + Indexed Compacting Storage Scale Gate (10k accs + 500 blks)"
         working-directory: aion.land
         run: |

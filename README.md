@@ -100,6 +100,7 @@ make tm2-sim-bug
 # Full TM2 & aion.land verification (no upstream Go binaries required)
 make tm2-verify
 make aionland-verify
+make gnosight-certs                      # Emit Ed25519-signed `aion/cert/v1` proof bundles for tm2/gnovm/aionland (858 proven obligations) -> load into ltzmaxwell/gnosight
 bash scripts/bench_storage_scale.sh      # 10,000-account + 500-block indexed compacting storage scale benchmark
 
 # Upstream Go interop & unified drift gates (requires upstream gnoland/gnokey + GNOROOT_DIR)
