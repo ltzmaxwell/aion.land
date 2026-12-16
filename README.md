@@ -42,7 +42,7 @@ A pure, zero-GC, capability-isolated implementation of the **gno.land** blockcha
 
 ### 3. Capabilities Beyond Upstream `gno.land`
 
-- **On-Chain `gnoprove` Formal Contract Verification:** `VMKeeper` statically verifies `@requires`/`@ensures` contracts on `MsgAddPackage` (and live via `POST /vm/verify` in Playground), rejecting broken contracts in `DeliverTx` and attaching `cert_hash` badges to proven realms.
+- **On-Chain `gnoprove` Formal Contract Verification:** `VMKeeper` statically verifies `@requires`/`@ensures` contracts on `MsgAddPackage` (and live via `POST /vm/verify` in Playground), rejecting unproven contracts in `DeliverTx` and attaching `cert_hash` badges to proven realms. It models builtin integer types only (wraparound included) and refuses functions with loops, `switch`, `defer`, closures, `&x` or globals. `proven` needs no trust in callers; a proof that leans on `@requires`, which nothing checks at call time, is reported as `conditional` and gets no badge.
 - **Deterministic BFT2 Chaos Simulator & Auto-Shrinker:** `apps/tm2-sim` & `apps/tm2-chaos` fuzz 4-validator BFT2 consensus under packet drops, delays, partitions, and WAL crashes and automatically shrink minimal failing counterexamples (`make tm2-sim-bug`).
 - **Verifiable AI Precompile (`r/aion/ai_judge`, `r/aion/predict`):** Deterministic quantized transformer inference with Ed25519 receipts and 1-layer fraud-proof verification.
 
