@@ -1,0 +1,82 @@
+package vm
+
+// Each of these packages compiles in the VM but is not valid Gno, so it must not deploy.
+func test_deploy_refuses_ill_typed_packages() {
+    var tc Ref[TestChain] = tc_new("typecheck-deploy")
+    var bodies []str = make([]str, 0)
+    var wants []str = make([]str, 0)
+    push(mut bodies, "func F(x int) int {\n\tif x > 0 {\n\t\treturn 1\n\t}\n}\n")
+    push(mut wants, "missing return")
+    push(mut bodies, "func F() (int, int) { return 1 }\n")
+    push(mut wants, "return")
+    push(mut bodies, "type T struct {\n\ta int\n\ta string\n}\n")
+    push(mut wants, "duplicate field")
+    push(mut bodies, "type I interface { M(); N() }\ntype T struct{}\nfunc (T) M() {}\nvar V I = T{}\n")
+    push(mut wants, "does not implement")
+    push(mut bodies, "func F(cur realm) string { return 1 }\n")
+    push(mut wants, "cannot")
+    var i i64 = 0
+    for i < len(bodies) {
+        nm := "bad" + i64_to_str(i)
+        err := tc_deploy(mut tc, nm, "gno.land/r/demo/" + nm, "package " + nm + "\n" + bodies[i])
+        assert(str_find(err, "typecheck error: ") == 0 && str_find(err, wants[i]) > 0, nm + ": " + err)
+        assert(!vm_has_meta(tc.vmk, "gno.land/r/demo/" + nm))
+        _, rerr := tc_run(mut tc, "package main\n" + bodies[i] + "func main() {}\n")
+        assert(str_find(rerr, "typecheck error: ") == 0, nm + " run: " + rerr)
+        i++
+    }
+}
+
+// Names resolve across the files of the package and across its imports.
+func test_deploy_checks_the_whole_package() {
+    var tc Ref[TestChain] = tc_new("typecheck-whole")
+    var mp MemPackage = tc_pkg("two", "gno.land/r/demo/two", "package two\n\nimport \"strings\"\n\ntype Item struct{ Name string }\n\nfunc Up(s string) string { return strings.ToUpper(s) }\n")
+    push(mut mp.files, MemFile{name: "b.gno", body: "package two\n\nimport \"strings\"\n\nvar last Item\n\nfunc Set(cur realm, admin address, names ...string) string {\n\tif admin == \"\" || !admin.IsValid() {\n\t\tlast = Item{Name: strings.Join(names, \",\")}\n\t}\n\treturn Up(last.Name)\n}\n"})
+    _, err := tc_msg(mut tc, make_msg_add_package_data(VMMsgAddPackage{
+        creator: tc.alice, pkg: mp, send: make([]Coin, 0), max_deposit: ugnot_coins(5000000),
+    }), 5000000)
+    assert(err == "", err)
+
+    var bad MemPackage = tc_pkg("two2", "gno.land/r/demo/two2", "package two2\n\nfunc Up(s string) string { return s }\n")
+    push(mut bad.files, MemFile{name: "b.gno", body: "package two2\n\nfunc Set(cur realm) string { return Up(1, 2) }\n"})
+    _, berr := tc_msg(mut tc, make_msg_add_package_data(VMMsgAddPackage{
+        creator: tc.alice, pkg: bad, send: make([]Coin, 0), max_deposit: ugnot_coins(5000000),
+    }), 5000000)
+    assert(str_find(berr, "typecheck error: ") == 0, berr)
+
+    _, rerr := tc_run(mut tc, "package main\n\nimport \"gno.land/r/demo/two\"\n\nfunc main(cur realm) { println(two.Up(\"x\")) }\n")
+    assert(rerr == "", rerr)
+}
+
+func test_typecheck_gas_is_charged() {
+    var tc Ref[TestChain] = tc_new("typecheck-gas")
+    var body str = "package big\n"
+    var i i64 = 0
+    for i < 40 {
+        body = body + "func F" + i64_to_str(i) + "(a int) int { return a + " + i64_to_str(i) + " }\n"
+        i++
+    }
+    _, err := tc_msg(mut tc, make_msg_add_package_data(VMMsgAddPackage{
+        creator: tc.alice, pkg: tc_pkg("big", "gno.land/r/demo/big", body), send: make([]Coin, 0), max_deposit: ugnot_coins(5000000),
+    }), 9000)
+    assert(str_find(err, "out of gas") >= 0 || str_find(err, "insufficient gas") >= 0, err)
+    assert(!vm_has_meta(tc.vmk, "gno.land/r/demo/big"))
+}
+
+// The checker and compiler recurse on the syntax tree, so source too deep for the stack is an error.
+func test_deeply_nested_source_is_refused() {
+    var tc Ref[TestChain] = tc_new("typecheck-deep")
+    var sum str = "a"
+    var i i64 = 0
+    for i < 3000 {
+        sum = sum + "+a"
+        i++
+    }
+    body := "var a int = 1\n\nfunc F() int { return " + sum + " }\n"
+    err := tc_deploy(mut tc, "deep", "gno.land/r/demo/deep", "package deep\n\n" + body)
+    assert(str_find(err, "nesting depth exceeds limit") >= 0, err)
+    assert(!vm_has_meta(tc.vmk, "gno.land/r/demo/deep"))
+    _, rerr := tc_run(mut tc, "package main\n\n" + body + "\nfunc main() {}\n")
+    assert(str_find(rerr, "nesting depth exceeds limit") >= 0, rerr)
+    assert(tc_deploy(mut tc, "flat", "gno.land/r/demo/flat", "package flat\n\nfunc F(a int) int { return a + a + a + a + a + a + a + a + a + a }\n") == "")
+}

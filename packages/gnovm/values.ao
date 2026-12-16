@@ -159,6 +159,8 @@ type GnoMachine struct {
     panic_stack       []GnoStackFrame
     bank_coins        Map[str, i64]
     bc_prog           Ref[BcProgram]
+    ast_engine        i64
+    deploy_file_name  str
     max_alloc         i64
     alloc_bytes       i64
     chain_id          str
@@ -221,6 +223,99 @@ func make_val(kind i64, tname str) Ref[GnoVal] {
         realm_prev: -1,
         bc_fn_id: -1,
     })
+}
+
+// Header copy of `v` (slices and maps are copy-on-write); child cells are shared with the original.
+func val_dup(v Ref[GnoVal]) Ref[GnoVal] {
+    return new(GnoVal{
+        kind: v.kind,
+        type_name: v.type_name,
+        elem_type: v.elem_type,
+        key_type: v.key_type,
+        ival: v.ival,
+        fval: v.fval,
+        sval: v.sval,
+        elems: v.elems,
+        arr_cell: v.arr_cell,
+        offset: v.offset,
+        length: v.length,
+        capacity: v.capacity,
+        target_cell: v.target_cell,
+        field_names: v.field_names,
+        field_cells: v.field_cells,
+        field_tags: v.field_tags,
+        field_embedded: v.field_embedded,
+        map_entries: v.map_entries,
+        map_key_cells: v.map_key_cells,
+        map_keys: v.map_keys,
+        pkg_name: v.pkg_name,
+        fn_decl: v.fn_decl,
+        fn_lit: v.fn_lit,
+        env_id: v.env_id,
+        bound_recv: v.bound_recv,
+        fn_id: v.fn_id,
+        is_method_val: v.is_method_val,
+        is_method_expr: v.is_method_expr,
+        bind_pkg: v.bind_pkg,
+        owner_pkg: v.owner_pkg,
+        def_pkg: v.def_pkg,
+        is_readonly: v.is_readonly,
+        is_global: v.is_global,
+        ro_tainted: v.ro_tainted,
+        ro_written_pkg: v.ro_written_pkg,
+        alloc_gen: v.alloc_gen,
+        maker_pkg: v.maker_pkg,
+        maker_ro: v.maker_ro,
+        has_unexported: v.has_unexported,
+        crossing_stamp: v.crossing_stamp,
+        object_id: v.object_id,
+        iface_slot: v.iface_slot,
+        is_const: v.is_const,
+        realm_addr: v.realm_addr,
+        realm_prev: v.realm_prev,
+        realm_cross_id: v.realm_cross_id,
+        is_pinned: v.is_pinned,
+        is_subrealm: v.is_subrealm,
+        bc_fn_id: v.bc_fn_id,
+        bc_upvals: v.bc_upvals,
+    })
+}
+
+// Appends every heap cell `v` refers to. `lazy` zero arrays (arr_cell == -2) hold none.
+func val_child_cells(m Ref[GnoMachine], v Ref[GnoVal], mut out []i64) {
+    if is_nil(v) { return }
+    var i i64 = 0
+    for i < len(v.elems) {
+        push(mut out, v.elems[i])
+        i++
+    }
+    if v.kind == 5 && v.arr_cell >= 0 { push(mut out, v.arr_cell) }
+    if v.kind == 6 {
+        fks := map_keys(v.field_cells)
+        var fi i64 = 0
+        for fi < len(fks) {
+            push(mut out, map_get(v.field_cells, fks[fi]))
+            fi++
+        }
+    }
+    if v.kind == 7 && v.target_cell >= 0 { push(mut out, v.target_cell) }
+    if v.kind == 8 {
+        mks := map_keys(v.map_entries)
+        var mi i64 = 0
+        for mi < len(mks) {
+            push(mut out, map_get(v.map_entries, mks[mi]))
+            if map_has(v.map_key_cells, mks[mi]) == 1 { push(mut out, map_get(v.map_key_cells, mks[mi])) }
+            mi++
+        }
+    }
+    if v.kind == 9 {
+        if v.bound_recv >= 0 { push(mut out, v.bound_recv) }
+        var ui i64 = 0
+        for ui < len(v.bc_upvals) {
+            push(mut out, v.bc_upvals[ui])
+            ui++
+        }
+    }
 }
 
 func val_nil() Ref[GnoVal] {
@@ -565,6 +660,8 @@ func val_copy(mut m Ref[GnoMachine], v Ref[GnoVal]) Ref[GnoVal] {
         cp.ival = v.ival
         cp.sval = v.sval
         cp.is_pinned = v.is_pinned
+        cp.realm_addr = v.realm_addr
+        cp.is_subrealm = v.is_subrealm
         cp.has_unexported = v.has_unexported
         cp.owner_pkg = alloc_owner_pkg(m)
         cp.alloc_gen = m.frame_alloc_gen

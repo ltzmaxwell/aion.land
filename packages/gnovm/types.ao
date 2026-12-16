@@ -603,6 +603,75 @@ func tc_resolve_underlying(tc Ref[TypeCheckCtx], t Ref[GnoType], depth i64) Ref[
     return t
 }
 
+// Inside its function a variadic parameter `...T` is an ordinary `[]T`.
+func tc_param_local_ty(t Ref[GnoType]) Ref[GnoType] {
+    if !is_nil(t) && t.kind == 8 {
+        return new(GnoType{kind: 2, elem: t.elem, params: make([]Ref[GnoType], 0), rets: make([]Ref[GnoType], 0), fields: make([]Ref[GnoField], 0)})
+    }
+    return t
+}
+
+// Rewrites a type written inside imported package `pkg` so its local names read `pkg.Name`.
+func tc_qualify_ext(t Ref[GnoType], pkg str, depth i64) Ref[GnoType] {
+    if is_nil(t) || depth > 8 { return t }
+    if t.kind == 0 {
+        if len(t.pkg) > 0 || is_builtin_type_name(t.name) == 1 { return t }
+        return new_type_named(pkg, t.name)
+    }
+    var ps []Ref[GnoType] = make([]Ref[GnoType], 0)
+    var i i64 = 0
+    for i < len(t.params) {
+        push(mut ps, tc_qualify_ext(t.params[i], pkg, depth + 1))
+        i++
+    }
+    var rs []Ref[GnoType] = make([]Ref[GnoType], 0)
+    i = 0
+    for i < len(t.rets) {
+        push(mut rs, tc_qualify_ext(t.rets[i], pkg, depth + 1))
+        i++
+    }
+    return new(GnoType{
+        kind: t.kind, is_mut: t.is_mut, is_scoped: t.is_scoped, pkg: t.pkg, name: t.name, arr_len: t.arr_len,
+        elem: tc_qualify_ext(t.elem, pkg, depth + 1), key_ty: tc_qualify_ext(t.key_ty, pkg, depth + 1),
+        params: ps, rets: rs, fields: t.fields,
+    })
+}
+
+// 1 if `e` is a `+` chain holding a string literal, so the whole expression is a string.
+func tc_is_str_concat(e Ref[GnoExpr]) i64 {
+    if is_nil(e) { return 0 }
+    if e.kind == 3 { return 1 }
+    if e.kind == 8 && e.op == "+" && (tc_is_str_concat(e.x) == 1 || tc_is_str_concat(e.y) == 1) { return 1 }
+    return 0
+}
+
+// Marks the packages a constant initialiser selects from as used.
+func tc_mark_const_imports(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr]) i64 {
+    if is_nil(e) { return 0 }
+    if e.kind == 10 && !is_nil(e.x) && e.x.kind == 1 && map_has(tc.imports_map, e.x.name) == 1 { map_set(mut tc.used_imports, e.x.name, 1) }
+    tc_mark_const_imports(mut tc, e.x)
+    tc_mark_const_imports(mut tc, e.y)
+    var i i64 = 0
+    for i < len(e.args) {
+        tc_mark_const_imports(mut tc, e.args[i])
+        i++
+    }
+    return 0
+}
+
+// Basic type name under `t`. An imported type reads as "interface{}" (not known here), `address` as string.
+func tc_operand_basic(t Ref[GnoType]) str {
+    if len(t.pkg) > 0 { return "interface{}" }
+    if t.name == "address" { return "string" }
+    return tc_canon_basic(t.name)
+}
+
+func tc_underlying_name(tc Ref[TypeCheckCtx], t Ref[GnoType]) str {
+    ut := tc_resolve_underlying(tc, t, 0)
+    if !is_nil(ut) && ut.kind == 0 && len(ut.pkg) == 0 { return ut.name }
+    return t.name
+}
+
 func tc_canon_basic(name str) str {
     if name == "byte" {
         return "uint8"
@@ -1056,6 +1125,10 @@ func tc_check_assign_compat(mut tc Ref[TypeCheckCtx], dst Ref[GnoType], rhs Ref[
     }
     // Distinct named types are not assignable to each other; distinct underlying types are never assignable
     rut := tc_resolve_underlying(tc, rt, 0)
+    // An imported type's underlying type is not known here.
+    if (!is_nil(dut) && dut.kind == 0 && len(dut.pkg) > 0 && rt.kind != 0) || (!is_nil(rut) && rut.kind == 0 && len(rut.pkg) > 0 && dst.kind != 0) {
+        return 0
+    }
     duc := tc_canon_type(tc, dut, 0)
     ruc := tc_canon_type(tc, rut, 0)
     var dst_def i64 = 0
@@ -1318,7 +1391,7 @@ func tc_is_predeclared_ident(name str) i64 {
         return 1
     }
     switch name {
-    case "true", "false", "nil", "iota", "error", "any", "comparable", "realm", "address", "byte", "rune", "complex64", "complex128", "uintptr":
+    case "true", "false", "nil", "iota", "error", "any", "comparable", "realm", "address", "istypednil", "byte", "rune", "complex64", "complex128", "uintptr":
         return 1
     default:
         return 0
@@ -1717,7 +1790,7 @@ func const_eval_expr(tc Ref[TypeCheckCtx], e Ref[GnoExpr], iota_val i64, local_c
                     return new(ConstEvalRes{ok: 0, is_int: 0, ival: 0, sval: "", err: "", code: ""})
                 }
                 if b >= 63 {
-                    return new(ConstEvalRes{ok: 1, is_int: 1, ival: 0, sval: "", err: "", code: ""})
+                    return new(ConstEvalRes{ok: 0, is_int: 0, ival: 0, sval: "", err: "", code: ""})
                 }
                 return new(ConstEvalRes{ok: 1, is_int: 1, ival: a << b, sval: "", err: "", code: ""})
             case ">>":
@@ -2570,7 +2643,7 @@ func tc_expr_type(tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoT
                             if rt9.kind == 1 && !is_nil(rt9.elem) && rt9.elem.kind == 0 && len(rt9.elem.pkg) == 0 && is_builtin_type_name(rt9.elem.name) == 0 {
                                 return new(GnoType{kind: 1, elem: new_type_named(e.x.x.name, rt9.elem.name)})
                             }
-                            return rt9
+                            return tc_qualify_ext(rt9, e.x.x.name, 0)
                         }
                     }
                 }
@@ -2787,7 +2860,15 @@ func tc_expr_type(tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoT
                     else { me_ext_type = 1 }
                 }
             } else if e.x.kind == 10 && !is_nil(e.x.x) && e.x.x.kind == 1 && map_has(tc.imports_map, e.x.x.name) == 1 && is_exported_name(e.x.name) == 1 && map_has(locals, e.x.x.name) == 0 {
-                me_ext_type = 1
+                ipx10 := map_get(tc.imports_map, e.x.x.name)
+                if map_has(tc.ext_pkgs, ipx10) == 1 {
+                    epx10 := map_get(tc.ext_pkgs, ipx10)
+                    if map_has(epx10.structs, e.x.name) == 1 || map_has(epx10.ifaces, e.x.name) == 1 || map_has(epx10.types, e.x.name) == 1 || map_has(epx10.aliases, e.x.name) == 1 {
+                        me_ext_type = 1
+                    }
+                } else if ipx10 == "time" && (e.x.name == "Time" || e.x.name == "Duration" || e.x.name == "Month") {
+                    me_ext_type = 1
+                }
             }
             if len(me_tn) > 0 && map_has(tc.pkg_methods, me_tn + "." + e.name) == 1 {
                 mfn10 := map_get(tc.pkg_methods, me_tn + "." + e.name)
@@ -3017,8 +3098,12 @@ func classify_operand(tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[
         if !is_nil(bt) && bt.kind == 0 && bt.name == "string" {
             return new(GnoOperand{mode: 7, in_map_val: 0, is_str_elem: 1, ty: new_type_named("", "byte"), desc: desc})
         }
-        if !is_nil(bt) && bt.kind == 2 {
-            return new(GnoOperand{mode: 5, in_map_val: 0, is_str_elem: 0, ty: bt.elem, desc: desc})
+        if !is_nil(bt) && (bt.kind == 2 || bt.kind == 1) {
+            return new(GnoOperand{mode: 5, in_map_val: 0, is_str_elem: 0, ty: tc_expr_type(tc, e, locals), desc: desc})
+        }
+        // The result type of a call through a func value is not tracked: the compiler decides.
+        if is_nil(bt) && !is_nil(e.x) && e.x.kind == 9 {
+            return new(GnoOperand{mode: 5, in_map_val: 0, is_str_elem: 0, ty: nil, desc: desc})
         }
         if tc_in_map_value(tc, e, locals) == 1 {
             return new(GnoOperand{mode: 7, in_map_val: 1, is_str_elem: 0, ty: nil, desc: desc})
@@ -3037,7 +3122,7 @@ func classify_operand(tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[
             return new(GnoOperand{mode: 5, in_map_val: 0, is_str_elem: 0, ty: nil, desc: desc})
         }
         bt := tc_resolve_underlying(tc, tc_expr_type(tc, e.x, locals), 0)
-        if !is_nil(bt) && bt.kind == 1 {
+        if (!is_nil(bt) && bt.kind == 1) || (is_nil(bt) && !is_nil(e.x) && e.x.kind == 9) {
             return new(GnoOperand{mode: 5, in_map_val: 0, is_str_elem: 0, ty: tc_expr_type(tc, e, locals), desc: desc})
         }
         base_op := classify_operand(tc, e.x, locals, local_consts)
@@ -3327,6 +3412,28 @@ func tc_find_ptr_method_promoted(tc Ref[TypeCheckCtx], tname str, mname str, dep
     return 0
 }
 
+// Embedding depth at which `tname` first has method `mname`; the shallowest one is promoted. 99 if none.
+func tc_method_depth(tc Ref[TypeCheckCtx], tname str, mname str, depth i64) i64 {
+    if depth > 8 || len(tname) == 0 { return 99 }
+    if map_has(tc.pkg_methods, tname + "." + mname) == 1 { return 0 }
+    var best i64 = 99
+    if map_has(tc.pkg_structs, tname) == 1 {
+        sd := map_get(tc.pkg_structs, tname)
+        var fi i64 = 0
+        for fi < len(sd.fields) {
+            fty := sd.fields[fi].ty
+            if sd.fields[fi].is_embedded == 1 && !is_nil(fty) {
+                var en str = fty.name
+                if fty.kind == 1 && !is_nil(fty.elem) { en = fty.elem.name }
+                d := 1 + tc_method_depth(tc, en, mname, depth + 1)
+                if d < best { best = d }
+            }
+            fi++
+        }
+    }
+    return best
+}
+
 func tc_type_has_method(tc Ref[TypeCheckCtx], tname str, is_ptr i64, mname str, depth i64) Ref[GnoFuncDecl] {
     if depth > 8 || len(tname) == 0 { return nil }
     if map_has(tc.pkg_methods, tname + "." + mname) == 1 {
@@ -3349,6 +3456,7 @@ func tc_type_has_method(tc Ref[TypeCheckCtx], tname str, is_ptr i64, mname str, 
         }
         var found_em Ref[GnoFuncDecl] = nil
         var found_cnt i64 = 0
+        var found_d i64 = 99
         var fi i64 = 0
         for fi < len(sd.fields) {
             fld := sd.fields[fi]
@@ -3360,8 +3468,16 @@ func tc_type_has_method(tc Ref[TypeCheckCtx], tname str, is_ptr i64, mname str, 
                     em = tc_type_has_method(tc, fld.ty.name, is_ptr, mname, depth + 1)
                 }
                 if !is_nil(em) {
-                    found_em = em
-                    found_cnt = found_cnt + 1
+                    var en str = fld.ty.name
+                    if fld.ty.kind == 1 { en = fld.ty.elem.name }
+                    ed := tc_method_depth(tc, en, mname, 0)
+                    if ed < found_d {
+                        found_d = ed
+                        found_em = em
+                        found_cnt = 1
+                    } else if ed == found_d {
+                        found_cnt = found_cnt + 1
+                    }
                 }
             }
             fi++
@@ -3383,7 +3499,7 @@ func tc_type_implements_iface(tc Ref[TypeCheckCtx], src_ty Ref[GnoType], ifd Ref
         base = base.elem
     }
     // Pointer to interface NEVER implements any non-empty interface
-    if is_ptr == 1 && (base.kind == 7 || (base.kind == 0 && (base.name == "any" || base.name == "error" || map_has(tc.pkg_ifaces, base.name) == 1))) {
+    if is_ptr == 1 && (base.kind == 7 || (base.kind == 0 && len(base.pkg) == 0 && (base.name == "any" || base.name == "error" || map_has(tc.pkg_ifaces, base.name) == 1))) {
         return "type " + tc_qual_type_str(tc, src_ty) + " is pointer to interface, not interface"
     }
     // Anonymous interface -> check explicit method set if no embedded interfaces
@@ -3515,6 +3631,34 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
         return 1
     }
     switch e.kind {
+    case 7:
+        return tc_mark_uses_unary(mut tc, e, locals, local_consts, mut used_locals)
+    case 8:
+        return tc_mark_uses_binary(mut tc, e, locals, local_consts, mut used_locals)
+    case 9:
+        return tc_mark_uses_call(mut tc, e, locals, local_consts, mut used_locals)
+    case 10:
+        return tc_mark_uses_selector(mut tc, e, locals, local_consts, mut used_locals)
+    case 11:
+        return tc_mark_uses_index(mut tc, e, locals, local_consts, mut used_locals)
+    case 12:
+        return tc_mark_uses_slice(mut tc, e, locals, local_consts, mut used_locals)
+    case 13:
+        return tc_mark_uses_lit(mut tc, e, locals, local_consts, mut used_locals)
+    case 14:
+        return tc_mark_uses_func_lit(mut tc, e, locals, local_consts, mut used_locals)
+    case 15, 16:
+        return tc_mark_uses_type_expr(mut tc, e, locals, local_consts, mut used_locals)
+    case 17:
+        return tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
+    }
+    return tc_mark_uses_leaf(mut tc, e, locals, local_consts, mut used_locals)
+}
+
+// One function per kind of expression: a nested expression then stacks only the
+// temporaries of the kinds it uses.
+func tc_mark_uses_leaf(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 1:
         if e.name == "_" {
             tc_report(mut tc, e.line, "CodeCannotAssign", "cannot use _ as value or type")
@@ -3585,6 +3729,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 tc_report(mut tc, e.line, "CodeInvalidLit", rerr)
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_unary(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 7:
         tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
         tc_check_single_value_operand(mut tc, e.x, locals)
@@ -3712,6 +3862,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_binary(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 8:
         tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
         tc_mark_uses_expr(mut tc, e.y, locals, local_consts, mut used_locals)
@@ -4073,9 +4229,9 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                         }
                     }
                     if (e.op == "==" || e.op == "!=") && l_untyped == 0 && r_untyped == 0 {
-                        if lc == "error" && is_builtin_type_name(rc) == 1 {
+                        if lc == "error" && rc != "error" && is_builtin_type_name(rc) == 1 {
                             tc_report(mut tc, e.line, "CodeInvalidOp", "invalid operation: " + tc_expr_desc(e) + " (mismatched types " + lc + " and " + rc + "); invalid operation: (mismatched types " + rc + " and .uverse.error); invalid operation: (mismatched types .uverse.error and " + rc + ")")
-                        } else if rc == "error" && is_builtin_type_name(lc) == 1 {
+                        } else if rc == "error" && lc != "error" && is_builtin_type_name(lc) == 1 {
                             tc_report(mut tc, e.line, "CodeInvalidOp", "invalid operation: " + tc_expr_desc(e) + " (mismatched types " + lc + " and " + rc + "); invalid operation: (mismatched types " + lc + " and .uverse.error)")
                         }
                     } else if (e.op == "==" || e.op == "!=") && ((l_untyped == 1 && rc == "error") || (r_untyped == 1 && lc == "error")) {
@@ -4102,7 +4258,7 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                             tc_report(mut tc, e.line, "CodeInvalidOp", "invalid operation: " + tc_expr_desc(e) + " (mismatched types " + lc + " and " + rc + ")")
                         }
                     }
-                    if (tc_canon_basic(lut.name) == "string" && tc_canon_basic(rut.name) != "string" && tc_canon_basic(rut.name) != "interface{}" && tc_canon_basic(rut.name) != "error") || (tc_canon_basic(rut.name) == "string" && tc_canon_basic(lut.name) != "string" && tc_canon_basic(lut.name) != "interface{}" && tc_canon_basic(lut.name) != "error") {
+                    if (tc_operand_basic(lut) == "string" && tc_operand_basic(rut) != "string" && tc_operand_basic(rut) != "interface{}" && tc_operand_basic(rut) != "error") || (tc_operand_basic(rut) == "string" && tc_operand_basic(lut) != "string" && tc_operand_basic(lut) != "interface{}" && tc_operand_basic(lut) != "error") {
                         var sc_code str = "CodeInvalidOp"
                         if l_untyped == 1 || r_untyped == 1 { sc_code = "CodeInvalidOpCheckOnly" }
                         tc_report(mut tc, e.line, sc_code, "invalid operation: " + tc_expr_desc(e) + " (mismatched types " + lc + " and " + rc + "); invalid operation: (mismatched types " + lc + " and " + rc + ")")
@@ -4134,8 +4290,8 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                         }
                     }
                     if e.op == "==" || e.op == "!=" {
-                        lbn := tc_canon_basic(lut.name)
-                        rbn := tc_canon_basic(rut.name)
+                        lbn := tc_operand_basic(lut)
+                        rbn := tc_operand_basic(rut)
                         if (lbn == "bool" && rbn != "bool" && rbn != "interface{}" && rbn != "error") || (rbn == "bool" && lbn != "bool" && lbn != "interface{}" && lbn != "error") {
                             tc_report(mut tc, e.line, "CodeInvalidOp", "invalid operation: " + tc_expr_desc(e) + " (mismatched types " + lbn + " and " + rbn + ")")
                         } else if (lbn == "string" && rbn != "string" && rbn != "interface{}" && rbn != "error") || (rbn == "string" && lbn != "string" && lbn != "interface{}" && lbn != "error") {
@@ -4289,6 +4445,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_call(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 9:
         tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
         // Type conversion checks: multi-arg `T(a, b)`, `T(nil)`, fractional float -> int, float(1<<x)
@@ -4443,7 +4605,7 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                             if len(e1_sc) > 0 && len(e2_sc) > 0 && e1_sc != e2_sc {
                                 tc_report(mut tc, e.line, "CodeAssignability", "cannot convert " + tc_expr_desc(e.args[0]) + " (of type " + type_to_str(at_sc) + ") to type " + type_to_str(conv_ty))
                             }
-                        } else if e.args[0].kind == 2 || e.args[0].kind == 4 || e.args[0].kind == 5 || e.args[0].kind == 18 || (e.args[0].kind == 8 && (e.args[0].op == "+" || e.args[0].op == "-" || e.args[0].op == "*" || e.args[0].op == "/" || e.args[0].op == "<<" || e.args[0].op == ">>")) {
+                        } else if e.args[0].kind == 2 || e.args[0].kind == 4 || e.args[0].kind == 5 || e.args[0].kind == 18 || (e.args[0].kind == 8 && tc_is_str_concat(e.args[0]) == 0 && (e.args[0].op == "+" || e.args[0].op == "-" || e.args[0].op == "*" || e.args[0].op == "/" || e.args[0].op == "<<" || e.args[0].op == ">>")) {
                             tc_report(mut tc, e.line, "CodeAssignability", "cannot convert " + tc_expr_desc(e.args[0]) + " to type " + type_to_str(conv_ty))
                         }
                     } else if !is_nil(cut) && cut.kind == 7 && len(cut.fields) > 0 {
@@ -4585,7 +4747,9 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 cd0 := tc_resolve_underlying(tc, tc_expr_type(tc, e.args[0], locals), 0)
                 cs1 := tc_resolve_underlying(tc, tc_expr_type(tc, e.args[1], locals), 0)
                 if !is_nil(cd0) && !is_nil(cs1) {
-                    if cd0.kind != 2 && cd0.kind != 8 && tc_is_interface_type(tc, cd0) == 0 {
+                    if (cd0.kind == 0 && len(cd0.pkg) > 0) || (cs1.kind == 0 && len(cs1.pkg) > 0) {
+                        _ = 0
+                    } else if cd0.kind != 2 && cd0.kind != 8 && tc_is_interface_type(tc, cd0) == 0 {
                         tc_report(mut tc, e.line, "CodeInvalidOpCheckOnly", "copy expects slice arguments; first argument is " + type_to_str(cd0))
                     } else if cd0.kind == 2 && !is_nil(cd0.elem) {
                         if cs1.kind == 2 && !is_nil(cs1.elem) {
@@ -5063,6 +5227,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
             tc_mark_uses_expr(mut tc, arg, locals, local_consts, mut used_locals)
             ai++
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_selector(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 10:
         if e.name == "_" {
             tc_report(mut tc, e.line, "CodeCannotAssign", "cannot refer to blank field _")
@@ -5143,7 +5313,7 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
             if !is_nil(sbt10) && sbt10.kind == 1 && !is_nil(sbt10.elem) && tc_is_interface_type(tc, sbt10.elem) == 1 {
                 tc_report(mut tc, e.line, "CodeUndefined", tc_expr_desc(e.x) + "." + e.name + " undefined (type *" + type_to_str(sbt10.elem) + " is pointer to interface, not interface)")
             }
-            if !is_nil(sbt10) && sbt10.kind == 0 && len(sbt10.pkg) == 0 && sbt10.name != "error" && sbt10.name != "any" && is_builtin_type_name(sbt10.name) == 1 {
+            if !is_nil(sbt10) && sbt10.kind == 0 && len(sbt10.pkg) == 0 && sbt10.name != "error" && sbt10.name != "any" && is_builtin_type_name(sbt10.name) == 1 && !(sbt10.name == "address" && (e.name == "String" || e.name == "IsValid")) {
                 if !(e.x.kind == 1 && e.x.name == sbt10.name) {
                     tc_report(mut tc, e.line, "CodeUndefined", tc_expr_desc(e.x) + "." + e.name + " undefined (type " + sbt10.name + " has no field or method " + e.name + ")")
                 }
@@ -5288,6 +5458,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_index(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 11:
         if !is_nil(e.x) && e.x.kind == 1 && map_has(locals, e.x.name) == 0 && map_has(tc.pkg_vars, e.x.name) == 0 && map_has(tc.consts, e.x.name) == 0 && map_has(tc.pkg_funcs, e.x.name) == 0 && is_builtin_func_name(e.x.name) == 1 {
             tc_report(mut tc, e.line, "CodeBuiltinNotCalled", "cannot index " + e.x.name + "; use of builtin " + e.x.name + " not in function call")
@@ -5359,6 +5535,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_slice(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 12:
         tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
         tc_mark_uses_expr(mut tc, e.y, locals, local_consts, mut used_locals)
@@ -5478,6 +5660,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_lit(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 13:
         if !is_nil(e.ty) {
             // Outermost [...]T is legal on a composite literal; only check its element type
@@ -5924,6 +6112,9 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
         var ki0 i64 = 0
         for ki0 < len(e.keys) {
             kn := e.keys[ki0]
+            if len(kn) == 0 && ki0 < len(e.key_exprs) && !is_nil(e.key_exprs[ki0]) && e.key_exprs[ki0].kind != 13 {
+                tc_mark_uses_expr(mut tc, e.key_exprs[ki0], locals, local_consts, mut used_locals)
+            }
             if len(kn) > 0 {
                 if map_has(locals, kn) == 1 {
                     map_set(mut used_locals, kn, 1)
@@ -5931,7 +6122,7 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                     if is_seq_lit == 1 && str_byte(kn, 0) == 45 {
                         tc_report(mut tc, e.line, "CodeInvalidIndex", "index must be non-negative integer constant")
                     }
-                    if map_has(seen_ck, kn) == 1 {
+                    if map_has(seen_ck, kn) == 1 && kn != "nil" {
                         tc_report(mut tc, e.line, "CodeDuplicateCase", "duplicate key " + kn + " in composite literal")
                     } else {
                         map_set(mut seen_ck, kn, 1)
@@ -5945,6 +6136,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
             tc_mark_uses_expr(mut tc, e.args[ci], locals, local_consts, mut used_locals)
             ci++
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_func_lit(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 14:
         var sub_locals Map[str, Ref[GnoType]] = make(Map[str, Ref[GnoType]])
         ks := map_keys(locals)
@@ -5964,12 +6161,13 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
             if len(e.fn_params[pi].name) > 0 {
-                map_set(mut sub_locals, e.fn_params[pi].name, pt_fl)
+                map_set(mut sub_locals, e.fn_params[pi].name, tc_param_local_ty(pt_fl))
             }
             pi++
         }
         var ri0 i64 = 0
         for ri0 < len(e.fn_rets) {
+            check_type_shape(mut tc, e.fn_rets[ri0].ty, e.line)
             if len(e.fn_rets[ri0].name) > 0 {
                 map_set(mut sub_locals, e.fn_rets[ri0].name, e.fn_rets[ri0].ty)
             }
@@ -6023,6 +6221,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
             }
             tc_report(mut tc, mr_ln, "CodeMissingReturn", "missing return at end of function")
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_type_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 15:
         if !is_nil(e.ty) && e.ty.name == "type" {
             tc_report(mut tc, e.line, "CodeInvalidOp", "use of .(type) outside type switch")
@@ -6187,7 +6391,7 @@ func tc_check_stmt(
                 }
                 cv := const_eval_expr(tc, st.rhs[ri], 0, local_consts)
                 if cv.ok == 1 && cv.is_int == 1 {
-                    ov := check_const_representable_ex(st.ty.name, cv.ival, cv.is_u64)
+                    ov := check_const_representable_ex(tc_underlying_name(tc, st.ty), cv.ival, cv.is_u64)
                     if len(ov) > 0 {
                         tc_report(mut tc, st.line, "CodeConstOverflow", ov)
                     }
@@ -6268,7 +6472,7 @@ func tc_check_stmt(
                     tc_report(mut tc, st.line, ex_lc.code, ex_lc.err)
                 } else if cv.ok == 1 {
                     if !is_nil(st.ty) && st.ty.kind == 0 && cv.is_int == 1 {
-                        ov := check_const_representable_ex(st.ty.name, cv.ival, cv.is_u64)
+                        ov := check_const_representable_ex(tc_underlying_name(tc, st.ty), cv.ival, cv.is_u64)
                         if len(ov) > 0 {
                             tc_report(mut tc, st.line, "CodeConstOverflow", ov)
                         }
@@ -7237,6 +7441,10 @@ func tc_collect_expr_refs(e Ref[GnoExpr], shadowed Map[str, i64], ifaces_set Map
         tc_collect_expr_refs(e.x, shadowed, ifaces_set, mut refs)
         var is_if_conv i64 = 0
         if !is_nil(e.x) && e.x.kind == 9 && !is_nil(e.x.x) && e.x.x.kind == 1 && map_has(ifaces_set, e.x.x.name) == 1 {
+            is_if_conv = 1
+        }
+        // `pkg.F` names a function of an import, not a method.
+        if !is_nil(e.x) && e.x.kind == 1 && map_has(shadowed, e.x.name) == 0 && map_has(ifaces_set, e.x.name) == 1 && map_get(ifaces_set, e.x.name) == 2 {
             is_if_conv = 1
         }
         if is_if_conv == 0 && len(e.name) > 0 && e.name != "_" {
@@ -8639,6 +8847,7 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
                 if eff_init.kind == 4 && (eff_init.text == "'" || len(eff_init.text) == 0) {
                     tc_report(mut tc, vd.line, "CodeInvalidLit", "illegal rune literal")
                 }
+                tc_mark_const_imports(mut tc, eff_init)
                 if eff_init.kind == 1 && map_has(tc.imports_map, eff_init.name) == 1 {
                     tc_report(mut tc, vd.line, "CodeNotExpression", "use of package " + eff_init.name + " without selector")
                 } else if (eff_init.kind == 1 && map_has(tc.pkg_vars, eff_init.name) == 1) ||
@@ -8708,7 +8917,7 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
                     tc_report(mut tc, vd.line, ex_pc.code, ex_pc.err)
                 } else if cv.ok == 1 {
                     if !is_nil(eff_ty) && eff_ty.kind == 0 && cv.is_int == 1 {
-                        ov := check_const_representable_ex(eff_ty.name, cv.ival, cv.is_u64)
+                        ov := check_const_representable_ex(tc_underlying_name(tc, eff_ty), cv.ival, cv.is_u64)
                         if len(ov) > 0 {
                             tc_report(mut tc, vd.line, "CodeConstOverflow", ov)
                         }
@@ -8823,7 +9032,7 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
                 if len(cv.err) > 0 {
                     tc_report(mut tc, vd.line, cv.code, cv.err)
                 } else if cv.ok == 1 && cv.is_int == 1 {
-                    ov := check_const_representable_ex(vd.ty.name, cv.ival, cv.is_u64)
+                    ov := check_const_representable_ex(tc_underlying_name(tc, vd.ty), cv.ival, cv.is_u64)
                     if len(ov) > 0 {
                         tc_report(mut tc, vd.line, "CodeConstOverflow", ov)
                     }
@@ -8844,6 +9053,12 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
             map_set(mut ifaces_set, f.ifaces[ifi_s].name, 1)
         }
         ifi_s++
+    }
+    imp_names := map_keys(tc.imports_map)
+    var ini i64 = 0
+    for ini < len(imp_names) {
+        map_set(mut ifaces_set, imp_names[ini], 2)
+        ini++
     }
     var vc0 i64 = 0
     var prev_v_line i64 = -1
@@ -8990,7 +9205,11 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
             }
         }
         if f.pkg_name == "main" && fn.has_recv == 0 && fn.name == "main" {
-            if len(fn.params) > 0 || len(fn.rets) > 0 {
+            var is_gno_main_realm i64 = 0
+            if tc.is_gno == 1 && len(fn.params) == 1 && !is_nil(fn.params[0].ty) && fn.params[0].ty.kind == 0 && fn.params[0].ty.name == "realm" && len(fn.rets) == 0 {
+                is_gno_main_realm = 1
+            }
+            if is_gno_main_realm == 0 && (len(fn.params) > 0 || len(fn.rets) > 0) {
                 tc_report(mut tc, fn.line, "CodeInvalidInitSig", "func main must have no arguments and no return values")
             }
         }
@@ -9070,6 +9289,8 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
         fn := f.funcs[fi3]
         if fn.has_body == 1 {
             tc.local_const_vals = make(Map[str, Ref[GnoConstVal]])
+            var outer_types Map[str, Ref[GnoType]] = tc.pkg_types
+            var outer_aliases Map[str, Ref[GnoType]] = tc.pkg_aliases
             var locals Map[str, Ref[GnoType]] = make(Map[str, Ref[GnoType]])
             var fn_blk Map[str, i64] = make(Map[str, i64])
             var local_consts Map[str, i64] = make(Map[str, i64])
@@ -9086,7 +9307,7 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
             var pi i64 = 0
             for pi < len(fn.params) {
                 if len(fn.params[pi].name) > 0 {
-                    map_set(mut locals, fn.params[pi].name, fn.params[pi].ty)
+                    map_set(mut locals, fn.params[pi].name, tc_param_local_ty(fn.params[pi].ty))
                     map_set(mut fn_blk, fn.params[pi].name, 1)
                 }
                 pi++
@@ -9155,6 +9376,8 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
                     li++
                 }
             }
+            tc.pkg_types = outer_types
+            tc.pkg_aliases = outer_aliases
         }
         fi3++
     }
@@ -9236,4 +9459,89 @@ func tc_max_block_depth(stmts []Ref[GnoStmt], depth i64) i64 {
         i++
     }
     return best
+}
+
+// Type-checks all files of one package as a whole, the gate every deployed package and MsgRun script passes.
+// Files are merged because the checker resolves names per GnoFile; `pkgs` are the packages it may import.
+func check_package(files []Ref[GnoFile], pkgpath str, gas_limit i64, pkgs Map[str, Ref[GnoPkg]]) Ref[CheckResult] {
+    var all Ref[GnoFile] = new(GnoFile{
+        pkgpath: pkgpath,
+        imports: make([]Ref[GnoImport], 0),
+        structs: make([]Ref[GnoStructDecl], 0),
+        ifaces: make([]Ref[GnoIfaceDecl], 0),
+        types: make([]Ref[GnoTypeDecl], 0),
+        vars: make([]Ref[GnoVarDecl], 0),
+        funcs: make([]Ref[GnoFuncDecl], 0),
+    })
+    var seen_imps Map[str, str] = make(Map[str, str])
+    var res Ref[CheckResult] = new(CheckResult{errs: make([]str, 0), gas_limit: gas_limit})
+    var fi i64 = 0
+    for fi < len(files) {
+        f := files[fi]
+        if len(all.pkg_name) == 0 {
+            all.pkg_name = f.pkg_name
+            all.pkg_line = f.pkg_line
+        }
+        if len(all.gno_version) == 0 { all.gno_version = f.gno_version }
+        var i i64 = 0
+        for i < len(f.imports) {
+            var iname str = f.imports[i].alias
+            if len(iname) == 0 {
+                iname = import_default_alias(f.imports[i].path)
+                if map_has(pkgs, f.imports[i].path) == 1 { iname = map_get(pkgs, f.imports[i].path).pkg_name }
+            }
+            if iname == "_" || iname == "." { iname = iname + f.imports[i].path }
+            if map_has(seen_imps, iname) == 0 {
+                map_set(mut seen_imps, iname, f.imports[i].path)
+                push(mut all.imports, f.imports[i])
+            } else if map_get(seen_imps, iname) != f.imports[i].path {
+                push(mut res.errs, "line " + i64_to_str(f.imports[i].line) + ": " + iname + " names two different imports in this package; give one file an alias")
+            }
+            i++
+        }
+        i = 0
+        for i < len(f.structs) {
+            push(mut all.structs, f.structs[i])
+            i++
+        }
+        i = 0
+        for i < len(f.ifaces) {
+            push(mut all.ifaces, f.ifaces[i])
+            i++
+        }
+        i = 0
+        for i < len(f.types) {
+            push(mut all.types, f.types[i])
+            i++
+        }
+        i = 0
+        for i < len(f.vars) {
+            push(mut all.vars, f.vars[i])
+            i++
+        }
+        i = 0
+        for i < len(f.funcs) {
+            push(mut all.funcs, f.funcs[i])
+            i++
+        }
+        fi++
+    }
+    if len(res.errs) > 0 { return res }
+    if all.gno_version == "0.10" {
+        r10 := check_file_with_pkgs(all, gas_limit, make(Map[str, i64]), pkgs)
+        res.errs = r10.errs
+        res.gas_used = r10.gas_used
+        res.oog = r10.oog
+        if res.oog == 1 || len(res.errs) > 0 { return res }
+    }
+    if res.gas_used >= gas_limit {
+        res.oog = 1
+        push(mut res.errs, "out of gas during typecheck")
+        return res
+    }
+    r := check_file_6344_ex(all, gas_limit - res.gas_used, 1, 1, pkgs)
+    res.errs = r.errs
+    res.gas_used = res.gas_used + r.gas_used
+    res.oog = r.oog
+    return res
 }

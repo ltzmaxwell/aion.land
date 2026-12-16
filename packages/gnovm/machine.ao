@@ -57,6 +57,8 @@ func new_machine(gas_limit i64) Ref[GnoMachine] {
         origin_send_str: "",
         origin_send_rem: make(Map[str, i64]),
         allow_testing: 1,
+        ast_engine: 0,
+        deploy_file_name: "",
         emitted_events: make([]str, 0),
         bank_ops: make([]str, 0),
     })
@@ -106,7 +108,13 @@ func set_exec_context(
         m.origin_send_rem = m_parse_origin_send(origin_send_str)
         m.emitted_events = make([]str, 0)
         m.bank_ops = make([]str, 0)
+        m.alloc_bytes = 0
     }
+}
+
+// Runs this machine on the tree-walking engine (`--engine=ast`) instead of GnoBC; set before any deploy.
+func m_set_ast_engine(mut m Ref[GnoMachine]) {
+    m.ast_engine = 1
 }
 
 func m_clear_bank_coins(mut m Ref[GnoMachine]) {
@@ -356,6 +364,15 @@ func alloc_owner_pkg(m Ref[GnoMachine]) str {
     return m.cur_pkg
 }
 
+// "Coin" or "Coins" when `ty` is that type of the native package `chain` (under any import name), else "".
+func chain_coin_type(pkg Ref[GnoPkg], ty Ref[GnoType]) str {
+    if is_nil(ty) || ty.kind != 0 || (ty.name != "Coin" && ty.name != "Coins") || len(ty.pkg) == 0 { return "" }
+    var path str = ty.pkg
+    if !is_nil(pkg) && map_has(pkg.imports, ty.pkg) == 1 { path = map_get(pkg.imports, ty.pkg) }
+    if path == "chain" { return ty.name }
+    return ""
+}
+
 func zero_val_for_type(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType]) Ref[GnoVal] {
     if is_nil(ty) {
         return val_nil()
@@ -399,6 +416,25 @@ func zero_val_for_type(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType]) 
                 uv.owner_pkg = alloc_owner_pkg(m)
                 uv.alloc_gen = m.frame_alloc_gen
                 return uv
+            }
+            coin_t := chain_coin_type(pkg, ty)
+            if coin_t == "Coin" {
+                var cv Ref[GnoVal] = make_val(6, "chain.Coin")
+                cv.owner_pkg = alloc_owner_pkg(m)
+                cv.alloc_gen = m.frame_alloc_gen
+                push(mut cv.field_names, "Denom")
+                push(mut cv.field_names, "Amount")
+                map_set(mut cv.field_cells, "Denom", heap_alloc(mut m, val_str("")))
+                map_set(mut cv.field_cells, "Amount", heap_alloc(mut m, val_int(0, "int64")))
+                return cv
+            }
+            if coin_t == "Coins" {
+                var csv Ref[GnoVal] = make_val(5, "chain.Coins")
+                csv.elem_type = "chain.Coin"
+                csv.arr_cell = -1
+                csv.owner_pkg = alloc_owner_pkg(m)
+                csv.alloc_gen = m.frame_alloc_gen
+                return csv
             }
             if ty.pkg == "time" && ty.name == "Duration" {
                 return val_int(0, "time.Duration")
@@ -2334,7 +2370,7 @@ func eval_call_fnval_ex(
                     }
                     map_set(mut m.bank_coins, bk, cur_b + amt)
                     map_set(mut m.bank_coins, tk, cur_t + amt)
-                    push(mut m.bank_ops, "issue|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt))
+                    push(mut m.bank_ops, "issue|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt) + "|" + bv.sval)
                 }
                 return val_nil()
             case "RemoveCoin":
@@ -2375,7 +2411,7 @@ func eval_call_fnval_ex(
                     if cur_t < amt { cur_t = amt }
                     map_set(mut m.bank_coins, bk, cur_b - amt)
                     map_set(mut m.bank_coins, tk, cur_t - amt)
-                    push(mut m.bank_ops, "remove|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt))
+                    push(mut m.bank_ops, "remove|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt) + "|" + bv.sval)
                 }
                 return val_nil()
             case "SendCoins":
@@ -2386,27 +2422,27 @@ func eval_call_fnval_ex(
                 if len(args) >= 3 {
                     from_s := args[0].sval
                     to_s := args[1].sval
-                    // Strictly bind `from_s` to the banker's authority (fail closed on any invalid banker type or missing addr!)
-                    if bv.ival == 1 {
-                        if (m.allow_testing == 0 && len(m.origin_addr) == 0) || (len(m.origin_addr) > 0 && from_s != m.origin_addr) {
-                            m_panic(mut m, val_str("OriginSend banker can only spend from origin caller"))
-                            return val_nil()
-                        }
-                    } else if bv.ival == 2 || bv.ival == 3 {
-                        if len(bv.realm_addr) == 0 || from_s != bv.realm_addr {
-                            m_panic(mut m, val_str("RealmSend banker cannot spend from unauthorized address: " + from_s))
-                            return val_nil()
-                        }
-                    } else {
+                    if bv.ival < 1 || bv.ival > 3 {
                         m_panic(mut m, val_str("invalid banker type in SendCoins"))
                         return val_nil()
                     }
+                    if len(bv.realm_addr) == 0 || from_s != bv.realm_addr {
+                        m_panic(mut m, val_str("can only send coins from realm that created banker \"" + bv.realm_addr + "\", not \"" + from_s + "\""))
+                        return val_nil()
+                    }
+                    // A run script acts as its caller: whatever banker it uses, it spends at most the run's `send`.
+                    var capped i64 = 0
+                    if m.allow_testing == 0 && (bv.ival == 1 || (from_s == m.origin_addr && to_s != from_s)) { capped = 1 }
                     cv := args[2]
                     if cv.kind == 5 && cv.arr_cell >= 0 {
                         arr := heap_get(m, cv.arr_cell)
                         var ci i64 = 0
                         for ci < cv.length {
                             elem := heap_get(m, arr.elems[cv.offset + ci])
+                            if elem.kind != 6 {
+                                m_panic(mut m, val_str("invalid coin in banker.SendCoins"))
+                                return val_nil()
+                            }
                             var d_s str = "ugnot"
                             var a_v i64 = 0
                             if elem.kind == 6 {
@@ -2422,11 +2458,11 @@ func eval_call_fnval_ex(
                                 return val_nil()
                             }
                             if a_v > 0 {
-                                if bv.ival == 1 && m.allow_testing == 0 {
+                                if capped == 1 {
                                     var orem i64 = 0
                                     if map_has(m.origin_send_rem, d_s) == 1 { orem = map_get(m.origin_send_rem, d_s) }
                                     if orem < a_v {
-                                        m_panic(mut m, val_str("OriginSend exceeds coins sent with transaction"))
+                                        m_panic(mut m, val_str("cannot send \"" + i64_to_str(a_v) + d_s + "\", limit \"" + m.origin_send_str + "\" exceeded: \"" + i64_to_str(orem) + d_s + "\" left"))
                                         return val_nil()
                                     }
                                     map_set(mut m.origin_send_rem, d_s, orem - a_v)
@@ -2447,7 +2483,7 @@ func eval_call_fnval_ex(
                                 }
                                 map_set(mut m.bank_coins, fk, fb - a_v)
                                 map_set(mut m.bank_coins, tk, tb + a_v)
-                                push(mut m.bank_ops, "send|" + from_s + "|" + to_s + "|" + d_s + "|" + i64_to_str(a_v))
+                                push(mut m.bank_ops, "send|" + from_s + "|" + to_s + "|" + d_s + "|" + i64_to_str(a_v) + "|" + bv.sval)
                             }
                             ci++
                         }
@@ -3393,7 +3429,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                 return val_nil(), 1
             }
             if bt != 0 {
-                if len(args) < 2 || is_nil(args[1]) || args[1].kind != 12 || (m.cur_cross_id > 0 && args[1].realm_cross_id != m.cur_cross_id) {
+                if len(args) < 2 || is_nil(args[1]) || args[1].kind != 12 || args[1].realm_cross_id <= 0 || args[1].realm_cross_id != m.cur_cross_id {
                     m_panic(mut m, val_str("banker can only be instantiated for the current realm"))
                     return val_nil(), 1
                 }
@@ -3406,6 +3442,12 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                         m_panic(mut m, val_str("BankerTypeOriginSend not supported for sub-realm tokens"))
                         return val_nil(), 1
                     }
+                }
+                var prev_path str = ""
+                if args[1].realm_prev >= 0 { prev_path = heap_get(m, args[1].realm_prev).sval }
+                if bt == 1 && (args[1].realm_prev == -2 || len(prev_path) > 0) {
+                    m_panic(mut m, val_str("banker with type BankerTypeOriginSend can only be instantiated by the origin package"))
+                    return val_nil(), 1
                 }
             }
             var bv Ref[GnoVal] = make_val(6, "banker.Banker")
@@ -3499,6 +3541,9 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                 return val_str(persist_pkg_address(args[0].sval)), 1
             }
             return val_str(persist_pkg_address(m.cur_pkg)), 1
+        case "CoinDenom":
+            if len(args) >= 2 { return val_str("/" + args[0].sval + ":" + args[1].sval), 1 }
+            return val_nil(), 0
         case "DerivePkgSubAddr":
             if len(args) >= 2 {
                 derr := validate_subrealm_path(args[0].sval, args[1].sval)
@@ -5607,60 +5652,31 @@ func banker_denom_owned_by_realm(denom_s str, realm_pkg str) i64 {
     return 1
 }
 
-func find_unpersistable_realm_or_pin(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
-    if is_nil(v) || depth > 20 {
-        return ""
-    }
-    if v.kind == 12 {
-        return "cannot persist realm value: realm values are ephemeral and tied to a crossing call frame"
-    }
-    if v.is_pinned == 1 {
-        return "cannot persist pinned value: it may not be kept in realm state"
-    }
-    if v.kind == 7 && v.target_cell >= 0 {
-        return find_unpersistable_realm_or_pin(m, heap_get(m, v.target_cell), depth + 1)
-    }
-    if v.kind == 6 {
-        var fi i64 = 0
-        for fi < len(v.field_names) {
-            fn := v.field_names[fi]
-            if map_has(v.field_cells, fn) == 1 {
-                e := find_unpersistable_realm_or_pin(m, heap_get(m, map_get(v.field_cells, fn)), depth + 1)
-                if len(e) > 0 { return e }
-            }
-            fi++
+// Walks everything reachable from `roots` (any depth, closure captures included) and returns the refusal
+// for the first value that realm state may not keep. `own_run` is the running MsgRun package, if any.
+func find_unpersistable(m Ref[GnoMachine], roots []i64, own_run str) str {
+    var seen Map[i64, i64] = make(Map[i64, i64])
+    var work []i64 = roots
+    var wi i64 = 0
+    for wi < len(work) {
+        cid := work[wi]
+        wi++
+        if cid < 0 || map_has(seen, cid) == 1 { continue }
+        map_set(mut seen, cid, 1)
+        v := heap_get(m, cid)
+        if v.kind == 12 {
+            return "cannot persist realm value: realm values are ephemeral and tied to a crossing call frame"
         }
-    }
-    if v.kind == 5 && v.arr_cell >= 0 {
-        arr := heap_get(m, v.arr_cell)
-        var si i64 = 0
-        for si < v.length {
-            idx := v.offset + si
-            if idx >= 0 && idx < len(arr.elems) {
-                e := find_unpersistable_realm_or_pin(m, heap_get(m, arr.elems[idx]), depth + 1)
-                if len(e) > 0 { return e }
-            }
-            si++
+        if v.is_pinned == 1 {
+            return "cannot persist pinned value: it may not be kept in realm state"
         }
-    }
-    if v.kind == 4 {
-        var ai i64 = 0
-        for ai < len(v.elems) {
-            e := find_unpersistable_realm_or_pin(m, heap_get(m, v.elems[ai]), depth + 1)
-            if len(e) > 0 { return e }
-            ai++
+        if v.kind == 9 && v.pkg_name != own_run && is_run_path(v.pkg_name) == 1 {
+            return "cannot persist function or method from the private realm " + v.pkg_name
         }
-    }
-    if v.kind == 8 {
-        var mi i64 = 0
-        for mi < len(v.map_keys) {
-            k := v.map_keys[mi]
-            if map_has(v.map_entries, k) == 1 {
-                e := find_unpersistable_realm_or_pin(m, heap_get(m, map_get(v.map_entries, k)), depth + 1)
-                if len(e) > 0 { return e }
-            }
-            mi++
+        if v.def_pkg != own_run && is_run_path(v.def_pkg) == 1 {
+            return "cannot persist object from the private realm " + v.def_pkg
         }
+        val_child_cells(m, v, mut work)
     }
     return ""
 }
@@ -10052,6 +10068,28 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
         }
         fk4++
     }
+    // Initializers and init() funcs run as the package itself, called by the deployer
+    saved_cr_init := m.cur_realm
+    saved_crv_init := m.cur_realm_val
+    saved_cid_init := m.cur_cross_id
+    if is_realm_path(ppath) == 1 {
+        var init_oa str = m.origin_addr
+        if len(init_oa) == 0 { init_oa = "g1wymu47drhr0kuq2098m792lytgtj2nyx77yrsm" }
+        init_prev := heap_alloc(mut m, val_realm_user(init_oa))
+        m.next_cross_id = m.next_cross_id + 1
+        m.cur_cross_id = m.next_cross_id
+        m.cur_realm = ppath
+        m.frame_realm = ppath
+        m.cur_realm_val = val_realm_ex(ppath, "", init_prev, m.cur_cross_id)
+    }
+    if m.ast_engine == 0 {
+        var bc_file str = m.deploy_file_name
+        if len(bc_file) == 0 { bc_file = pkg.pkg_name + ".gno" }
+        berr := bc_add_package(mut m, pkg, init_fns, all_vds, bc_file)
+        if len(berr) > 0 && m.panicking == 0 {
+            m_panic(mut m, val_str(berr))
+        }
+    }
     var done_vds []i64 = make([]i64, len(all_vds))
     var done_cnt i64 = 0
     for done_cnt < len(all_vds) && m.oog == 0 && m.panicking == 0 {
@@ -10084,9 +10122,21 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
         var rhs_vals []Ref[GnoVal] = make([]Ref[GnoVal], 0)
         if len(vd.multi_names) > 1 {
             target_names = vd.multi_names
-            var single_rhs []Ref[GnoExpr] = make([]Ref[GnoExpr], 0)
-            push(mut single_rhs, vd.init)
-            rhs_vals = eval_rhs_values(mut m, single_rhs, len(vd.multi_names), pkg_env)
+            if m.ast_engine == 0 {
+                mrv := bc_call_init(mut m, ppath, "init.var" + i64_to_str(pick), make([]Ref[GnoVal], 0))
+                var mri i64 = 0
+                for mri < len(mrv.elems) {
+                    push(mut rhs_vals, heap_get(m, mrv.elems[mri]))
+                    mri++
+                }
+            } else {
+                var single_rhs []Ref[GnoExpr] = make([]Ref[GnoExpr], 0)
+                push(mut single_rhs, vd.init)
+                rhs_vals = eval_rhs_values(mut m, single_rhs, len(vd.multi_names), pkg_env)
+            }
+        } else if m.ast_engine == 0 {
+            push(mut target_names, vd.name)
+            push(mut rhs_vals, val_copy(mut m, bc_call_init(mut m, ppath, "init.var" + i64_to_str(pick), make([]Ref[GnoVal], 0))))
         } else {
             push(mut target_names, vd.name)
             push(mut rhs_vals, val_copy(mut m, eval_expr(mut m, vd.init, pkg_env)))
@@ -10166,30 +10216,21 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
     }
 
     // Run all init() functions in order
-    saved_cr_init := m.cur_realm
-    saved_crv_init := m.cur_realm_val
-    saved_cid_init := m.cur_cross_id
-    if is_realm_path(ppath) == 1 {
-        var init_oa str = m.origin_addr
-        if len(init_oa) == 0 { init_oa = "g1wymu47drhr0kuq2098m792lytgtj2nyx77yrsm" }
-        init_prev := heap_alloc(mut m, val_realm_user(init_oa))
-        m.next_cross_id = m.next_cross_id + 1
-        m.cur_cross_id = m.next_cross_id
-        m.cur_realm = ppath
-        m.frame_realm = ppath
-        m.cur_realm_val = val_realm_ex(ppath, "", init_prev, m.cur_cross_id)
-    }
     var ini i64 = 0
     for ini < len(init_fns) && m.oog == 0 && m.panicking == 0 {
-        var init_fn Ref[GnoVal] = make_val(9, "func")
-        init_fn.pkg_name = ppath
-        init_fn.fn_decl = init_fns[ini]
-        init_fn.env_id = pkg_env
         var init_args []Ref[GnoVal] = make([]Ref[GnoVal], 0)
         if init_fns[ini].is_crossing == 1 && !is_nil(m.cur_realm_val) {
             push(mut init_args, m.cur_realm_val)
         }
-        _ = eval_call_fnval_ex(mut m, init_fn, init_args, 0, 1, 0, 0, 0, make([]Ref[GnoExpr], 0), 0, 0, 0)
+        if m.ast_engine == 0 {
+            _ = bc_call_init(mut m, ppath, "init." + i64_to_str(ini), init_args)
+        } else {
+            var init_fn Ref[GnoVal] = make_val(9, "func")
+            init_fn.pkg_name = ppath
+            init_fn.fn_decl = init_fns[ini]
+            init_fn.env_id = pkg_env
+            _ = eval_call_fnval_ex(mut m, init_fn, init_args, 0, 1, 0, 0, 0, make([]Ref[GnoExpr], 0), 0, 0, 0)
+        }
         ini++
     }
     m.cur_realm = saved_cr_init
@@ -10236,10 +10277,17 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
             ti++
         }
     }
-    return ""
+    return bc_tx_guards(m, ppath)
 }
 
+// Executes one call with string arguments (MsgCall / qeval) on GnoBC in its own atomic envelope.
 func call_pkg_tx(mut m Ref[GnoMachine], pkgpath str, fn_name str, str_args []str, gas_limit i64) (str, str) {
+    return call_pkg_tx_in(mut m, nil, pkgpath, fn_name, str_args, gas_limit)
+}
+
+// Same, inside the envelope `outer` the caller already began (nil for none); once the call has started,
+// any error has rolled it back. Returns (result, error).
+func call_pkg_tx_in(mut m Ref[GnoMachine], outer Ref[BcTxSnapshot], pkgpath str, fn_name str, str_args []str, gas_limit i64) (str, str) {
     if map_has(m.pkgs, pkgpath) == 0 {
         return "", "package not found: " + pkgpath
     }
@@ -10249,114 +10297,32 @@ func call_pkg_tx(mut m Ref[GnoMachine], pkgpath str, fn_name str, str_args []str
     }
     fn := map_get(pkg.funcs, fn_name)
 
-    // Snapshot persistent Merkle AVL root AND package global values for atomic rollback!
-    saved_root := store_snapshot(m.store)
-    var saved_globals Map[str, Ref[GnoVal]] = make(Map[str, Ref[GnoVal]])
-    var gi i64 = 0
-    for gi < len(pkg.var_names) {
-        vn := pkg.var_names[gi]
-        cid := env_lookup_local(m, pkg.env_id, vn)
-        if cid >= 0 {
-            map_set(mut saved_globals, vn, val_copy(mut m, heap_get(m, cid)))
-        }
-        gi++
-    }
-
-    // Reset per-tx execution state
-    m.gas_used = 0
-    m.gas_limit = gas_limit
-    m.oog = 0
-    m.panicking = 0
-    m.panic_val = nil
-    m.panic_msg = ""
-    m.returned = 0
-    m.ret_val = val_nil()
-    m.cur_pkg = pkgpath
-    m.cur_realm = pkgpath
-    m.frame_realm = pkgpath
-    m.frame_ro_mode = 0
-    m.frame_ro_pkg = ""
-    m.frame_cross_depth = 1
-    m.next_alloc_gen = m.next_alloc_gen + 1
-    m.frame_alloc_gen = m.next_alloc_gen
-
-    // Mint real crossing frame with valid realm_cross_id > 0 & Previous().Address() == origin_addr!
-    m.next_cross_id = m.next_cross_id + 1
-    m.cur_cross_id = m.next_cross_id
-    var oa_tx str = m.origin_addr
-    if len(oa_tx) == 0 { oa_tx = "g1wymu47drhr0kuq2098m792lytgtj2nyx77yrsm" }
-    prev_cell := heap_alloc(mut m, val_realm_user(oa_tx))
-    cur_r := val_realm_ex(pkgpath, persist_pkg_address(pkgpath), prev_cell, m.cur_cross_id)
-    m.cur_realm_val = cur_r
-
     // Parse string arguments according to declared parameter types (1:1 Gno MsgCall coercion)
     var args []Ref[GnoVal] = make([]Ref[GnoVal], 0)
     var ai i64 = 0
-    var pi i64 = 0
+    var pi i64 = fn.is_crossing
     for pi < len(fn.params) {
         pr := fn.params[pi]
-        if !is_nil(pr.ty) && pr.ty.kind == 0 && pr.ty.name == "realm" {
-            push(mut args, cur_r)
-        } else if ai < len(str_args) {
-            sa := str_args[ai]
-            ai++
-            var tn str = "int"
-            if !is_nil(pr.ty) && pr.ty.kind == 0 && len(pr.ty.name) > 0 {
-                tn = pr.ty.name
-            }
-            if tn == "string" {
-                push(mut args, val_str(sa))
-            } else if tn == "address" {
-                var av Ref[GnoVal] = val_str(sa)
-                av.type_name = "address"
-                push(mut args, av)
-            } else if tn == "bool" {
-                if sa == "true" || sa == "1" {
-                    push(mut args, val_bool(1))
-                } else {
-                    push(mut args, val_bool(0))
-                }
-            } else {
-                push(mut args, val_int(apply_int_clamp(str_to_i64(sa), tn), tn))
-            }
-        } else {
+        if ai >= len(str_args) {
             return "", "missing argument for parameter " + pr.name + " in " + fn_name
         }
+        sa := str_args[ai]
+        ai++
+        av, aerr := convert_call_arg(mut m, pkg, pr.ty, sa)
+        if len(aerr) > 0 { return "", aerr }
+        push(mut args, av)
         pi++
     }
     if ai < len(str_args) {
         return "", "too many arguments passed to " + fn_name
     }
 
-    var fv Ref[GnoVal] = make_val(9, "func")
-    fv.pkg_name = pkgpath
-    fv.fn_decl = fn
-    fv.env_id = pkg.env_id
-    res := eval_call_fnval(mut m, fv, args)
-
-    if m.oog == 1 || m.panicking == 1 {
-        // Atomic O(1) persistent AVL rollback + restore package globals!
-        store_rollback(mut m.store, saved_root)
-        var ri i64 = 0
-        for ri < len(pkg.var_names) {
-            vn := pkg.var_names[ri]
-            if map_has(saved_globals, vn) == 1 {
-                cid := env_lookup_local(m, pkg.env_id, vn)
-                if cid >= 0 {
-                    heap_set(mut m, cid, map_get(saved_globals, vn))
-                }
-            }
-            ri++
-        }
-        err_out := m.panic_msg
-        m.oog = 0
-        m.panicking = 0
-        m.panic_msg = ""
-        m.panic_val = nil
-        return "", err_out
+    m.gas_limit = gas_limit
+    var stats Ref[BcRunStats] = new(BcRunStats{max_alloc: m.max_alloc})
+    res, err, _ := bc_exec_tx(mut m, outer, pkgpath, fn_name, args, mut stats)
+    if len(err) > 0 {
+        return "", err
     }
-
-    persist_pkg_globals(mut m, pkg)
     return val_format(m, res), ""
 }
 
@@ -10378,50 +10344,39 @@ func pkgid_hex_for_p_pkg(ppath str) str {
     return str_slice(hex_chars, nhi, nhi + 1) + str_slice(h, 1, 40)
 }
 
-func find_unreal_p_owner(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
-    if is_nil(v) || depth > 8 {
-        return ""
-    }
-    if v.is_global == 0 && is_p_path(v.owner_pkg) == 1 {
-        opkg := m_get_pkg(m, v.owner_pkg)
-        if !is_nil(opkg) && opkg.init_done == 1 {
-            return v.owner_pkg
-        }
-    }
-    if v.kind == 7 && v.target_cell >= 0 {
-        return find_unreal_p_owner(m, heap_get(m, v.target_cell), depth + 1)
-    }
-    if v.kind == 5 && v.arr_cell >= 0 {
-        arr := heap_get(m, v.arr_cell)
-        var i i64 = 0
-        for i < v.length && v.offset + i < len(arr.elems) {
-            r := find_unreal_p_owner(m, heap_get(m, arr.elems[v.offset + i]), depth + 1)
-            if len(r) > 0 {
-                return r
+// Breadth-first over pointers, slices, arrays and fields, at most 8 levels deep.
+func find_unreal_p_owner(m Ref[GnoMachine], roots []i64) str {
+    var seen Map[i64, i64] = make(Map[i64, i64])
+    var level []i64 = roots
+    var depth i64 = 0
+    for depth <= 8 && len(level) > 0 {
+        var next []i64 = make([]i64, 0)
+        var li i64 = 0
+        for li < len(level) {
+            cid := level[li]
+            li++
+            if cid < 0 || map_has(seen, cid) == 1 { continue }
+            map_set(mut seen, cid, 1)
+            v := heap_get(m, cid)
+            if v.is_global == 0 && is_p_path(v.owner_pkg) == 1 {
+                opkg := m_get_pkg(m, v.owner_pkg)
+                if !is_nil(opkg) && opkg.init_done == 1 {
+                    return v.owner_pkg
+                }
             }
-            i++
-        }
-    }
-    if v.kind == 4 || v.kind == 10 {
-        var i i64 = 0
-        for i < len(v.elems) {
-            r := find_unreal_p_owner(m, heap_get(m, v.elems[i]), depth + 1)
-            if len(r) > 0 {
-                return r
+            if v.kind == 5 && v.arr_cell >= 0 {
+                arr := heap_get(m, v.arr_cell)
+                var i i64 = 0
+                for i < v.length && v.offset + i < len(arr.elems) {
+                    push(mut next, arr.elems[v.offset + i])
+                    i++
+                }
+            } else if v.kind == 4 || v.kind == 6 || v.kind == 7 || v.kind == 10 {
+                val_child_cells(m, v, mut next)
             }
-            i++
         }
-    }
-    if v.kind == 6 {
-        ks := map_keys(v.field_cells)
-        var i i64 = 0
-        for i < len(ks) {
-            r := find_unreal_p_owner(m, heap_get(m, map_get(v.field_cells, ks[i])), depth + 1)
-            if len(r) > 0 {
-                return r
-            }
-            i++
-        }
+        level = next
+        depth++
     }
     return ""
 }
@@ -10576,7 +10531,13 @@ func validate_file_static(f Ref[GnoFile]) str {
     return ""
 }
 
+// Runs a file on the machine's engine: GnoBC unless `m_set_ast_engine` was called.
 func run_file(mut m Ref[GnoMachine], src str) str {
+    if m.ast_engine == 0 {
+        max_alloc := m.max_alloc
+        berr, _ := run_file_bc(mut m, src, max_alloc)
+        return berr
+    }
     f0, perrs0 := parse_gno_file(src)
     if len(perrs0) == 0 {
         serr := validate_file_static(f0)
@@ -10639,44 +10600,5 @@ func run_file(mut m Ref[GnoMachine], src str) str {
         }
         return m.panic_msg
     }
-    if is_realm_path(ppath) == 1 {
-        var gi i64 = 0
-        for gi < len(pkg.var_names) {
-            vcid := env_lookup_local(m, pkg.env_id, pkg.var_names[gi])
-            if vcid >= 0 {
-                gv := heap_get(m, vcid)
-                up_err := find_unpersistable_realm_or_pin(m, gv, 0)
-                if len(up_err) > 0 {
-                    return up_err
-                }
-                uown := find_unreal_p_owner(m, gv, 0)
-                if len(uown) > 0 {
-                    return "unexpected unreal object: type=*gnolang.HeapItemValue oid=" + pkgid_hex_for_p_pkg(uown) + ":0 isNewReal=false isDirty=false isNewDeleted=false refCount=0"
-                }
-            }
-            gi++
-        }
-    }
-    // Also check all loaded realm packages for persisted realm/pinned values!
-    pks := map_keys(m.pkgs)
-    var pi i64 = 0
-    for pi < len(pks) {
-        pkp := pks[pi]
-        if pkp != ppath && is_realm_path(pkp) == 1 {
-            rpkg := map_get(m.pkgs, pkp)
-            var rgi i64 = 0
-            for rgi < len(rpkg.var_names) {
-                rvcid := env_lookup_local(m, rpkg.env_id, rpkg.var_names[rgi])
-                if rvcid >= 0 {
-                    up_err := find_unpersistable_realm_or_pin(m, heap_get(m, rvcid), 0)
-                    if len(up_err) > 0 {
-                        return up_err
-                    }
-                }
-                rgi++
-            }
-        }
-        pi++
-    }
-    return ""
+    return bc_tx_guards(m, ppath)
 }
