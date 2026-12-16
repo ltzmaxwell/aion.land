@@ -3692,6 +3692,12 @@ func bc_exec_loop(
                     push(mut stack, sfv)
                     continue
                 }
+                if sb_chk.kind == 3 && (sb_chk.type_name == "address" || sb_chk.type_name == "std.Address" || sb_chk.type_name == "chain.Address" || (ins.sval == "IsValid" && sb_chk.type_name == "string")) {
+                    var afv Ref[GnoVal] = make_val(9, "addr_method:" + ins.sval)
+                    afv.bound_recv = bc
+                    push(mut stack, afv)
+                    continue
+                }
                 if sb_chk.kind == 5 && (sb_chk.type_name == "chain.Coins" || sb_chk.type_name == "[]chain.Coin") {
                     var cfv Ref[GnoVal] = make_val(9, "coins_method:" + ins.sval)
                     cfv.bound_recv = bc
