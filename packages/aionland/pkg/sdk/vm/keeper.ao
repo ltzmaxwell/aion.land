@@ -479,8 +479,11 @@ func vm_typecheck(vmk Ref[VMKeeper], mut gm Ref[GasMeter], srcs []str, pkg_path 
     return ""
 }
 
+// Returns the package's proof hash, its proved count and the refusal. One `conditional` file leaves
+// the whole package without a hash: its badge must not rest on a promise nothing checks.
 func vm_check_and_prove_sources(srcs []str) (str, i64, str) {
     var cert_hash str = ""
+    var conditional i64 = 0
     var proven_cnt i64 = 0
     var i i64 = 0
     for i < len(srcs) {
@@ -503,6 +506,7 @@ func vm_check_and_prove_sources(srcs []str) (str, i64, str) {
             }
             return "", 0, perr
         }
+        if pcert.status == "conditional" { conditional = 1 }
         if pcert.status == "proven" {
             if len(cert_hash) == 0 {
                 cert_hash = pcert.cert_hash
@@ -513,6 +517,7 @@ func vm_check_and_prove_sources(srcs []str) (str, i64, str) {
         }
         i++
     }
+    if conditional == 1 { return "", 0, "" }
     return cert_hash, proven_cnt, ""
 }
 

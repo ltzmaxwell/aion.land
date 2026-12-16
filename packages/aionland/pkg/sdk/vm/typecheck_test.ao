@@ -84,3 +84,15 @@ func test_deeply_nested_source_is_refused() {
     assert(str_find(rerr, "nesting depth exceeds limit") >= 0, rerr)
     assert(tc_deploy(mut tc, "flat", "gno.land/r/demo/flat", "package flat\n\nfunc F(a int) int { return a + a + a + a + a + a + a + a + a + a }\n") == "")
 }
+
+func test_one_conditional_file_withholds_the_package_badge() {
+    proven := "package p\n\n// @ensures result == a\nfunc Id(a int) int { return a }\n"
+    cond := "package p\n\n// @requires a > 0\n// @ensures result > 0\nfunc Pos(a int) int { return a }\n"
+    var srcs []str = make([]str, 0)
+    push(mut srcs, proven)
+    h1, n1, e1 := vm_check_and_prove_sources(srcs)
+    assert(len(h1) > 0 && n1 > 0 && e1 == "", e1)
+    push(mut srcs, cond)
+    h2, n2, e2 := vm_check_and_prove_sources(srcs)
+    assert(h2 == "" && n2 == 0 && e2 == "", h2 + e2)
+}
