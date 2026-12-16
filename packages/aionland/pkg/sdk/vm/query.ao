@@ -299,7 +299,7 @@ func vm_readonly_eval_expr(mut vmk Ref[VMKeeper], pkg_path str, expr str) (str, 
         if rem_qgas <= 0 {
             err = "out of gas in qeval"
         } else {
-            out, err = gnovm.call_pkg_tx(mut m, "_qeval_ephemeral", "_Eval", make([]str, 0), rem_qgas)
+            out, err = gnovm.call_pkg_tx_in(mut m, snap_bc, "_qeval_ephemeral", "_Eval", make([]str, 0), rem_qgas)
         }
     }
     gnovm.m_evict_pkg(mut m, "_qeval_ephemeral")
@@ -326,7 +326,7 @@ func vm_readonly_call(mut vmk Ref[VMKeeper], pkg_path str, fn_name str, args []s
     gnovm.set_exec_context(mut m, "", vmk.params.chain_domain, 0, 0, "", "")
     snap_avl := gnovm.store_snapshot(m.store)
     snap_bc := gnovm.bc_tx_begin(mut m)
-    out, err := gnovm.call_pkg_tx(mut m, pkg_path, fn_name, args, vmk.params.query_max_gas)
+    out, err := gnovm.call_pkg_tx_in(mut m, snap_bc, pkg_path, fn_name, args, vmk.params.query_max_gas)
     var rstats Ref[BcRunStats] = empty_bc_stats()
     _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
     _ = gnovm.store_rollback(mut m.store, snap_avl)

@@ -726,6 +726,16 @@ func expr_to_type(e Ref[GnoExpr]) Ref[GnoType] {
     return nil
 }
 
+// At `(`: 1 for `(mut *T)(` or `(mut *pkg.T)(`.
+func p_is_mut_ptr_conv(p Ref[Parser]) i64 {
+    if p_peek(p, 1).kind != 1 || p_peek(p, 1).text != "mut" || p_peek(p, 2).kind != 22 || p_peek(p, 3).kind != 1 {
+        return 0
+    }
+    if p_peek(p, 4).kind == 11 && p_peek(p, 5).kind == 10 { return 1 }
+    if p_peek(p, 4).text == "." && p_peek(p, 5).kind == 1 && p_peek(p, 6).kind == 11 && p_peek(p, 7).kind == 10 { return 1 }
+    return 0
+}
+
 func parse_primary(mut p Ref[Parser]) Ref[GnoExpr] {
     t := p_cur(p)
     if t.kind == 2 {
@@ -764,6 +774,14 @@ func parse_primary(mut p Ref[Parser]) Ref[GnoExpr] {
         return e
     }
     if t.kind == 10 {
+        // `(mut *T)(x)` is a conversion in any version: a product is never callable
+        if p_is_mut_ptr_conv(p) == 1 {
+            p_advance(mut p)
+            var te Ref[GnoExpr] = new_expr(16, t.line)
+            te.ty = parse_type(mut p)
+            p_expect(mut p, 11, "')'")
+            return te
+        }
         p_advance(mut p)
         saved_no := p.no_comp_lit
         p.no_comp_lit = 0

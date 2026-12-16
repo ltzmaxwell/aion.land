@@ -3373,6 +3373,8 @@ func bc_exec_loop(
                             push(mut stack, zero_val_for_name(mut m, mpkg, bv.elem_type))
                         }
                     }
+                } else if bv.kind == 7 {
+                    m_panic(mut m, val_str("runtime error: nil pointer dereference"))
                 } else {
                     push(mut stack, val_nil())
                 }
@@ -3516,6 +3518,14 @@ func bc_exec_loop(
                             }
                             push(mut stack, val_ptr(ecid, "*" + mref.elem_type))
                         }
+                    }
+                } else if bv.kind == 7 {
+                    if ins.b == 1 {
+                        var ep Ref[GnoVal] = val_ptr(-2, "")
+                        ep.sval = "runtime error: nil pointer dereference"
+                        push(mut stack, ep)
+                    } else {
+                        m_panic(mut m, val_str("runtime error: nil pointer dereference"))
                     }
                 } else {
                     push(mut stack, val_nil())
@@ -3892,6 +3902,12 @@ func bc_exec_loop(
                 }
                 if sv.kind == 7 {
                     if sv.target_cell < 0 {
+                        if ins.b == 1 {
+                            var ep_f Ref[GnoVal] = val_ptr(-2, "")
+                            ep_f.sval = "runtime error: nil pointer dereference"
+                            push(mut stack, ep_f)
+                            continue
+                        }
                         m_panic(mut m, val_str("runtime error: nil pointer dereference"))
                         continue
                     }
@@ -4385,7 +4401,9 @@ func run_file_bc(mut m Ref[GnoMachine], src str, max_alloc i64) (str, Ref[BcRunS
             return serr, stats
         }
     }
+    m.deploy_file_name = m.cur_file_name
     err := deploy_package(mut m, src)
+    m.deploy_file_name = ""
     if len(err) > 0 {
         return err, stats
     }
@@ -4396,37 +4414,18 @@ func run_file_bc(mut m Ref[GnoMachine], src str, max_alloc i64) (str, Ref[BcRunS
     pkg := m_get_pkg(m, ppath)
     if is_nil(pkg) { return "missing package", stats }
     if map_has(pkg.funcs, "main") == 0 { return "missing main function", stats }
-
-    prog := compile_machine_to_bc(m, ppath, m.cur_file_name)
-    stats.compiled_ops = len(prog.code)
-    stats.compiled_fns = len(prog.funcs)
-    if len(prog.err) > 0 {
-        return prog.err, stats
-    }
-    if prog.main_fn_id < 0 {
-        return "missing compiled main function", stats
-    }
-    verr := bc_verify_program(prog)
-    if len(verr) > 0 {
-        return verr, stats
-    }
-    return bc_exec_tx(mut m, prog, ppath, "main", make([]Ref[GnoVal], 0), max_alloc)
+    m.origin_addr = "g1wymu47drhr0kuq2098m792lytgtj2nyx77yrsm"
+    _, rerr, trace := bc_exec_tx(mut m, nil, ppath, "main", make([]Ref[GnoVal], 0), mut stats)
+    return rerr + trace, stats
 }
 
 func disasm_file_bc(mut m Ref[GnoMachine], src str) str {
+    m.deploy_file_name = m.cur_file_name
     err := deploy_package(mut m, src)
     if len(err) > 0 {
         return "ERROR: " + err + "\n"
     }
-    file, _ := parse_gno_file(src)
-    var ppath str = file.pkgpath
-    if len(ppath) == 0 { ppath = file.pkg_name }
-    if len(ppath) == 0 { ppath = "main" }
-    prog := compile_machine_to_bc(m, ppath, m.cur_file_name)
-    if len(prog.err) > 0 {
-        return "COMPILE ERROR: " + prog.err + "\n"
-    }
-    return bc_disasm(prog)
+    return bc_disasm(m.bc_prog)
 }
 
 func bc_norm_type_str(s str) str {

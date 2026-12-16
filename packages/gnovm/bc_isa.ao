@@ -389,7 +389,6 @@ type BcProgram struct {
     code        []BcInstr
     funcs       []Ref[BcFunc]
     func_by_key Map[str, i64]
-    main_fn_id  i64
     err         str
 }
 

@@ -636,7 +636,7 @@ func vm_add_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgAddPac
     m.gas_limit = gas_rem
     snap_avl := gnovm.store_snapshot(m.store)
     snap_bc := gnovm.bc_tx_begin(mut m)
-    dep_err := gnovm.deploy_package_files(mut m, msg.pkg.path, srcs)
+    dep_err := gnovm.deploy_package_tx(mut m, snap_bc, msg.pkg.path, srcs)
     if dep_err != "" {
         var rstats Ref[BcRunStats] = empty_bc_stats()
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
@@ -728,7 +728,7 @@ func vm_enable_package(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg MsgEnabl
     m.gas_limit = gas_budget
     snap_avl := gnovm.store_snapshot(m.store)
     snap_bc := gnovm.bc_tx_begin(mut m)
-    dep_err := gnovm.deploy_package_files(mut m, meta.pkg_path, srcs)
+    dep_err := gnovm.deploy_package_tx(mut m, snap_bc, meta.pkg_path, srcs)
     if dep_err != "" {
         var rstats Ref[BcRunStats] = empty_bc_stats()
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
@@ -849,7 +849,7 @@ func vm_call(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgCall) (str, s
 
     snap_avl := gnovm.store_snapshot(m.store)
     snap_bc := gnovm.bc_tx_begin(mut m)
-    out, cerr := gnovm.call_pkg_tx(mut m, msg.pkg_path, msg.func_name, msg.args, gas_budget)
+    out, cerr := gnovm.call_pkg_tx_in(mut m, snap_bc, msg.pkg_path, msg.func_name, msg.args, gas_budget)
     if cerr != "" {
         var rstats Ref[BcRunStats] = empty_bc_stats()
         _ = gnovm.bc_tx_rollback(mut m, snap_bc, mut rstats)
@@ -944,7 +944,7 @@ func vm_run(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgRun) (str, str
         _ = gnovm.store_rollback(mut m.store, snap_avl)
         return "", "out of gas during MsgRun init"
     }
-    _, cerr := gnovm.call_pkg_tx(mut m, eph_path, "main", make([]str, 0), rem_gas)
+    _, cerr := gnovm.call_pkg_tx_in(mut m, snap_bc, eph_path, "main", make([]str, 0), rem_gas)
     if cerr != "" {
         gnovm.m_evict_pkg(mut m, eph_path)
         var rstats Ref[BcRunStats] = empty_bc_stats()
@@ -953,7 +953,7 @@ func vm_run(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgRun) (str, str
         return "", cerr
     }
     // Evict ephemeral package from m.pkgs so repeated MsgRun never collides or pollutes namespace!
-    gnovm.m_evict_pkg(mut m, eph_path)
+    gnovm.bc_tx_evict_run(mut m, snap_bc, eph_path)
     total_vm_gas := init_gas + m.gas_used
     if total_vm_gas > 0 {
         cg_err := store.gas_consume(mut gm, total_vm_gas, "vmRunExec")
