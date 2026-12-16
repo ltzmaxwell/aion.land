@@ -419,9 +419,9 @@ func mconn_send_msg(mut mc Ref[MConnection], ch_id u8, msg []u8) ([]SealedFrame,
     if idx < 0 {
         return frames, "unknown channel id"
     }
-    sl_tok := mc.send_limiter.tokens
-    sl_cap := mc.send_limiter.capacity
-    mlen := len(msg)
+    var sl_tok i64 = mc.send_limiter.tokens
+    var sl_cap i64 = mc.send_limiter.capacity
+    var mlen i64 = len(msg)
     if sl_cap < 0 { return frames, "invalid rate limiter cap" }
     if sl_tok < 0 { return frames, "invalid rate limiter tokens" }
     if sl_tok > sl_cap { return frames, "invalid rate limiter tokens > cap" }
@@ -480,9 +480,9 @@ func mconn_recv_frame(mut mc Ref[MConnection], frame []u8) (u8, []u8, bool, str)
     if idx < 0 {
         return 0, make([]u8, 0), false, "received packet for unknown channel"
     }
-    rl_tok := mc.recv_limiter.tokens
-    rl_cap := mc.recv_limiter.capacity
-    plen := len(pm.bytes)
+    var rl_tok i64 = mc.recv_limiter.tokens
+    var rl_cap i64 = mc.recv_limiter.capacity
+    var plen i64 = len(pm.bytes)
     if rl_cap < 0 { return 0, make([]u8, 0), false, "invalid recv cap" }
     if rl_tok < 0 { return 0, make([]u8, 0), false, "invalid recv tokens" }
     if rl_tok > rl_cap { return 0, make([]u8, 0), false, "invalid recv tokens > cap" }
@@ -497,8 +497,8 @@ func mconn_recv_frame(mut mc Ref[MConnection], frame []u8) (u8, []u8, bool, str)
 
     var chs []ChannelState = mc.channels
     var cs ChannelState = chs[idx]
-    cur_len := len(cs.recv_buf)
-    max_cap := cs.desc.recv_msg_cap
+    var cur_len i64 = len(cs.recv_buf)
+    var max_cap i64 = cs.desc.recv_msg_cap
     if cur_len < 0 { return 0, make([]u8, 0), false, "invalid cur_len" }
     if max_cap < 0 { return 0, make([]u8, 0), false, "invalid max_cap" }
     if !mconn_recv_buf_can_append(cur_len, plen, max_cap) {

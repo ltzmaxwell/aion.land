@@ -1765,10 +1765,23 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, mut dst Ref
     // Dereference / allocate nested pointer destinations (`*T`)
     if !is_nil(dst) && dst.kind == 7 {
         if dst.target_cell >= 0 {
+            if check_write_guard(mut m, dst.target_cell, -1, "json.Unmarshal") == 1 {
+                return val_nil(), pos, "write guard violation"
+            }
             var tgt_v Ref[GnoVal] = heap_get(m, dst.target_cell)
             inner, np, err := stdlib_json_parse_val(mut m, s, pos, mut tgt_v, depth + 1)
             if len(err) > 0 { return val_nil(), np, err }
-            heap_set(mut m, dst.target_cell, inner)
+            if m.oog == 1 || m.panicking == 1 { return val_nil(), np, "" }
+            tgt_old_p := heap_get(m, dst.target_cell)
+            var inner_m Ref[GnoVal] = inner
+            if tgt_old_p.is_global == 1 {
+                m.tmp_attach_val = inner_m
+                if attach_to_global_storage(mut m, 0) == 1 {
+                    return val_nil(), np, "write guard violation"
+                }
+                inner_m.owner_pkg = tgt_old_p.owner_pkg
+            }
+            heap_set(mut m, dst.target_cell, inner_m)
             return dst, np, ""
         }
         var et str = dst.elem_type
@@ -1936,7 +1949,12 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, mut dst Ref
             return val_nil(), pos, "json: cannot unmarshal object into Go value of type " + dst.type_name
         }
         var use_struct i64 = 0
-        if !is_nil(dst) && dst.kind == 6 { use_struct = 1 }
+        if !is_nil(dst) && dst.kind == 6 {
+            if check_val_write_guard(mut m, mut dst, "json.Unmarshal") == 1 {
+                return val_nil(), pos, "write guard violation"
+            }
+            use_struct = 1
+        }
         var obj Ref[GnoVal] = dst
         var map_elem_ty str = ""
         var map_def_pkg str = m.cur_pkg
@@ -1949,6 +1967,9 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, mut dst Ref
                     obj.def_pkg = dst.def_pkg
                     obj.arr_cell = 0
                 } else {
+                    if check_val_write_guard(mut m, mut dst, "json.Unmarshal") == 1 {
+                        return val_nil(), pos, "write guard violation"
+                    }
                     obj = dst
                 }
                 map_elem_ty = obj.elem_type
@@ -2013,15 +2034,36 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, mut dst Ref
                 v, np2, e2 = stdlib_json_parse_val(mut m, s, i + 1, mut fdst, depth + 1)
             }
             if len(e2) > 0 { return val_nil(), np2, e2 }
+            if m.oog == 1 || m.panicking == 1 { return val_nil(), np2, "" }
             if use_struct == 1 {
                 if target_cid >= 0 {
-                    heap_set(mut m, target_cid, v)
+                    if check_write_guard(mut m, target_cid, -1, "json.Unmarshal") == 1 {
+                        return val_nil(), np2, "write guard violation"
+                    }
+                    f_old := heap_get(m, target_cid)
+                    var vm_f Ref[GnoVal] = v
+                    if f_old.is_global == 1 {
+                        m.tmp_attach_val = vm_f
+                        if attach_to_global_storage(mut m, 0) == 1 {
+                            return val_nil(), np2, "write guard violation"
+                        }
+                        vm_f.owner_pkg = f_old.owner_pkg
+                    }
+                    heap_set(mut m, target_cid, vm_f)
                 }
             } else {
+                var vm_e Ref[GnoVal] = v
+                if obj.is_global == 1 {
+                    m.tmp_attach_val = vm_e
+                    if attach_to_global_storage(mut m, 0) == 1 {
+                        return val_nil(), np2, "write guard violation"
+                    }
+                    vm_e.owner_pkg = obj.owner_pkg
+                }
                 if map_has(obj.map_entries, k) == 0 {
                     push(mut obj.map_keys, k)
                 }
-                map_set(mut obj.map_entries, k, heap_alloc(mut m, v))
+                map_set(mut obj.map_entries, k, heap_alloc(mut m, vm_e))
                 map_set(mut obj.map_key_cells, k, heap_alloc(mut m, val_str(k)))
             }
             i = stdlib_json_skip_ws(s, np2)

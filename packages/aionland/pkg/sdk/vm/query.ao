@@ -78,7 +78,7 @@ func vm_json_escape(s str) str {
 }
 
 func vm_cap_query_response(vmk Ref[VMKeeper], resp ResponseQuery) ResponseQuery {
-    max_out := vmk.params.max_query_output_bytes
+    var max_out i64 = vmk.params.max_query_output_bytes
     if max_out < 1 {
         return resp
     }

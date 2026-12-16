@@ -578,9 +578,9 @@ func bank_send_coins(mut ctx Ref[Context], from_addr Address, to_addr Address, a
     var i i64 = 0
     for i < len(amt) {
         c := amt[i]
-        fb := std.coins_amount_of(from_acc.coins, c.denom)
-        tb := std.coins_amount_of(to_acc.coins, c.denom)
-        amt_i := c.amount
+        var fb i64 = std.coins_amount_of(from_acc.coins, c.denom)
+        var tb i64 = std.coins_amount_of(to_acc.coins, c.denom)
+        var amt_i i64 = c.amount
         if fb < 0 {
             return "negative sender balance"
         }

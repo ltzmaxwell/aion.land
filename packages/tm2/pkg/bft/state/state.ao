@@ -161,7 +161,7 @@ func validate_block(st State, blk Block) str {
     if !state_next_height_ok(lh, h.height) {
         return "wrong block height (expected last_block_height + 1)"
     }
-    hh := h.height
+    var hh i64 = h.height
     if hh < 1 {
         return "invalid block height"
     }
@@ -188,14 +188,14 @@ func validate_block(st State, blk Block) str {
         }
         ti++
     }
-    lt := st.last_block_total_txs
+    var lt i64 = st.last_block_total_txs
     if lt < 0 {
         return "invalid total_txs"
     }
     if lt > STATE_MAX_I64 {
         return "invalid total_txs"
     }
-    ntxs := h.num_txs
+    var ntxs i64 = h.num_txs
     if ntxs < 0 {
         return "negative num_txs"
     }

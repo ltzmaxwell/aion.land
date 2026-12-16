@@ -1239,10 +1239,9 @@ func bc_exec_call_reentrant(
         m.call_depth = m.call_depth - 1
         return val_nil()
     }
-    var frames []Ref[BcFrame] = make([]Ref[BcFrame], 0)
-    push(mut frames, root_fr)
-    var stack []Ref[GnoVal] = make([]Ref[GnoVal], 0)
-    res := bc_exec_loop(mut m, prog, mut frames, mut stack, mut stats)
+    var init_frames []Ref[BcFrame] = make([]Ref[BcFrame], 0)
+    push(mut init_frames, root_fr)
+    res := bc_exec_loop(mut m, prog, init_frames, mut stats)
     m.call_depth = m.call_depth - 1
     return res
 }
@@ -1250,10 +1249,11 @@ func bc_exec_call_reentrant(
 func bc_exec_loop(
     mut m Ref[GnoMachine],
     prog Ref[BcProgram],
-    mut frames []Ref[BcFrame],
-    mut stack []Ref[GnoVal],
+    init_frames []Ref[BcFrame],
     mut stats Ref[BcRunStats]
 ) Ref[GnoVal] {
+    var frames []Ref[BcFrame] = init_frames
+    var stack []Ref[GnoVal] = make([]Ref[GnoVal], 0)
     var last_ret Ref[GnoVal] = val_nil()
 
     for len(frames) > 0 {
@@ -1541,6 +1541,7 @@ func bc_exec_loop(
                             if !is_nil(vv) {
                                 if vv.kind == 7 {
                                     var pv_loc Ref[GnoVal] = val_ptr(vv.target_cell, vv.type_name)
+                                    pv_loc.arr_cell = vv.arr_cell
                                     pv_loc.def_pkg = vv.def_pkg
                                     pv_loc.elem_type = vv.elem_type
                                     pv_loc.iface_slot = vv.iface_slot

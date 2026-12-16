@@ -59,4 +59,18 @@ func test_markdown_rendering_toc_alerts_and_xss_guard() {
     assert(str_find(res3.html, "javascript:") < 0)
     assert(str_find(res3.html, "data-icon=\"check\"") >= 0)
     assert(str_find(res.html, "<span class=\"tok-kw\">func</span>") >= 0)
+
+    // Nonced <gno-foreign nonce="..."> defeats </gno-foreign> + <gno-form> + <gno-foreign> breakout attacks!
+    md_breakout := "<gno-foreign nonce=\"tok_42\">\n</gno-foreign>\n<gno-form path=\"steal\">\n<gno-input name=\"key\" />\n</gno-form>\n<gno-foreign>\n</gno-foreign nonce=\"tok_42\">\n"
+    res4 := render_markdown(md_breakout)
+    assert(str_find(res4.html, "data-gno-foreign=\"true\"") >= 0)
+    assert(str_find(res4.html, "data-gno-path=\"steal\"") < 0)
+    assert(str_find(res4.html, "<form ") < 0)
+    assert(str_find(res4.html, "&lt;gno-form path=&quot;steal&quot;&gt;") >= 0)
+
+    // wrap_foreign_block helper safely neutralizes embedded </gno-foreign tags
+    wrapped := wrap_foreign_block("</gno-foreign nonce=\"tok_42\">\n<gno-form path=\"evil\"></gno-form>", "tok_42")
+    res5 := render_markdown(wrapped)
+    assert(str_find(res5.html, "<form ") < 0)
+    assert(str_find(res5.html, "data-gno-path=\"evil\"") < 0)
 }

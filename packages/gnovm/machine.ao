@@ -2386,17 +2386,20 @@ func eval_call_fnval_ex(
                 if len(args) >= 3 {
                     from_s := args[0].sval
                     to_s := args[1].sval
-                    // Strictly bind `from_s` to the banker's authority (prevents cross-account theft!)
+                    // Strictly bind `from_s` to the banker's authority (fail closed on any invalid banker type or missing addr!)
                     if bv.ival == 1 {
-                        if len(m.origin_addr) > 0 && from_s != m.origin_addr {
+                        if (m.allow_testing == 0 && len(m.origin_addr) == 0) || (len(m.origin_addr) > 0 && from_s != m.origin_addr) {
                             m_panic(mut m, val_str("OriginSend banker can only spend from origin caller"))
                             return val_nil()
                         }
                     } else if bv.ival == 2 || bv.ival == 3 {
-                        if len(bv.realm_addr) > 0 && from_s != bv.realm_addr {
+                        if len(bv.realm_addr) == 0 || from_s != bv.realm_addr {
                             m_panic(mut m, val_str("RealmSend banker cannot spend from unauthorized address: " + from_s))
                             return val_nil()
                         }
+                    } else {
+                        m_panic(mut m, val_str("invalid banker type in SendCoins"))
+                        return val_nil()
                     }
                     cv := args[2]
                     if cv.kind == 5 && cv.arr_cell >= 0 {
@@ -3385,6 +3388,10 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
         case "NewBanker":
             var bt i64 = 0
             if len(args) >= 1 { bt = args[0].ival }
+            if bt < 0 || bt > 3 {
+                m_panic(mut m, val_str("invalid banker type"))
+                return val_nil(), 1
+            }
             if bt != 0 {
                 if len(args) < 2 || is_nil(args[1]) || args[1].kind != 12 || (m.cur_cross_id > 0 && args[1].realm_cross_id != m.cur_cross_id) {
                     m_panic(mut m, val_str("banker can only be instantiated for the current realm"))

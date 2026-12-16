@@ -135,9 +135,9 @@ func privval_sign_hrs(mut fpv Ref[FilePV], height i64, round i64, step i64, sign
     if step > 3 {
         return make([]u8, 0), "invalid HRS step"
     }
-    lh := fpv.state.height
-    lr := fpv.state.round
-    ls := fpv.state.step
+    var lh i64 = fpv.state.height
+    var lr i64 = fpv.state.round
+    var ls i64 = fpv.state.step
     if lh < 0 {
         return make([]u8, 0), "corrupted LastSignState"
     }

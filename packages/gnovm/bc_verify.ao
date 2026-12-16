@@ -462,10 +462,10 @@ func bc_verify_program(prog Ref[BcProgram]) str {
     var fi i64 = 0
     for fi < len(prog.funcs) {
         fn := prog.funcs[fi]
-        ep := fn.entry_ip
-        ed := fn.end_ip
-        nl := fn.num_locals
-        nu := len(fn.upvals)
+        var ep i64 = fn.entry_ip
+        var ed i64 = fn.end_ip
+        var nl i64 = fn.num_locals
+        var nu i64 = len(fn.upvals)
         if ep < 0 || ed < ep || ed > code_len {
             return "bc_verify: invalid function ip range in " + fn.name
         }
@@ -483,11 +483,12 @@ func bc_verify_program(prog Ref[BcProgram]) str {
             }
             ip++
         }
-        if len(ops) != len(args_a) {
+        if len(ops) == len(args_a) && ep >= 0 && ed >= ep && nl >= 0 && nu >= 0 {
+            if bc_verify_code_stream(ops, args_a, ep, ed, nl, nu) == 0 {
+                return "bc_verify: invalid bytecode instruction in " + fn.name
+            }
+        } else {
             return "bc_verify: mismatched stream length in " + fn.name
-        }
-        if bc_verify_code_stream(ops, args_a, ep, ed, nl, nu) == 0 {
-            return "bc_verify: invalid bytecode instruction in " + fn.name
         }
         fi++
     }

@@ -21,7 +21,7 @@ import "../sdk/vm"
 // Persistent WAL Sync Codec & Fast-Sync Catchup Protocol.
 
 const TESTCHAIN_MAX_VALS   i64 = 64
-const TESTCHAIN_MAX_ROUNDS i64 = 1000
+const TESTCHAIN_MAX_ROUNDS i64 = 10000
 
 // Formally verified validator index bounds kernel (nopanic).
 func testchain_val_index_valid(val_idx i64, val_count i64) bool
@@ -608,9 +608,11 @@ func gnoland_bft_verify_proposal_only(mut nd Ref[GnoLandNode], prop_wire str) (i
 }
 
 // Step 1b (Peer): Receives ProposalWire (for round 0 or failover round 1+), verifies Ed25519 Proposal + Block, returns signed Prevote!
-// Idempotent on identical same-round retransmission (returns cached already-signed Prevote without violating HRS or losing votes),
-// while any conflicting proposal in the same round is still strictly rejected by cs_receive_proposal!
-func gnoland_bft_handle_propose(mut nd Ref[GnoLandNode], prop_wire str) (str, str) {
+// Returns `(prevote_wire, is_fresh, err)`:
+// - `is_fresh == false` on identical same-round retransmission (returns cached already-signed Prevote without
+//   violating HRS, forcing extra fsyncs, or resetting the caller's stall/failover timer!),
+// - while any conflicting proposal in the same round is still strictly rejected by cs_receive_proposal!
+func gnoland_bft_handle_propose_ex(mut nd Ref[GnoLandNode], prop_wire str) (str, bool, str) {
     if !is_nil(nd) && !is_nil(nd.cs) && nd.cs.has_proposal && nd.cs.has_proposal_block && len(nd.last_prop_wire) > 0 && prop_wire == nd.last_prop_wire {
         var cs0 Ref[ConsensusState] = nd.cs
         var hvs0 Ref[HeightVoteSet] = cs0.votes
@@ -619,20 +621,25 @@ func gnoland_bft_handle_propose(mut nd Ref[GnoLandNode], prop_wire str) (str, st
             my_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(nd.val_pv))
             my_idx, _, ok_me := types.valset_get_by_address(cs0.state.validators, my_addr)
             if ok_me && my_idx >= 0 && my_idx < len(pvs0.has_vote) && pvs0.has_vote[my_idx] == 1 {
-                return encode_vote_wire(pvs0.votes[my_idx]), ""
+                return encode_vote_wire(pvs0.votes[my_idx]), false, ""
             }
         }
     }
     p_r, ts_sec, verr := gnoland_bft_verify_proposal_only(mut nd, prop_wire)
     if verr != "" {
-        return "", verr
+        return "", false, verr
     }
     var cs Ref[ConsensusState] = nd.cs
     pv, did_pv, pverr := consensus.cs_enter_prevote(mut cs, p_r, ts_sec)
     if pverr != "" || !did_pv {
-        return "", "peer prevote failed: " + pverr
+        return "", false, "peer prevote failed: " + pverr
     }
-    return encode_vote_wire(pv), ""
+    return encode_vote_wire(pv), true, ""
+}
+
+func gnoland_bft_handle_propose(mut nd Ref[GnoLandNode], prop_wire str) (str, str) {
+    w, _, err := gnoland_bft_handle_propose_ex(mut nd, prop_wire)
+    return w, err
 }
 
 // Computes Ed25519-verified voting-power quorum (`3 * voted_power > 2 * total_power`, overflow-safe)
@@ -756,11 +763,16 @@ func gnoland_bft_median_time(votes_wire str, fallback_ts i64) i64 {
 
 // Step 2 (Proposer & Peers): Applies valid Prevotes (isolating any single forged/Byzantine vote!),
 // signs & returns Precommit if >=2/3 polka reached!
-func gnoland_bft_handle_precommit(mut nd Ref[GnoLandNode], prevotes_wire str, ts_sec i64) (str, str) {
+// Returns `(precommit_wire, is_fresh, err)`: cached retries require a valid >2/3 prevote bundle
+// and return `is_fresh == false` so replays cannot reset stall timers or force fsyncs.
+func gnoland_bft_handle_precommit_ex(mut nd Ref[GnoLandNode], prevotes_wire str, ts_sec i64) (str, bool, str) {
     if is_nil(nd) {
-        return "", "nil node"
+        return "", false, "nil node"
     }
     pvs := decode_votes_bundle_tolerant(prevotes_wire)
+    if len(pvs) == 0 {
+        return "", false, "empty prevotes bundle"
+    }
     var cs Ref[ConsensusState] = nd.cs
     var i i64 = 0
     for i < len(pvs) {
@@ -775,14 +787,23 @@ func gnoland_bft_handle_precommit(mut nd Ref[GnoLandNode], prevotes_wire str, ts
         my_addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(nd.val_pv))
         my_idx, _, ok_me := types.valset_get_by_address(cs.state.validators, my_addr)
         if ok_me && my_idx >= 0 && my_idx < len(pcs0.has_vote) && pcs0.has_vote[my_idx] == 1 {
-            return encode_vote_wire(pcs0.votes[my_idx]), ""
+            q_ok, _, _ := gnoland_bft_votes_have_quorum(nd, prevotes_wire)
+            if !q_ok {
+                return "", false, "precommit retry missing >2/3 prevote quorum"
+            }
+            return encode_vote_wire(pcs0.votes[my_idx]), false, ""
         }
     }
     pc, did_pc, pcerr := consensus.cs_enter_precommit(mut cs, cur_r, ts_sec)
     if pcerr != "" || !did_pc {
-        return "", "precommit failed: " + pcerr
+        return "", false, "precommit failed: " + pcerr
     }
-    return encode_vote_wire(pc), ""
+    return encode_vote_wire(pc), true, ""
+}
+
+func gnoland_bft_handle_precommit(mut nd Ref[GnoLandNode], prevotes_wire str, ts_sec i64) (str, str) {
+    w, _, err := gnoland_bft_handle_precommit_ex(mut nd, prevotes_wire, ts_sec)
+    return w, err
 }
 
 // Step 3 (Proposer & Peers): Verifies >=2/3 signed Precommits in a temporary VoteSet BEFORE

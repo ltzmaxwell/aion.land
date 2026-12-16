@@ -1906,15 +1906,19 @@ func lend_live_as(m Ref[GnoMachine], fv Ref[GnoVal], realm str, view_only i64) i
     if view_only != 0 {
         vo = 1
     }
-    flen := len(m.frame_toks)
-    ldepth := l.depth
-    if ldepth < 0 {
-        return 0
-    }
-    if flen < 0 {
-        return 0
-    }
-    if !lend_loan_is_live(true, view_only != 0, len(realm) > 0 && realm == l.realm, m.frame_cross_depth == l.cross_depth, ldepth, flen) {
+    same_r := len(realm) > 0 && realm == l.realm
+    same_c := m.frame_cross_depth == l.cross_depth
+    var flen i64 = len(m.frame_toks)
+    var ldepth i64 = l.depth
+    if ldepth >= 0 {
+        if flen >= 0 {
+            if !lend_loan_is_live(true, view_only != 0, same_r, same_c, ldepth, flen) {
+                return 0
+            }
+        } else {
+            return 0
+        }
+    } else {
         return 0
     }
     if m.frame_toks[ldepth] != l.frame_tok {

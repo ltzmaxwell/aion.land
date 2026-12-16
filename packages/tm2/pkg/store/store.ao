@@ -566,7 +566,7 @@ func rms_commit(mut rms Ref[RootMultiStore]) (CommitID, CommitInfo, str) {
     if is_nil(rms) {
         return empty_id, empty_ci, "nil RootMultiStore"
     }
-    cur_v := rms.last_commit_id.version
+    var cur_v i64 = rms.last_commit_id.version
     if cur_v < 0 {
         return empty_id, empty_ci, "negative commit version"
     }

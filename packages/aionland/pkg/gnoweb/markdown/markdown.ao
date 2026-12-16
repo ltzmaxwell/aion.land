@@ -509,6 +509,39 @@ func render_list_item_body(item str) str {
 // 4. Full Block-Level GnoMD Renderer
 // =========================================================================
 
+func md_valid_foreign_nonce(tok str) bool {
+    if len(tok) == 0 || len(tok) > 64 { return false }
+    var i i64 = 0
+    for i < len(tok) {
+        c := str_byte(tok, i)
+        ok := (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+        if !ok { return false }
+        i++
+    }
+    return true
+}
+
+// Wraps untrusted user content in a nonced anti-phishing <gno-foreign> sandbox,
+// neutralizing any embedded closing tag sequences so user content cannot break out.
+func wrap_foreign_block(content str, nonce str) str {
+    var safe str = ""
+    var i i64 = 0
+    n := len(content)
+    for i < n {
+        if i + 13 <= n && str_slice(content, i, i + 13) == "</gno-foreign" {
+            safe = safe + "&lt;/gno-foreign"
+            i = i + 13
+            continue
+        }
+        safe = safe + str_slice(content, i, i + 1)
+        i++
+    }
+    if md_valid_foreign_nonce(nonce) {
+        return "<gno-foreign nonce=\"" + nonce + "\">\n" + safe + "\n</gno-foreign nonce=\"" + nonce + "\">"
+    }
+    return "<gno-foreign>\n" + safe + "\n</gno-foreign>"
+}
+
 func render_markdown(md str) RenderResult {
     if !md_input_size_valid(len(md)) {
         return RenderResult{html: "<p>Markdown content exceeds size limit</p>", toc: make([]TocEntry, 0), description: ""}
@@ -526,6 +559,7 @@ func render_markdown(md str) RenderResult {
     var table_has_body bool = false
     var depth i64 = 0
     var in_foreign i64 = 0
+    var foreign_nonce str = ""
     var in_form bool = false
     var in_select bool = false
     var in_frame i64 = 0
@@ -627,8 +661,43 @@ func render_markdown(md str) RenderResult {
             table_has_body = false
         }
 
-        // Anti-phishing <gno-foreign> / </gno-foreign> sandbox (boards2 user-generated content!)
-        if tln == "<gno-foreign>" && md_nest_depth_ok(in_foreign + 1) {
+        // Anti-phishing <gno-foreign [nonce="..."]> / </gno-foreign [nonce="..."]> sandbox (boards2 user-generated content!)
+        if in_foreign > 0 && len(foreign_nonce) > 0 {
+            if tln == "</gno-foreign nonce=\"" + foreign_nonce + "\">" {
+                if list_kind != 0 {
+                    html = html + close_list_tag(list_kind)
+                    list_kind = 0
+                }
+                in_foreign = 0
+                foreign_nonce = ""
+                html = html + "</div>\n"
+                if end == n { break }
+                pos = end + 1
+                continue
+            }
+            if tln == "<gno-foreign>" || tln == "</gno-foreign>" || md_has_prefix(tln, "<gno-foreign ") || md_has_prefix(tln, "</gno-foreign ") {
+                html = html + "<p class=\"gno-foreign-escaped\">" + html_escape(tln) + "</p>\n"
+                if end == n { break }
+                pos = end + 1
+                continue
+            }
+        }
+        if in_foreign == 0 && md_has_prefix(tln, "<gno-foreign nonce=\"") && len(tln) > 22 && str_slice(tln, len(tln) - 2, len(tln)) == "\">" {
+            fn_tok := str_slice(tln, 20, len(tln) - 2)
+            if md_valid_foreign_nonce(fn_tok) {
+                if list_kind != 0 {
+                    html = html + close_list_tag(list_kind)
+                    list_kind = 0
+                }
+                in_foreign = 1
+                foreign_nonce = fn_tok
+                html = html + "<div class=\"gno-foreign\" data-gno-foreign=\"true\">\n"
+                if end == n { break }
+                pos = end + 1
+                continue
+            }
+        }
+        if tln == "<gno-foreign>" && len(foreign_nonce) == 0 && md_nest_depth_ok(in_foreign + 1) {
             if list_kind != 0 {
                 html = html + close_list_tag(list_kind)
                 list_kind = 0
@@ -639,7 +708,7 @@ func render_markdown(md str) RenderResult {
             pos = end + 1
             continue
         }
-        if tln == "</gno-foreign>" && in_foreign > 0 {
+        if tln == "</gno-foreign>" && in_foreign > 0 && len(foreign_nonce) == 0 {
             // Prevent untrusted user content inside <gno-foreign> from prematurely closing the sandbox:
             // if another </gno-foreign> appears later before any subsequent <gno-foreign>, treat this early close as escaped text!
             var has_later_close bool = false

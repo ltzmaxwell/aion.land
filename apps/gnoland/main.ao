@@ -1231,7 +1231,7 @@ func handle_p2p_route(
         return 200, "ok", false, false, false
     }
     if path == "/p2p/propose" {
-        pv_wire, err := gnoland.gnoland_bft_handle_propose(mut nd, body)
+        pv_wire, is_fresh, err := gnoland.gnoland_bft_handle_propose_ex(mut nd, body)
         if err != "" {
             // Only trigger Fast-Sync when the peer's proposal is strictly ahead of our height
             // (never dial peers when rejecting a stale lower-height or conflicting same-height proposal!).
@@ -1245,24 +1245,28 @@ func handle_p2p_route(
             }
             return 409, err, false, peer_is_ahead, false
         }
-        perr := persist_pv_state(pv_state_file, nd)
-        if perr != "" {
-            return 500, "priv_validator_state fsync failed: " + perr, false, false, false
+        if is_fresh {
+            perr := persist_pv_state(pv_state_file, nd)
+            if perr != "" {
+                return 500, "priv_validator_state fsync failed: " + perr, false, false, false
+            }
         }
-        return 200, pv_wire, false, false, true
+        return 200, pv_wire, false, false, is_fresh
     }
     if path == "/p2p/precommit" {
         ts_s := weburl.url_query_get(query, "ts")
         ts := str_to_i64(ts_s)
-        pc_wire, err := gnoland.gnoland_bft_handle_precommit(mut nd, body, ts)
+        pc_wire, is_fresh, err := gnoland.gnoland_bft_handle_precommit_ex(mut nd, body, ts)
         if err != "" {
             return 409, err, false, false, false
         }
-        perr := persist_pv_state(pv_state_file, nd)
-        if perr != "" {
-            return 500, "priv_validator_state fsync failed: " + perr, false, false, false
+        if is_fresh {
+            perr := persist_pv_state(pv_state_file, nd)
+            if perr != "" {
+                return 500, "priv_validator_state fsync failed: " + perr, false, false, false
+            }
         }
-        return 200, pc_wire, false, false, true
+        return 200, pc_wire, false, false, is_fresh
     }
     if path == "/p2p/commit" {
         ah, err := gnoland.gnoland_bft_handle_commit(mut nd, body)
@@ -2337,27 +2341,8 @@ func extract_canonical_timestamp(sized_sb []u8, ts_field i64) (i64, i64, bool) {
             if be != "" { return 0, 0, false }
             off = off + bn
             if fn == ts_field {
-                var sec i64 = 0
-                var nsec i64 = 0
-                var toff i64 = 0
-                for toff < len(bs) {
-                    tfn, ttp, thl, tfe := amino.decode_field_key_at(bs, toff)
-                    if tfe != "" { return 0, 0, false }
-                    toff = toff + thl
-                    if tfn == 1 && ttp == amino.TYP3_VARINT {
-                        tv, tvn, tve := amino.decode_varint_at(bs, toff)
-                        if tve != "" { return 0, 0, false }
-                        sec = tv
-                        toff = toff + tvn
-                    } else if tfn == 2 && ttp == amino.TYP3_VARINT {
-                        tv, tvn, tve := amino.decode_varint_at(bs, toff)
-                        if tve != "" { return 0, 0, false }
-                        nsec = tv
-                        toff = toff + tvn
-                    } else {
-                        return 0, 0, false
-                    }
-                }
+                sec, nsec, te := amino.decode_seconds_and_nanos(bs)
+                if te != "" { return 0, 0, false }
                 return sec, nsec, true
             }
         } else {
@@ -3572,30 +3557,43 @@ func run_consensus_validator(
     var valid_bid BlockID = types.zero_block_id()
 
     // Restore crash-safe persisted BFT2 lock & valid-block state if restarting at the same height!
+    // Fail closed if persisted lock/valid block bytes are missing, corrupt, or mismatch height (BFT2 safety).
     if lock_state0.height == cur_height {
-        if lock_state0.locked_round >= 0 && len(lock_state0.locked_block_hex) > 0 {
+        if lock_state0.locked_round >= 0 {
+            if len(lock_state0.locked_block_hex) == 0 {
+                print_str("error: corrupt consensus_lock.json: locked_round >= 0 with empty locked_block_hex\n")
+                return 1
+            }
             lblk, lberr := types.decode_block_amino(crypto.hex_to_bytes(lock_state0.locked_block_hex))
-            if lberr == "" && lblk.header.height == cur_height {
-                lps := types.block_make_part_set(lblk, types.BLOCK_PART_SIZE_BYTES)
-                locked_round = lock_state0.locked_round
-                has_locked_block = true
-                locked_block = lblk
-                locked_parts = lps
-                locked_bid = BlockID{hash: types.block_hash(lblk), parts_header: types.part_set_header(lps)}
-                print_str("[AION_CONS] RESTORED_LOCK height=" + i64_to_str(cur_height) + " locked_round=" + i64_to_str(locked_round) + " hash=" + crypto.bytes_to_hex(locked_bid.hash) + "\n")
-                _ = flush_stdout()
+            if lberr != "" || lblk.header.height != cur_height {
+                print_str("error: corrupt consensus_lock.json: failed to decode locked_block for height " + i64_to_str(cur_height) + ": " + lberr + "\n")
+                return 1
             }
+            lps := types.block_make_part_set(lblk, types.BLOCK_PART_SIZE_BYTES)
+            locked_round = lock_state0.locked_round
+            has_locked_block = true
+            locked_block = lblk
+            locked_parts = lps
+            locked_bid = BlockID{hash: types.block_hash(lblk), parts_header: types.part_set_header(lps)}
+            print_str("[AION_CONS] RESTORED_LOCK height=" + i64_to_str(cur_height) + " locked_round=" + i64_to_str(locked_round) + " hash=" + crypto.bytes_to_hex(locked_bid.hash) + "\n")
+            _ = flush_stdout()
         }
-        if lock_state0.valid_round >= 0 && len(lock_state0.valid_block_hex) > 0 {
-            vblk, vberr := types.decode_block_amino(crypto.hex_to_bytes(lock_state0.valid_block_hex))
-            if vberr == "" && vblk.header.height == cur_height {
-                vps := types.block_make_part_set(vblk, types.BLOCK_PART_SIZE_BYTES)
-                valid_round = lock_state0.valid_round
-                has_valid_block = true
-                valid_block = vblk
-                valid_parts = vps
-                valid_bid = BlockID{hash: types.block_hash(vblk), parts_header: types.part_set_header(vps)}
+        if lock_state0.valid_round >= 0 {
+            if len(lock_state0.valid_block_hex) == 0 {
+                print_str("error: corrupt consensus_lock.json: valid_round >= 0 with empty valid_block_hex\n")
+                return 1
             }
+            vblk, vberr := types.decode_block_amino(crypto.hex_to_bytes(lock_state0.valid_block_hex))
+            if vberr != "" || vblk.header.height != cur_height {
+                print_str("error: corrupt consensus_lock.json: failed to decode valid_block for height " + i64_to_str(cur_height) + ": " + vberr + "\n")
+                return 1
+            }
+            vps := types.block_make_part_set(vblk, types.BLOCK_PART_SIZE_BYTES)
+            valid_round = lock_state0.valid_round
+            has_valid_block = true
+            valid_block = vblk
+            valid_parts = vps
+            valid_bid = BlockID{hash: types.block_hash(vblk), parts_header: types.part_set_header(vps)}
         }
     }
 
@@ -6028,9 +6026,9 @@ func main() i64 {
                 }
             }
 
-            // Timeout-Propose Round Escalation: monotonically advance cur_round (0 -> 1 -> 2 -> ...)
+            // Timeout-Propose Round Escalation: monotonically advance cur_round (0 -> 1 -> 2 -> ... <= TESTCHAIN_MAX_ROUNDS)
             if stall_ms >= failover_ms {
-                if val_cnt > 1 && cur_round < 1000000000 {
+                if val_cnt > 1 && cur_round < gnoland.TESTCHAIN_MAX_ROUNDS {
                     cur_round = cur_round + 1
                     print_str("[val-" + i64_to_str(val_idx) + "] timeoutPropose -> escalating to round " + i64_to_str(cur_round) + " at height " + i64_to_str(gnoland.gnoland_node_height(nd) + 1) + "\n")
                     _ = flush_stdout()
