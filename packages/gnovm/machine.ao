@@ -3541,6 +3541,9 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                 return val_str(persist_pkg_address(args[0].sval)), 1
             }
             return val_str(persist_pkg_address(m.cur_pkg)), 1
+        case "CoinDenom":
+            if len(args) >= 2 { return val_str("/" + args[0].sval + ":" + args[1].sval), 1 }
+            return val_nil(), 0
         case "DerivePkgSubAddr":
             if len(args) >= 2 {
                 derr := validate_subrealm_path(args[0].sval, args[1].sval)
@@ -10305,25 +10308,9 @@ func call_pkg_tx_in(mut m Ref[GnoMachine], outer Ref[BcTxSnapshot], pkgpath str,
         }
         sa := str_args[ai]
         ai++
-        var tn str = "int"
-        if !is_nil(pr.ty) && pr.ty.kind == 0 && len(pr.ty.name) > 0 {
-            tn = pr.ty.name
-        }
-        if tn == "string" {
-            push(mut args, val_str(sa))
-        } else if tn == "address" {
-            var av Ref[GnoVal] = val_str(sa)
-            av.type_name = "address"
-            push(mut args, av)
-        } else if tn == "bool" {
-            if sa == "true" || sa == "1" {
-                push(mut args, val_bool(1))
-            } else {
-                push(mut args, val_bool(0))
-            }
-        } else {
-            push(mut args, val_int(apply_int_clamp(str_to_i64(sa), tn), tn))
-        }
+        av, aerr := convert_call_arg(mut m, pkg, pr.ty, sa)
+        if len(aerr) > 0 { return "", aerr }
+        push(mut args, av)
         pi++
     }
     if ai < len(str_args) {
