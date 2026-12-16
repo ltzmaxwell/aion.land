@@ -2459,60 +2459,17 @@ func eval_call_fnval_ex(
                     // A run script acts as its caller: whatever banker it uses, it spends at most the run's `send`.
                     var capped i64 = 0
                     if m.allow_testing == 0 && (bv.ival == 1 || (from_s == m.origin_addr && to_s != from_s)) { capped = 1 }
-                    cv := args[2]
-                    if cv.kind == 5 && cv.arr_cell >= 0 {
-                        arr := arr_get(mut m, cv.arr_cell)
-                        var ci i64 = 0
-                        for ci < cv.length {
-                            elem := heap_get(m, arr.elems[cv.offset + ci])
-                            if elem.kind != 6 {
-                                m_panic(mut m, val_str("invalid coin in banker.SendCoins"))
-                                return val_nil()
-                            }
-                            var d_s str = "ugnot"
-                            var a_v i64 = 0
-                            if elem.kind == 6 {
-                                if map_has(elem.field_cells, "Denom") == 1 {
-                                    d_s = heap_get(m, map_get(elem.field_cells, "Denom")).sval
-                                }
-                                if map_has(elem.field_cells, "Amount") == 1 {
-                                    a_v = heap_get(m, map_get(elem.field_cells, "Amount")).ival
-                                }
-                            }
-                            if a_v < 0 {
-                                m_panic(mut m, val_str("negative send amount"))
-                                return val_nil()
-                            }
-                            if a_v > 0 {
-                                if capped == 1 {
-                                    var orem i64 = 0
-                                    if map_has(m.origin_send_rem, d_s) == 1 { orem = map_get(m.origin_send_rem, d_s) }
-                                    if orem < a_v {
-                                        m_panic(mut m, val_str("cannot send \"" + i64_to_str(a_v) + d_s + "\", limit \"" + m.origin_send_str + "\" exceeded: \"" + i64_to_str(orem) + d_s + "\" left"))
-                                        return val_nil()
-                                    }
-                                    map_set(mut m.origin_send_rem, d_s, orem - a_v)
-                                }
-                                fk := from_s + ":" + d_s
-                                var fb i64 = 0
-                                if map_has(m.bank_coins, fk) == 1 { fb = map_get(m.bank_coins, fk) }
-                                if fb < a_v {
-                                    m_panic(mut m, val_str("insufficient coins in banker.SendCoins"))
-                                    return val_nil()
-                                }
-                                tk := to_s + ":" + d_s
-                                var tb i64 = 0
-                                if map_has(m.bank_coins, tk) == 1 { tb = map_get(m.bank_coins, tk) }
-                                if tb > 9223372036854775807 - a_v {
-                                    m_panic(mut m, val_str("recipient balance overflow in banker.SendCoins"))
-                                    return val_nil()
-                                }
-                                map_set(mut m.bank_coins, fk, fb - a_v)
-                                map_set(mut m.bank_coins, tk, tb + a_v)
-                                push(mut m.bank_ops, "send|" + from_s + "|" + to_s + "|" + d_s + "|" + i64_to_str(a_v) + "|" + bv.sval)
-                            }
-                            ci++
-                        }
+                    // A contract may recover from the panic, so a refused send must move nothing.
+                    coins0 := m.bank_coins
+                    rem0 := m.origin_send_rem
+                    ops0 := m.bank_ops
+                    serr := banker_move_coins(mut m, from_s, to_s, args[2], capped, bv.sval)
+                    if len(serr) > 0 {
+                        m.bank_coins = coins0
+                        m.origin_send_rem = rem0
+                        m.bank_ops = ops0
+                        m_panic(mut m, val_str(serr))
+                        return val_nil()
                     }
                 }
                 return val_nil()
@@ -2520,13 +2477,21 @@ func eval_call_fnval_ex(
                 var addr_g str = ""
                 if len(args) >= 1 { addr_g = args[0].sval }
                 var arr_g Ref[GnoVal] = make_val(4, "[]chain.Coin")
-                if len(addr_g) > 0 && map_has(m.bank_coins, addr_g + ":ugnot") == 1 {
-                    amt_g := map_get(m.bank_coins, addr_g + ":ugnot")
+                // Keys are `address:denom` in sorted order, so every node lists the same coins
+                bks := map_keys(m.bank_coins)
+                if m_charge(mut m, len(bks)) == 1 { return val_nil() }
+                pre_g := addr_g + ":"
+                var bki i64 = 0
+                for bki < len(bks) {
+                    bkg := bks[bki]
+                    bki++
+                    if len(bkg) <= len(pre_g) || str_slice(bkg, 0, len(pre_g)) != pre_g { continue }
+                    amt_g := map_get(m.bank_coins, bkg)
                     if amt_g > 0 {
                         var cv Ref[GnoVal] = make_val(6, "chain.Coin")
                         push(mut cv.field_names, "Denom")
                         push(mut cv.field_names, "Amount")
-                        map_set(mut cv.field_cells, "Denom", heap_alloc(mut m, val_str("ugnot")))
+                        map_set(mut cv.field_cells, "Denom", heap_alloc(mut m, val_str(str_slice(bkg, len(pre_g), len(bkg)))))
                         map_set(mut cv.field_cells, "Amount", heap_alloc(mut m, val_int(amt_g, "int64")))
                         push(mut arr_g.elems, heap_alloc(mut m, cv))
                     }
@@ -5661,6 +5626,45 @@ func banker_valid_denom(d str) i64 {
         i++
     }
     return 1
+}
+
+// Moves `coins` in the VM's view of balances and queues them for the bank. Returns "" or the refusal.
+func banker_move_coins(mut m Ref[GnoMachine], from_s str, to_s str, coins Ref[GnoVal], capped i64, realm str) str {
+    if coins.kind != 5 || coins.arr_cell < 0 { return "" }
+    arr := arr_get(mut m, coins.arr_cell)
+    var ci i64 = 0
+    for ci < coins.length {
+        elem := heap_get(m, arr.elems[coins.offset + ci])
+        ci++
+        if elem.kind != 6 { return "invalid coin in banker.SendCoins" }
+        var d_s str = "ugnot"
+        var a_v i64 = 0
+        if map_has(elem.field_cells, "Denom") == 1 { d_s = heap_get(m, map_get(elem.field_cells, "Denom")).sval }
+        if map_has(elem.field_cells, "Amount") == 1 { a_v = heap_get(m, map_get(elem.field_cells, "Amount")).ival }
+        if a_v < 0 { return "negative send amount" }
+        if a_v == 0 { continue }
+        if capped == 1 {
+            var orem i64 = 0
+            if map_has(m.origin_send_rem, d_s) == 1 { orem = map_get(m.origin_send_rem, d_s) }
+            if orem < a_v {
+                return "cannot send \"" + i64_to_str(a_v) + d_s + "\", limit \"" + m.origin_send_str + "\" exceeded: \"" + i64_to_str(orem) + d_s + "\" left"
+            }
+            map_set(mut m.origin_send_rem, d_s, orem - a_v)
+        }
+        fk := from_s + ":" + d_s
+        var fb i64 = 0
+        if map_has(m.bank_coins, fk) == 1 { fb = map_get(m.bank_coins, fk) }
+        if fb < a_v { return "insufficient coins in banker.SendCoins" }
+        map_set(mut m.bank_coins, fk, fb - a_v)
+        // Read after the subtraction: sender and recipient may be the same
+        tk := to_s + ":" + d_s
+        var tb i64 = 0
+        if map_has(m.bank_coins, tk) == 1 { tb = map_get(m.bank_coins, tk) }
+        if tb > 9223372036854775807 - a_v { return "recipient balance overflow in banker.SendCoins" }
+        map_set(mut m.bank_coins, tk, tb + a_v)
+        push(mut m.bank_ops, "send|" + from_s + "|" + to_s + "|" + d_s + "|" + i64_to_str(a_v) + "|" + realm)
+    }
+    return ""
 }
 
 // Enforces Gno user-denom ownership: realm `realm_pkg` may ONLY issue/remove `/<realm_pkg>:<subdenom>` (NEVER "ugnot"!).

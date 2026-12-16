@@ -133,3 +133,28 @@ func test_banker_in_a_run_script() {
     assert(str_find(e4, "exceeded") > 0, e4)
     bt_expect(mut tc, bob, a0, 100, 0, 100)
 }
+
+func MINT_REALM() str {
+    return "package mint\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n)\n\n" +
+        "const gold = \"/gno.land/r/demo/mint:gold\"\n\n" +
+        "func view(a address) string { return banker.NewReadonlyBanker().GetCoins(a).String() }\n\n" +
+        "func SelfSend(cur realm) string {\n\tbanker.NewBanker(banker.BankerTypeRealmIssue, cur).IssueCoin(cur.Address(), gold, 1000)\n" +
+        "\tb := banker.NewBanker(banker.BankerTypeRealmSend, cur)\n\tfor i := 0; i < 3; i++ {\n\t\tb.SendCoins(cur.Address(), cur.Address(), chain.Coins{{gold, 1000}})\n\t}\n\treturn view(cur.Address())\n}\n\n" +
+        "func Half(cur realm, to address) (out string) {\n\tdefer func() {\n\t\tif recover() != nil {\n\t\t\tout = view(cur.Address()) + \";\" + view(to)\n\t\t}\n\t}()\n" +
+        "\tbanker.NewBanker(banker.BankerTypeRealmSend, cur).SendCoins(cur.Address(), to, chain.Coins{{gold, 400}, {\"ugnot\", 5}})\n\treturn \"sent\"\n}\n"
+}
+
+func test_self_send_keeps_the_balance_and_a_refused_send_moves_nothing() {
+    var tc Ref[TestChain] = tc_new("banker-mint")
+    derr := tc_deploy(mut tc, "mint", "gno.land/r/demo/mint", MINT_REALM())
+    assert(derr == "", derr)
+    out, err := tc_call(mut tc, "gno.land/r/demo/mint", "SelfSend")
+    assert(err == "" && str_find(out, "1000/gno.land/r/demo/mint:gold") >= 0, out + err)
+    var args []str = make([]str, 0)
+    push(mut args, crypto.address_to_bech32(derive_pkg_address("gno.land/r/demo/other")))
+    out2, err2 := tc_call_args(mut tc, "gno.land/r/demo/mint", "Half", args, make([]Coin, 0), 5000000)
+    assert(err2 == "" && str_find(out2, "1000/gno.land/r/demo/mint:gold;") >= 0 && str_find(out2, "gold;4") < 0, out2 + err2)
+    var ctx Ref[Context] = make_test_ctx(mut tc.rms, 2, 5000000)
+    acc, _ := sdk.cms_auth_get_account(ctx.cms, derive_pkg_address("gno.land/r/demo/mint"))
+    assert(std.coins_amount_of(acc.coins, "/gno.land/r/demo/mint:gold") == 1000)
+}
