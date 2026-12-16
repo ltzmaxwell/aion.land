@@ -84,12 +84,12 @@ Go pointers, slices, and maps are freely aliased and mutable across goroutines w
 
 ### Live Concurrent Query Benchmark (`scripts/bench_concurrent.sh`, 50 Clients × 2,000 Requests During Active Block Production)
 
-Measured on Apple Silicon macOS hammering `/status`, JSON-RPC `abci_query` (`bank/balances`, `auth/accounts`), and `/block?height=1` with **50 concurrent clients** while blocks actively commit (latest post-hardening 8-worker run; across runs Pure-Aion measures `4,014–7,305 req/s` at `5.7–9.4 MB RSS`, vs. Upstream Go `4,191–6,773 req/s` at `339–385 MB RSS`):
+Measured on Apple Silicon macOS hammering `/status`, JSON-RPC `abci_query` (`bank/balances`, `auth/accounts`), and `/block?height=1` with **50 concurrent clients** while blocks actively commit (one 8-worker run, both nodes on the same machine; throughput varies between runs):
 
 | Client | Reqs (50 conc.) | Errors | Throughput | p50 | p99 | Blocks Committed | Live RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Upstream Go `gnoland`** | 2,000 | 0 | 6,495.9 req/s | 6.5 ms | 15.2 ms | +1 (no stall) | 371.2–372.0 MB |
-| **Pure-Aion `gnoland` (8-worker `RpcPool`)** | 2,000 | **0** | **7,305.5 req/s** | **5.89 ms** | **14.17 ms** | **+1 (no stall)** | **9.1–9.4 MB** (~40× lower) |
+| **Upstream Go `gnoland`** | 2,000 | 0 | 4,578.2 req/s | 9.47 ms | 24.65 ms | +1 (no stall) | 387.4–387.9 MB |
+| **Pure-Aion `gnoland` (8-worker `RpcPool`)** | 2,000 | **0** | **5,431.0 req/s** | **8.13 ms** | **18.81 ms** | **+1 (no stall)** | **14.1–14.4 MB** (~27× lower) |
 
 ### Honest caveat
 - Hot read paths (`/status`, `/block` recent cache, `/validators`, `/metrics`, tracked `bank/balances/*`, `auth/accounts/*`, `vm/qpaths`) run lock-free across the worker threads from `RpcReadSnapshot`; historical `/block`/`/tx` cache misses, dynamic uncached VM queries (`vm/qeval`, `.app/simulate`, `abci_query` with `height > 0` or `prove=true`), and writes (`/broadcast_tx_*`) serialize safely onto the main app thread via per-request `RpcSlowWork` channels.
@@ -130,23 +130,23 @@ Measured directly against real upstream Go binaries (`gnolang/gno` HEAD) and Pur
 | `gnoland` binary size | 56 MB | **12.2 MB** | **4.6× smaller** |
 | `gnokey` binary size | 38 MB | **1.2 MB** | **31× smaller** |
 | `gnoweb` binary size | — | **9.9 MB** | — |
-| Cold boot to `/status` (empty genesis) | 0.899 s | **0.068 s** | **13× faster** |
-| Resident RSS (empty genesis) | 327.8 MB | **2.6 MB** | **126× smaller** |
-| Resident RSS (50-client concurrent RPC load) | 338.9–385.0 MB | **5.7–9.4 MB** | **~40–60× smaller** |
-| Resident RSS (10,000-account + 500-block storage scale) | — | **10.1–10.6 MB peak** | Zero GC pauses |
-| Resident RSS (10-realm genesis / 4-node live cluster) | — | **7.7–10 MB / validator** | Zero GC pauses |
+| Cold boot to `/status` (empty genesis) | 0.899 s | **0.05 s** | **~17× faster** |
+| Resident RSS (empty genesis) | 327.8 MB | **13.6 MB** | **24× smaller** |
+| Resident RSS (50-client concurrent RPC load) | 387.4–387.9 MB | **14.1–14.4 MB** | **~27× smaller** |
+| Resident RSS (10,000-account + 500-block storage scale) | — | **11.0 MB peak** | Zero GC pauses |
+| Resident RSS (10-realm genesis / 4-node live cluster) | — | **14–15 MB / validator** | Zero GC pauses |
 | Memory leak gate | N/A (tracing GC) | **`0 leaks` enforced in CI** (`41/44` Aion pkgs + GnoVM `.gno` tests) | Deterministic drop |
 
 ### Indexed Compacting Persistent Storage Scale (`scripts/bench_storage_scale.sh`)
 `packages/tm2/pkg/storage` provides CRC32C-framed `DiskKV` (with threshold-triggered crash-safe atomic WAL compaction + physical crash-tail truncation) and `DiskBlockStore` (with a fixed 24-byte/height binary `blocks.idx` offset index for $O(1)$ random-access block seeks and automatic crash rebuild):
-- **10,000 accounts seeded:** `~295 ms` (~33,900 accounts/s)
-- **500 blocks + 12,500 hot-account state updates committed:** `~754 ms` (~663 blocks/s)
+- **10,000 accounts seeded:** `~385 ms` (~26,000 accounts/s)
+- **500 blocks + 12,500 hot-account state updates committed:** `~1,061 ms` (~471 blocks/s)
 - **Automatic atomic WAL compaction:** `state.db` shrunk `1,325.5 KiB → 823.1 KiB` (all 10,000 live keys verified after cold reopen)
-- **$O(1)$ `blocks.idx` cold reopen:** `0 ms` (`blockstore.db.idx` = `12 KiB` for 500 heights); **100 random CRC32C-verified block seeks:** `1 ms` (~10 µs/block)
-- **Cold `DiskKV` replay (10,000 live accounts):** `~413 ms`; **Peak RSS:** `10.1–10.6 MB` (measured portably via Python `resource.getrusage`)
+- **$O(1)$ `blocks.idx` cold reopen:** `0 ms` (`blockstore.db.idx` = `12 KiB` for 500 heights); **100 random CRC32C-verified block seeks:** `4 ms` (~40 µs/block)
+- **Cold `DiskKV` replay (10,000 live accounts):** `~651 ms`; **Peak RSS:** `11.0 MB` (measured portably via Python `resource.getrusage`)
 
 ### Honest breakdown of the RSS difference
-Do **not** attribute the entire `327.8 MB → 2.6 MB` difference solely to "Aion vs. Go GC":
+Do **not** attribute the entire `327.8 MB → 13.6 MB` difference solely to "Aion vs. Go GC":
 - **Real Aion language gains:** Zero-GC Perceus reference counting frees allocations immediately at scope exit (no `GOGC=100` ~2× live-heap multiplier, no stop-the-world mark/sweep pauses during BFT2 rounds), and the C11 runtime adds kilobytes rather than a Go runtime + reflection metadata.
 - **Architectural differences that also contribute:** Upstream Go `gnoland` initializes PebbleDB LSM memtables/block caches and pre-loads/parses the on-disk `gnovm/stdlibs` AST directory at boot, whereas `aion.land`'s current `DiskKV`/`DiskBlockStore` is a leaner append/snapshot store with embedded stdlib dispatch. Under multi-gigabyte mainnet state with LSM caching, `aion.land`'s RSS would rise accordingly — while still avoiding GC headroom and pause jitter.
 
@@ -168,5 +168,5 @@ To keep this evaluation grounded, here are major upstream `gnolang/gno` bug clas
 |---|---|---|
 | **GnoVM & Upstream Realms** | `interrealm_6580_v3` 46/46, `interrealm` 226/226, `core_run` 19/19, **52/52** unmodified upstream production packages & realms *(manual local corpus run — not yet an automated CI script)* (`boards2/v0`, `wugnot`, `coins`, `blog`, `events`, `home`, `gov/dao/*/v0`, `grc20reg/v0`, `sys/users`), plus pure-Aion gas-metered `crypto/keccak256` (Legacy Keccak-256), `crypto/modexp` (EIP-198/EIP-7823 up to 1024B via base-$10^9$ Knuth D `GnoBigInt`), and RFC 8259-hardened `encoding/json` struct-tag reflection (`json:"name,omitempty"`, `json:"-"`, `MarshalIndent`) | **Exact consensus gas (`// Gas:` `0/47`) and Amino realm object diffs (`// Realm:` `0/66`) differ from Go by design** (see `CONFORMANCE.md`), so `AppHash` does too; specialized pairing/BLS natives (`crypto/bn254`, `crypto/cometbls`, `crypto/cometblszk`) are also not yet mirrored 1:1 |
 | **TM2 B+32 Merkle Store, P2P & Consensus** | Pure-Aion **`packages/tm2/pkg/bptree`** + `RootMultiStore` matching upstream Go `tm2/pkg/bptree` & `rootmulti` **byte-for-byte** across all 8 Go test vectors (empty, 1-key, 3-key, 90/10 append split, 50/50 split, 1,200-key multi-level splits, updates, 1,180 removals/merges/collapse, `SimpleHashFromMap({"base":nil,"main":bptree})` `AppHash`, and ICS23 membership/non-membership proofs). **Wire- and vote-compatible Go ↔ Pure-Aion BFT2 interop** verified in both **2-validator (`MIXED_CONSENSUS_PASS`)** and **4-validator 2-Go + 2-Pure-Aion (`MIXED_4NODE_CONSENSUS_PASS`)** over encrypted `SecretConnection` + `MConnection` (`0x20..0x23`, `0x30`, `0x40`, `0x50`): 4/4 Ed25519 `LastCommit` signatures (`Go=2, Pure-Aion=2`), identical block hashes & live `bank.MsgSend` balances across all 4 nodes, 3/4 liveness on 1-node kill, 2/4 safety halt on 2-node kill, and 4/4 restart convergence | **Not state-root (`AppHash`) co-validating with Go, and not a goal:** unmodified upstream Go `gnoland` writes 542 internal Go `gnolang.Object` AST-serialized `gnovm/stdlibs` hashes into `"main"` during `InitChain`, and GnoVM gas/realm diffs do not match Go (`0/47`, `0/66`); therefore default `consensus-val` strictly enforces `app_hash` and `last_results_hash` (for pure-Aion clusters), while mixed Go+Aion tests pass explicit `--allow-foreign-app-hash` to verify wire- and vote-compatibility |
-| **Concurrent RPC, Storage & CI** | 8-worker (`--rpc-workers`) snapshot-isolated HTTP RPC pool with per-request `RpcSlowWork` reply channels and HTTP 503 overload shedding (`BENCH_CONCURRENT_PASS`: `4.0k–7.3k req/s`, 0 errors at `5.7–9.4 MB RSS` under 50 concurrent clients vs. Go's `339–385 MB`, static `!Send` isolation); indexed compacting `DiskKV` + `DiskBlockStore` wired into `gnoland start` (`blocks.idx` 24B/height $O(1)$ seeks + physical crash-tail truncation + automatic atomic WAL compaction, `BENCH_STORAGE_SCALE_PASS`: 10k accounts + 500 blocks at `10.1–10.6 MB` peak RSS); full `gnokey`, live HTTP JSON-RPC 2.0 `gnoclient`, all 14 ABCI VM queries; unified 10-stage `scripts/ci_drift_gate.sh` + GitHub Actions `.github/workflows/ci.yml` (dual-OS PR gate + nightly live Go interop) | No PebbleDB LSM storage backend yet; no hardware Ledger USB HID transport |
+| **Concurrent RPC, Storage & CI** | 8-worker (`--rpc-workers`) snapshot-isolated HTTP RPC pool with per-request `RpcSlowWork` reply channels and HTTP 503 overload shedding (`BENCH_CONCURRENT_PASS`: `5.4k req/s`, 0 errors at `14.1–14.4 MB RSS` under 50 concurrent clients vs. Go's `387–388 MB`, static `!Send` isolation); indexed compacting `DiskKV` + `DiskBlockStore` wired into `gnoland start` (`blocks.idx` 24B/height $O(1)$ seeks + physical crash-tail truncation + automatic atomic WAL compaction, `BENCH_STORAGE_SCALE_PASS`: 10k accounts + 500 blocks at `11.0 MB` peak RSS); full `gnokey`, live HTTP JSON-RPC 2.0 `gnoclient`, all 14 ABCI VM queries; unified 10-stage `scripts/ci_drift_gate.sh` + GitHub Actions `.github/workflows/ci.yml` (dual-OS PR gate + nightly live Go interop) | No PebbleDB LSM storage backend yet; no hardware Ledger USB HID transport |
 | **`gnoweb`** | `<gno-form>` `POST` → `303 See Other`, `<gno-foreign>` anti-phishing sandbox, `<gno-frame>`/`<gno-button>`/`<gno-icon>`, `@mention`, ordered/task lists, syntax highlighting, prefilled `$help` wallet-first CLI + `gnoconnect`/Adena meta, `--dev-mode` lockout, `/u/<username>` via `r/sys/users`, LRU cache + `ETag`/`304`, per-request CSP nonces + security headers | No IPFS gateway proxy, PR preview middleware, or upstream client-side JS bundle parity beyond core views |

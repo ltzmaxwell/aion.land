@@ -36,11 +36,11 @@ A pure, zero-GC, capability-isolated implementation of the **gno.land** blockcha
 | `gnoland` binary size | 56 MB | **12.2 MB** | **4.6× smaller** (the type checker and bytecode compiler are part of the node) |
 | `gnokey` binary size | 38 MB | **1.2 MB** | **31× smaller** |
 | `gnoweb` binary size | — | **9.9 MB** | Standalone native binary |
-| Cold boot to `/status` (empty genesis) | 0.899 s | **0.068 s** | **13× faster** |
-| Resident RSS (empty genesis) | 327.8 MB | **2.6 MB** | **126× smaller** *(not like-for-like: Go initializes PebbleDB + on-disk stdlib ASTs)* |
-| 50-client concurrent RPC load (`bench_concurrent.sh`, 2,000 reqs during active commits) | 4,191–6,773 req/s · 0 errs · 339–385 MB RSS | **4,014–7,305 req/s** · **0 errs** · **5.7–9.4 MB RSS** | **Not strictly like-for-like:** Aion serves `/status`, `/block`, `bank/balances`, and `auth/accounts` from a pre-built in-memory `RpcReadSnapshot` cache and does not load Go's stdlib/PebbleDB |
-| Persistent storage scale (`bench_storage_scale.sh`: 10,000 accounts + 500 blocks) | — | **10.1–10.6 MB peak RSS** · **0 ms** `blocks.idx` reopen · **1–3 ms** / 100 random seeks | Automatic atomic WAL compaction (`1,325.5 KiB → 823.1 KiB`), 10,000 live keys verified on cold reopen |
-| 4-node live BFT2 cluster (`testchain.sh`) | — | **8–10 MB RSS / validator** | Zero GC pause jitter |
+| Cold boot to `/status` (empty genesis) | 0.899 s | **0.05 s** | **~17× faster** |
+| Resident RSS (empty genesis) | 327.8 MB | **13.6 MB** | **24× smaller** *(not like-for-like: Go initializes PebbleDB + on-disk stdlib ASTs)* |
+| 50-client concurrent RPC load (`bench_concurrent.sh`, 2,000 reqs during active commits) | 4,578 req/s · 0 errs · 387–388 MB RSS | **5,431 req/s** · **0 errs** · **14.1–14.4 MB RSS** | **Not strictly like-for-like:** Aion serves `/status`, `/block`, `bank/balances`, and `auth/accounts` from a pre-built in-memory `RpcReadSnapshot` cache and does not load Go's stdlib/PebbleDB |
+| Persistent storage scale (`bench_storage_scale.sh`: 10,000 accounts + 500 blocks) | — | **11.0 MB peak RSS** · **0 ms** `blocks.idx` reopen · **4 ms** / 100 random seeks | Automatic atomic WAL compaction (`1,325.5 KiB → 823.1 KiB`), 10,000 live keys verified on cold reopen |
+| 4-node live BFT2 cluster (`testchain.sh`) | — | **14–15 MB RSS / validator** | Zero GC pause jitter |
 
 ### 3. Capabilities Beyond Upstream `gno.land`
 
