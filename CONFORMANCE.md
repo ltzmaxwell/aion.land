@@ -7,7 +7,7 @@ Every number below is measured directly against the **FULL** upstream test suite
 
 - **Engine:** the ledger runs the bytecode engine (`bc_vm.ao`, the runner's default). On-chain deploys (package variables and `init`), `MsgCall`, `MsgRun` and `vm/qeval` / `vm/qrender` run on the same engine. The older tree-walking engine (`gnovm --engine=ast`) is kept for comparison only: it is not scored and not used on chain.
 - **Error positions are not compared:** for `// Error:` and `// Stacktrace:` the ledger removes a leading `path.gno:line:col:` from the expected text before comparing (`normalize_go_ast_debug` in `eval/ledger.py`). `658` of the `1187` filetests with an `// Error:` section carry such a position; `547` of the `1003` that count as Clean do, so for those `547` the message is checked but the line and column are not. `// TypeCheckError:` compares the line, not the column.
-- **No parity with the Go node:** state hashes and gas amounts differ from Go by design (see `// Realm:` and `// Gas:` below).
+- **Not a replacement for the Go node:** state hashes and gas amounts differ from Go by design, and matching them is not a goal. The `// Realm:` and `// Gas:` files stay in the count below as failures, so the totals are not flattered.
 
 ## 1. Full-Denominator Upstream GnoVM / Go Conformance Ledger (`4,480` Files)
 
@@ -52,13 +52,15 @@ All 44 `aion.land` packages (`42` production packages + `2` top-level legacy fac
 
 | Package Group | Certified Packages | Cert Status | Proven Obligations | Solver Breakdown | `proven_fns` | `runtime_checked_fns` | `unsafe_fns` |
 | :--- | ---: | :--- | ---: | :--- | ---: | ---: | ---: |
-| `packages/gnovm` | 1 | `proven` | 764/764 | 757 builtin + 7 Z3 | 196 | 590 | 0 |
-| `packages/tm2` (`tm2` + 28 subpackages) | 29 | `proven` | 752/752 | 752 builtin | 255 | 922 | 0 |
-| `packages/aionland` (`aionland` + 13 subpackages) | 14 | `proven` | 203/203 | 203 builtin | 59 | 337 | 0 |
-| **TOTAL (`aion.land`)** | **44** | **`proven`** | **1,719/1,719** | **1,712 builtin + 7 Z3 (`unknown=0`)** | **510** | **1,849** | **0** |
+| `packages/gnovm` | 1 | `proven` | 764/764 | 757 builtin + 7 Z3 | 196 | 664 | 0 |
+| `packages/tm2` (`tm2` + 28 subpackages) | 29 | `proven` | 759/759 | 759 builtin | 258 | 929 | 0 |
+| `packages/aionland` (`aionland` + 13 subpackages) | 14 | `proven` | 203/203 | 203 builtin | 59 | 342 | 0 |
+| **TOTAL (`aion.land`)** | **44** | **`proven`** | **1,726/1,726** | **1,719 builtin + 7 Z3 (`unknown=0`)** | **513** | **1,935** | **0** |
 | `../aion/packages/llm` *(AI precompile dep)* | 1 | `proven` | 189/189 | 189 builtin | 102 | 152 | 0 |
 
-*(Top-level facade & bundle breakdown: `packages/tm2` facade = `49/49` [12 `proven_fns`, 57 `runtime_checked_fns`, 0 `unsafe_fns`]; `packages/aionland` facade = `47/47` [9 `proven_fns`, 12 `runtime_checked_fns`, 0 `unsafe_fns`]. Excluding the 2 legacy facades, the 42 production packages contain `1,623` obligations [`489` `proven_fns`, `1,780` `runtime_checked_fns`]. `make gnosight-certs` signs & exports the 3 top-level packages [`gnovm` + `tm2` facade + `aionland` facade = `860` obligations] with an ephemeral keypair unless `--sign-key`/`--pub-key` are supplied.)*
+**Not every proof guards running code:** in `packages/gnovm`, `101` of the `196` proved functions are called by non-test code (`469` of `764` obligations); nothing but tests calls the other `95`. Recount with `python3 scripts/proof_use.py bin/.certs/gnovm.cert.json`.
+
+*(Top-level facade & bundle breakdown: `packages/tm2` facade = `49/49` [12 `proven_fns`, 57 `runtime_checked_fns`, 0 `unsafe_fns`]; `packages/aionland` facade = `47/47` [9 `proven_fns`, 12 `runtime_checked_fns`, 0 `unsafe_fns`]. Excluding the 2 legacy facades, the 42 production packages contain `1,630` obligations [`492` `proven_fns`, `1,866` `runtime_checked_fns`]. `make gnosight-certs` signs & exports the 3 top-level packages [`gnovm` + `tm2` facade + `aionland` facade = `860` obligations] with an ephemeral keypair unless `--sign-key`/`--pub-key` are supplied.)*
 
 ## 3. Verification Negative Checks (Live CI)
 
@@ -69,10 +71,12 @@ Rather than relying on legacy pre-extraction scripts, live CI directly verifies 
 
 ## 4. Honest Current Limitations (`v0.8.0-dev`)
 
+The first two are permanent differences, not planned work.
+
 - **Consensus gas (`// Gas:`) is `0 / 47`:** `packages/gnovm` uses rough opcode/native step metering, not upstream GnoVM's exact OpCode + allocator + store gas schedule (`op_exec.go`).
-- **Amino realm state diffs (`// Realm:`) are `0 / 66`:** `packages/gnovm` does not yet emit exact Amino JSON `ObjectID` / `ObjectHash` / `finalizerealm` object diffs.
+- **Amino realm state diffs (`// Realm:`) are `0 / 66`:** `packages/gnovm` does not emit Go's Amino JSON `ObjectID` / `ObjectHash` / `finalizerealm` object diffs.
 - **Panic stack traces (`// Stacktrace:`) are `18 / 30`:** `machine.ao` / `bc_vm.ao` track call frames (`pkg/file:line`), while nested multi-panic elision and full AST call-argument printing remain incomplete.
 - **Static `// TypeCheckError:` coverage is `559 / 688`**, and `gnovm_types` (`465/483`), `gnovm_assign_unnamed` (`92/94`), and `zrealm_general` (`510/609`) remain actively tracked.
 - **`eval/ledger.py` oracle scope:** `// Storage:`, `// Preprocessed:`, and `// Events:` filetest sections are not yet graded; on tests having both `// Output:` and `// Error:`, `// Error:` is graded; `gocorpus` `compile` checks run `--check-only` without bytecode emission; and some `errorcheck`/`TypeCheckError` fallbacks use curated message-class matchers rather than exact Go compiler wording.
-- **Verification scope is QF_LIA + bit-width/bitmask bounds on `requires`/`ensures`/`assert`/`invariant` (`0` `nopanic` obligations in default `aionc check`), not full dependent types or heap separation logic.** Most functions in `packages/gnovm` (`590` `runtime_checked_fns` vs. `196` `proven_fns`) are checked at runtime rather than statically proven; `trust_summary` reports this ratio openly.
+- **Verification scope is QF_LIA + bit-width/bitmask bounds on `requires`/`ensures`/`assert`/`invariant` (`0` `nopanic` obligations in default `aionc check`), not full dependent types or heap separation logic.** Most functions in `packages/gnovm` (`664` `runtime_checked_fns` vs. `196` `proven_fns`) are checked at runtime rather than statically proven; `trust_summary` reports this ratio openly.
 - **No `v1.0.0` yet:** Language/stdlib APIs remain pre-1.0 (`v0.8.0-dev`) to leave room for future ergonomics improvements.
