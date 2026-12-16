@@ -5924,7 +5924,11 @@ func main() i64 {
 
             // Timeout-Propose Round Escalation: monotonically advance cur_round (0 -> 1 -> 2 -> ... <= TESTCHAIN_MAX_ROUNDS)
             if stall_ms >= failover_ms {
-                if val_cnt > 1 && cur_round < gnoland.TESTCHAIN_MAX_ROUNDS {
+                // A lone validator needs a new round only when it already signed in this one, then lost
+                // the block (crash or full disk before the save): its signer rightly refuses to sign again.
+                pvs := nd.cs.priv_val.state
+                signed_here := pvs.height == gnoland.gnoland_node_height(nd) + 1 && pvs.round >= cur_round
+                if (val_cnt > 1 || signed_here) && cur_round < gnoland.TESTCHAIN_MAX_ROUNDS {
                     cur_round = cur_round + 1
                     print_str("[val-" + i64_to_str(val_idx) + "] timeoutPropose -> escalating to round " + i64_to_str(cur_round) + " at height " + i64_to_str(gnoland.gnoland_node_height(nd) + 1) + "\n")
                     _ = flush_stdout()
