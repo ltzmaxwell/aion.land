@@ -3,6 +3,12 @@
 Generated from `eval/ledger_manifest.json`, `./bin/gnovm`, and `../aion/bin/aionc` (`aion-lia-smt-v2`).
 Every number below is measured directly against the **FULL** upstream test suite (`3,251` non-extern GnoVM filetests + `1,229` upstream-Clean `#6344` Go corpus files = `4,480` files) under strict multi-section oracles (`// Output:`, full multi-line `// Error:`, `// TypeCheckError:`, `// Realm:`, `// Gas:`, `// Stacktrace:`).
 
+**What the numbers do and do not say**
+
+- **Engine:** the ledger runs the bytecode engine (`bc_vm.ao`, the runner's default). On-chain deploys (package variables and `init`), `MsgCall`, `MsgRun` and `vm/qeval` / `vm/qrender` run on the same engine. The older tree-walking engine (`gnovm --engine=ast`) is kept for comparison only: it is not scored and not used on chain.
+- **Error positions are not compared:** for `// Error:` and `// Stacktrace:` the ledger removes a leading `path.gno:line:col:` from the expected text before comparing (`normalize_go_ast_debug` in `eval/ledger.py`). `658` of the `1187` filetests with an `// Error:` section carry such a position; `547` of the `1003` that count as Clean do, so for those `547` the message is checked but the line and column are not. `// TypeCheckError:` compares the line, not the column.
+- **No parity with the Go node:** state hashes and gas amounts differ from Go by design (see `// Realm:` and `// Gas:` below).
+
 ## 1. Full-Denominator Upstream GnoVM / Go Conformance Ledger (`4,480` Files)
 
 - **Total tracked upstream files:** `4480` (`3251` all non-extern `gnovm/tests/files/**/*.gno` + `1229` upstream-Clean `#6344` `gocorpus` out of `2,500` total; `1,205` upstream `Unsupported`, `52` `KnownIssue`, `14` `KnownDivergence`; every file SHA-256 pinned)
@@ -12,7 +18,7 @@ Every number below is measured directly against the **FULL** upstream test suite
 - **KnownIssue (explicitly tracked, never hidden):** `456 / 4480` (`10.2%`)
 - **PR `#6495` + PR `#6580` Interrealm Security Suite (under strict `TypeCheckError`):** **`226 / 226` (`100.0%`)**
 - **Strict consensus oracle status:** `// TypeCheckError:` `559/688`, `// Gas:` `0/47`, `// Realm:` `0/66`, `// Stacktrace:` `18/30`
-- **Two-sided ledger drift:** `0` (`python3 eval/ledger.py --self-test --verify --runner ./bin/gnovm`, `13/13` canaries; uses the vendored corpus in `packages/gnovm/tests/{files,gocorpus}` and auto-detects upstream `gnolang/gno` `88512d7` helper packages at `.upstream_gno`, `../upstream_gno`, or `../aion/.upstream_gno`)
+- **Two-sided ledger drift:** `7`, so the gate is red until the manifest is reviewed; the counts on this page are the manifest's. Six files listed as KnownIssue now pass (`alloc_9a`, `float9`, `issue_1326`, `type19`, `var_initorder31`, `zrealm_launder_rdata_composites`) and one Clean file fails (`fixedbugs/issue34395.go`: the bytecode engine refuses its 100 MiB array variable) (`python3 eval/ledger.py --self-test --verify --runner ./bin/gnovm`, `13/13` canaries; uses the vendored corpus in `packages/gnovm/tests/{files,gocorpus}` and auto-detects upstream `gnolang/gno` `88512d7` helper packages at `.upstream_gno`, `../upstream_gno`, or `../aion/.upstream_gno`)
 
 | Bucket | Clean | Total | Rate | Honest Notes |
 | :--- | ---: | ---: | ---: | :--- |
@@ -31,7 +37,7 @@ Every number below is measured directly against the **FULL** upstream test suite
 | `interrealm_6495_recover` | 31 | 31 | 100.0% | PR #6495 cross-boundary panic/recover |
 | `interrealm_6580_v3` | 46 | 46 | 100.0% | PR #6580 v3 mut/scoped/ro rules (strict `--check-only` `// TypeCheckError:` verified) |
 | `zrealm_general` | 510 | 609 | 83.7% | All 609 upstream general `zrealm_*` realm state/storage/banker/cross tests |
-| **TOTAL** | **4024** | **4480** | **89.8%** | **Two-sided SHA-256 verified, 0 Perceus leaks** |
+| **TOTAL** | **4024** | **4480** | **89.8%** | **Two-sided SHA-256 verified, 0 Perceus leaks; see the drift line above** |
 
 ## 2. Transparent Proof & Trust Audit (`trust_summary`)
 
