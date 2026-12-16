@@ -940,7 +940,7 @@ func attach_to_global_storage_impl(mut m Ref[GnoMachine], mut visited Map[i64, i
             ai++
         }
     } else if v.kind == 5 && v.arr_cell >= 0 {
-        arr := heap_get(m, v.arr_cell)
+        arr := arr_get(mut m, v.arr_cell)
         var i i64 = 0
         for i < v.length {
             idx := v.offset + i

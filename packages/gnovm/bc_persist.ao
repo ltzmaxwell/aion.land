@@ -379,6 +379,9 @@ type BcTxSnapshot struct {
     next_fn_id     i64
     next_cross_id  i64
     next_alloc_gen i64
+    cells_used     i64
+    free_cells     []i64
+    gc_live        i64
 }
 
 // Begin an atomic persistence envelope: seed initial realm globals into `m.store` if absent, then save
@@ -456,7 +459,68 @@ func bc_tx_begin(mut m Ref[GnoMachine]) Ref[BcTxSnapshot] {
         next_fn_id: m.next_fn_id,
         next_cross_id: m.next_cross_id,
         next_alloc_gen: m.next_alloc_gen,
+        cells_used: m.cells_used,
+        free_cells: m.free_cells,
+        gc_live: m.gc_live,
     })
+}
+
+func gc_mark_env(m Ref[GnoMachine], env_id i64, mut seen_envs Map[i64, i64], mut work []i64) {
+    var eid i64 = env_id
+    for eid >= 0 && eid < len(m.envs) && map_has(seen_envs, eid) == 0 {
+        map_set(mut seen_envs, eid, 1)
+        e := m.envs[eid]
+        ks := map_keys(e.vars)
+        var i i64 = 0
+        for i < len(ks) {
+            push(mut work, map_get(e.vars, ks[i]))
+            i++
+        }
+        eid = e.parent_id
+    }
+}
+
+// Ends a delivered transaction: frees every heap cell no package variable leads to, for reuse.
+// Cell numbers show in printed pointers, so call it only where all nodes do: never in a query or simulation.
+func bc_collect(mut m Ref[GnoMachine]) i64 {
+    m.cells_used = 0
+    if len(m.heap) - len(m.free_cells) - m.gc_live < 10000 { return 0 }
+    var live []i64 = make([]i64, len(m.heap))
+    var seen_envs Map[i64, i64] = make(Map[i64, i64])
+    var work []i64 = make([]i64, 0)
+    pks := map_keys(m.pkgs)
+    var i i64 = 0
+    for i < len(pks) {
+        gc_mark_env(m, map_get(m.pkgs, pks[i]).env_id, mut seen_envs, mut work)
+        i++
+    }
+    for len(work) > 0 {
+        cid := work[len(work) - 1]
+        work = work[0 : len(work) - 1]
+        if cid < 0 || cid >= len(live) || live[cid] == 1 { continue }
+        live[cid] = 1
+        v := m.heap[cid]
+        val_child_cells(m, v, mut work)
+        // Whatever else names a cell, for any kind of value
+        push(mut work, v.arr_cell)
+        push(mut work, v.target_cell)
+        push(mut work, v.bound_recv)
+        push(mut work, v.realm_prev)
+        if v.env_id >= 0 { gc_mark_env(m, v.env_id, mut seen_envs, mut work) }
+    }
+    var free []i64 = make([]i64, 0)
+    empty := val_nil()
+    i = len(live) - 1
+    for i >= 0 {
+        if live[i] == 0 {
+            push(mut free, i)
+            _ = heap_set(mut m, i, empty)
+        }
+        i--
+    }
+    m.free_cells = free
+    m.gc_live = len(m.heap) - len(free)
+    return len(free)
 }
 
 // Forgets the code compiled since `snap`.
@@ -505,6 +569,9 @@ func bc_tx_rollback(mut m Ref[GnoMachine], snap Ref[BcTxSnapshot], mut stats Ref
     m.next_fn_id = snap.next_fn_id
     m.next_cross_id = snap.next_cross_id
     m.next_alloc_gen = snap.next_alloc_gen
+    m.cells_used = snap.cells_used
+    m.free_cells = snap.free_cells
+    m.gc_live = snap.gc_live
     if snap.heap_len < len(m.heap) {
         hp := m.heap
         m.heap = hp[0 : snap.heap_len]

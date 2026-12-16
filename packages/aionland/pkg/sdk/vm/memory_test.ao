@@ -1,0 +1,82 @@
+package vm
+
+import "../../../../gnovm"
+
+const MEM_REALM = "package mem\n\nvar keep []int\nvar fn func() int\n\nfunc Bytes(cur realm) int {\n\ts := \"0123456789abcdef\"\n\tfor i := 0; i < 19; i++ {\n\t\ts += s\n\t}\n\treturn len(s)\n}\n\nfunc Churn(cur realm) int {\n\tn := 0\n\tfor i := 0; i < 300; i++ {\n\t\ta := []int{i, i, i}\n\t\tn += len(a)\n\t}\n\tkeep = append(keep, n)\n\tx := n\n\tfn = func() int { x++; return x }\n\treturn len(keep)\n}\n\nfunc Last(cur realm) int { return keep[len(keep)-1] + fn() }\n"
+
+// The memory limit is per message: earlier messages must not use it up.
+func test_memory_limit_is_per_message() {
+    var tc Ref[TestChain] = tc_new("mem-per-msg")
+    assert(tc_deploy(mut tc, "mem", "gno.land/r/demo/mem", MEM_REALM) == "")
+    var i i64 = 0
+    for i < 6 {
+        out, err := tc_call(mut tc, "gno.land/r/demo/mem", "Bytes")
+        assert(err == "", "call " + i64_to_str(i) + ": " + err)
+        assert(str_find(out, "8388608") >= 0, out)
+        i++
+    }
+}
+
+// Values that a delivered call leaves unused are freed; the ones the realm still reaches are not.
+func test_garbage_is_freed_after_each_call() {
+    var tc Ref[TestChain] = tc_new("mem-garbage")
+    var m Ref[GnoMachine] = tc.vmk.machine
+    assert(tc_deploy(mut tc, "mem", "gno.land/r/demo/mem", MEM_REALM) == "")
+    var most i64 = 0
+    var freed i64 = 0
+    var i i64 = 0
+    for i < 60 {
+        _, err := tc_call(mut tc, "gno.land/r/demo/mem", "Churn")
+        assert(err == "", err)
+        freed = freed + gnovm.bc_collect(mut m)
+        if len(m.heap) > most { most = len(m.heap) }
+        i++
+    }
+    assert(freed > 10000, "freed " + i64_to_str(freed))
+    assert(most < 20000, "heap grew to " + i64_to_str(most))
+    out, err := tc_call(mut tc, "gno.land/r/demo/mem", "Last")
+    assert(err == "" && str_find(out, "1801") >= 0, out + err)
+    out2, err2 := tc_call(mut tc, "gno.land/r/demo/mem", "Last")
+    assert(err2 == "" && str_find(out2, "1802") >= 0, out2 + err2)
+}
+
+// A failed call after a collection puts the reused cells back.
+func test_rollback_after_collection() {
+    var tc Ref[TestChain] = tc_new("mem-rollback")
+    var m Ref[GnoMachine] = tc.vmk.machine
+    assert(tc_deploy(mut tc, "mem", "gno.land/r/demo/mem", MEM_REALM) == "")
+    _, cerr := tc_call(mut tc, "gno.land/r/demo/mem", "Churn")
+    assert(cerr == "", cerr)
+    for gnovm.bc_collect(mut m) == 0 {
+        _, err := tc_call(mut tc, "gno.land/r/demo/mem", "Churn")
+        assert(err == "", err)
+    }
+    free := len(m.free_cells)
+    _, rerr := tc_run(mut tc, "package main\n\nimport \"gno.land/r/demo/mem\"\n\nfunc main(cur realm) {\n\tmem.Churn(cross(cur))\n\tpanic(\"stop\")\n}\n")
+    assert(str_find(rerr, "stop") >= 0, rerr)
+    assert(len(m.free_cells) == free && m.cells_used == 0)
+    out, err := tc_call(mut tc, "gno.land/r/demo/mem", "Last")
+    assert(err == "" && str_find(out, "1801") >= 0, out + err)
+}
+
+// Array elements cost gas and count against the limit on values, however they are made.
+func test_large_arrays_are_charged() {
+    var tc Ref[TestChain] = tc_new("mem-arrays")
+    var makes []str = make([]str, 0)
+    push(mut makes, "a := [200000]byte{42}; println(a[1])")
+    push(mut makes, "a := []byte{200000: 1}; println(a[1])")
+    push(mut makes, "a := make([]int, 200000); println(a[1])")
+    push(mut makes, "var a [200000]string; println(a[1])")
+    push(mut makes, "var a [500][400]int; println(a[1][1])")
+    var i i64 = 0
+    for i < len(makes) {
+        src := "package main\n\nfunc main() {\n\t" + makes[i] + "\n}\n"
+        _, err := tc_msg(mut tc, make_msg_run_data(VMMsgRun{
+            caller: tc.alice, pkg: tc_pkg("main", "", src), send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        }), 150000)
+        assert(str_find(err, "out of gas") >= 0, makes[i] + ": " + err)
+        i++
+    }
+    _, big := tc_run(mut tc, "package main\n\nfunc main() {\n\tvar keep [][]int\n\tfor i := 0; i < 100; i++ {\n\t\tkeep = append(keep, make([]int, 50000))\n\t}\n\tprintln(len(keep))\n}\n")
+    assert(str_find(big, "allocation limit exceeded") >= 0, big)
+}

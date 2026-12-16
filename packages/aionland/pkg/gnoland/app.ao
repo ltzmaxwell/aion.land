@@ -1111,6 +1111,7 @@ func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_
         return abci.response_err(5, msg_err), gw, store.gas_consumed_to_limit(gm)
     }
     store.cms_write(mut msg_branch)
+    _ = gnovm.bc_collect(mut m)
     var resp_ok ResponseBase = abci.response_ok(str_to_bytes(out))
     resp_ok.events = msg_ctx.events
     return resp_ok, gw, store.gas_consumed_to_limit(gm)

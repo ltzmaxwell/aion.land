@@ -123,9 +123,13 @@ func m_clear_bank_coins(mut m Ref[GnoMachine]) {
     }
 }
 
+// Values (~1.2 KB each) one transaction may create on chain; each also costs 1 gas.
+const ONCHAIN_CELL_LIMIT = 1000000
+
 func m_set_onchain_mode(mut m Ref[GnoMachine], max_alloc_bytes i64) {
     if !is_nil(m) {
         m.allow_testing = 0
+        m.cell_limit = ONCHAIN_CELL_LIMIT
         if max_alloc_bytes > 0 {
             m.max_alloc = max_alloc_bytes
         }
@@ -716,6 +720,21 @@ func make_slice_val(mut m Ref[GnoMachine], pkg Ref[GnoPkg], elem_ty Ref[GnoType]
         return val_nil()
     }
     et := canonical_type_str(m, pkg, elem_ty)
+    if (et == "byte" || et == "uint8") && scap > 65536 && scap <= MAX_BUILT_ARRAY {
+        if m_charge(mut m, scap) == 1 { return val_nil() }
+        var zb Ref[GnoVal] = make_val(4, "[" + i64_to_str(scap) + "]" + et)
+        zb.elem_type = et
+        zb.length = scap
+        zb.arr_cell = -2
+        var zs Ref[GnoVal] = make_val(5, tname)
+        zs.elem_type = et
+        zs.arr_cell = heap_alloc(mut m, zb)
+        zs.length = slen
+        zs.capacity = scap
+        zs.owner_pkg = m.cur_pkg
+        zs.alloc_gen = m.frame_alloc_gen
+        return zs
+    }
     if (et == "byte" || et == "uint8") && scap > 65536 && scap <= 1000000000 {
         var vbs Ref[GnoVal] = make_val(5, tname)
         vbs.elem_type = et
@@ -1235,7 +1254,7 @@ func eval_type_conv(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType], arg
     if ty.kind == 2 && arg.kind == 5 {
         tgt_s := canonical_type_str(m, pkg, ty)
         if arg.arr_cell >= 0 && tgt_s != arg.type_name {
-            arr_c := heap_get(m, arg.arr_cell)
+            arr_c := arr_get(mut m, arg.arr_cell)
             var s_own str = arr_c.owner_pkg
             if len(s_own) == 0 { s_own = arg.owner_pkg }
             if (is_realm_path(s_own) == 1 && s_own != m.frame_realm && s_own != m.cur_pkg && s_own != m.frame_ro_pkg) || arr_c.is_readonly == 1 {
@@ -1381,7 +1400,7 @@ func eval_type_conv(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType], arg
                     return val_nil()
                 }
                 // string([]byte) or string([]rune)
-                arr := heap_get(m, arg.arr_cell)
+                arr := arr_get(mut m, arg.arr_cell)
                 var bs []u8 = make([]u8, 0)
                 var i i64 = 0
                 for i < arg.length {
@@ -1454,7 +1473,7 @@ func eval_type_conv(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType], arg
                         return pv_n
                     }
                     if ut.kind == 2 && arg.kind == 5 && arg.arr_cell >= 0 && ty.name != arg.type_name {
-                        arr_n := heap_get(m, arg.arr_cell)
+                        arr_n := arr_get(mut m, arg.arr_cell)
                         var n_own str = arr_n.owner_pkg
                         if len(n_own) == 0 { n_own = arg.owner_pkg }
                         if (is_realm_path(n_own) == 1 && n_own != m.frame_realm) || arr_n.is_readonly == 1 || (m.frame_ro_mode != 0 && (arr_n.is_global == 1 || arg.is_global == 1)) {
@@ -1657,6 +1676,12 @@ func assign_into_cell(mut m Ref[GnoMachine], dst_cid i64, src_val Ref[GnoVal]) i
         }
         return 0
     }
+    if !is_nil(dst) && dst.kind == 4 && src_val.kind == 4 && (dst.arr_cell == -2) != (src_val.arr_cell == -2) {
+        // Pointers into dst must keep following it
+        var dsta Ref[GnoVal] = dst
+        var srca Ref[GnoVal] = src_val
+        if arr_fill(mut m, mut dsta) == 1 || arr_fill(mut m, mut srca) == 1 { return 0 }
+    }
     if !is_nil(dst) && dst.kind == 4 && src_val.kind == 4 && len(dst.elems) == len(src_val.elems) {
         var i i64 = 0
         for i < len(dst.elems) {
@@ -1739,6 +1764,7 @@ func eval_lvalue_with_container(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i6
         }
         if bv.kind == 4 {
             idx := iv.ival
+            if arr_fill(mut m, mut bv) == 1 { return -1, -1 }
             if idx >= 0 && idx < len(bv.elems) {
                 return bv.elems[idx], ccell
             }
@@ -1748,7 +1774,7 @@ func eval_lvalue_with_container(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i6
         if bv.kind == 5 {
             idx := bv.offset + iv.ival
             if bv.arr_cell >= 0 && iv.ival >= 0 && iv.ival < bv.length {
-                arr := heap_get(m, bv.arr_cell)
+                arr := arr_get(mut m, bv.arr_cell)
                 if idx >= 0 && idx < len(arr.elems) {
                     return arr.elems[idx], bv.arr_cell
                 }
@@ -1800,7 +1826,7 @@ func eval_slice_append(mut m Ref[GnoMachine], s Ref[GnoVal], add_vals []Ref[GnoV
     var add_n i64 = len(add_vals)
     var new_len i64 = old_len + add_n
     if s.arr_cell >= 0 && s.offset + new_len <= s.capacity {
-        var arr Ref[GnoVal] = heap_get(m, s.arr_cell)
+        var arr Ref[GnoVal] = arr_get(mut m, s.arr_cell)
         if add_n > 0 {
             if s.is_readonly == 1 || arr.is_readonly == 1 ||
                ((s.is_global == 1 || arr.is_global == 1) && len(arr.owner_pkg) > 0 && arr.owner_pkg != m.cur_pkg) {
@@ -1855,7 +1881,7 @@ func eval_slice_append(mut m Ref[GnoMachine], s Ref[GnoVal], add_vals []Ref[GnoV
     backing.elem_type = s.elem_type
     backing.length = new_cap
     if s.arr_cell >= 0 {
-        old_arr := heap_get(m, s.arr_cell)
+        old_arr := arr_get(mut m, s.arr_cell)
         var i i64 = 0
         for i < old_len {
             idx := s.offset + i
@@ -2091,8 +2117,8 @@ func eval_call_fnval_ex(
                 var n i64 = dst.length
                 if src.length < n { n = src.length }
                 if n > 0 && check_write_guard(mut m, dst.arr_cell, -1, "copy") == 0 {
-                    darr := heap_get(m, dst.arr_cell)
-                    sarr := heap_get(m, src.arr_cell)
+                    darr := arr_get(mut m, dst.arr_cell)
+                    sarr := arr_get(mut m, src.arr_cell)
                     var tmp []Ref[GnoVal] = make([]Ref[GnoVal], 0)
                     var ck i64 = 0
                     for ck < n {
@@ -2110,7 +2136,7 @@ func eval_call_fnval_ex(
                 var n i64 = dst.length
                 if len(src.sval) < n { n = len(src.sval) }
                 if n > 0 && check_write_guard(mut m, dst.arr_cell, -1, "copy") == 0 {
-                    darr := heap_get(m, dst.arr_cell)
+                    darr := arr_get(mut m, dst.arr_cell)
                     var cj i64 = 0
                     for cj < n {
                         heap_set(mut m, darr.elems[dst.offset + cj], val_int(str_byte(src.sval, cj), "uint8"))
@@ -2435,7 +2461,7 @@ func eval_call_fnval_ex(
                     if m.allow_testing == 0 && (bv.ival == 1 || (from_s == m.origin_addr && to_s != from_s)) { capped = 1 }
                     cv := args[2]
                     if cv.kind == 5 && cv.arr_cell >= 0 {
-                        arr := heap_get(m, cv.arr_cell)
+                        arr := arr_get(mut m, cv.arr_cell)
                         var ci i64 = 0
                         for ci < cv.length {
                             elem := heap_get(m, arr.elems[cv.offset + ci])
@@ -2585,7 +2611,7 @@ func eval_call_fnval_ex(
             cv := heap_get(m, fv.bound_recv)
             if cmn == "AmountOf" && len(args) >= 1 && cv.kind == 5 && cv.arr_cell >= 0 {
                 want_d := args[0].sval
-                arr := heap_get(m, cv.arr_cell)
+                arr := arr_get(mut m, cv.arr_cell)
                 var ci i64 = 0
                 for ci < cv.length {
                     el := heap_get(m, arr.elems[cv.offset + ci])
@@ -2599,7 +2625,7 @@ func eval_call_fnval_ex(
                 return val_int(0, "int64")
             }
             if cmn == "String" && cv.kind == 5 && cv.arr_cell >= 0 {
-                arr := heap_get(m, cv.arr_cell)
+                arr := arr_get(mut m, cv.arr_cell)
                 var out str = ""
                 var ci i64 = 0
                 for ci < cv.length {
@@ -2650,7 +2676,7 @@ func eval_call_fnval_ex(
                 if smn == "Write" && len(args) >= 1 {
                     var add_s str = ""
                     if args[0].kind == 5 && args[0].arr_cell >= 0 {
-                        arr := heap_get(m, args[0].arr_cell)
+                        arr := arr_get(mut m, args[0].arr_cell)
                         var bs []u8 = make([]u8, 0)
                         var k i64 = 0
                         for k < args[0].length {
@@ -2745,7 +2771,7 @@ func eval_call_fnval_ex(
                 if smn == "UnmarshalText" && len(args) >= 1 {
                     var txt str = ""
                     if args[0].kind == 5 && args[0].arr_cell >= 0 {
-                        arr := heap_get(m, args[0].arr_cell)
+                        arr := arr_get(mut m, args[0].arr_cell)
                         var bs []u8 = make([]u8, 0)
                         var k i64 = 0
                         for k < args[0].length {
@@ -2789,7 +2815,7 @@ func eval_call_fnval_ex(
                     var ro_block i64 = 0
                     if dst.ro_tainted == 1 { ro_block = 1 }
                     if dst.arr_cell >= 0 {
-                        darr_r := heap_get(m, dst.arr_cell)
+                        darr_r := arr_get(mut m, dst.arr_cell)
                         if darr_r.ro_tainted == 1 { ro_block = 1 }
                         var d_is_glob i64 = dst.is_global
                         if darr_r.is_global == 1 { d_is_glob = 1 }
@@ -2819,8 +2845,8 @@ func eval_call_fnval_ex(
                     src_v := heap_get(m, map_get(sbv.field_cells, "_data"))
                     var copied i64 = 0
                     if dst.arr_cell >= 0 && src_v.kind == 5 && src_v.arr_cell >= 0 && off >= 0 && off < src_v.length {
-                        darr := heap_get(m, dst.arr_cell)
-                        sarr := heap_get(m, src_v.arr_cell)
+                        darr := arr_get(mut m, dst.arr_cell)
+                        sarr := arr_get(mut m, src_v.arr_cell)
                         var avail i64 = src_v.length - off
                         var n i64 = dst.length
                         if avail < n { n = avail }
@@ -4013,7 +4039,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                 return val_str(""), 1
             }
             sep := args[1].sval
-            arr := heap_get(m, sv.arr_cell)
+            arr := arr_get(mut m, sv.arr_cell)
             var out str = ""
             var k i64 = 0
             for k < sv.length {
@@ -4481,7 +4507,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
     if pkg_alias == "hex" {
         if fn_name == "EncodeToString" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 {
             sv := args[0]
-            arr := heap_get(m, sv.arr_cell)
+            arr := arr_get(mut m, sv.arr_cell)
             hx := "0123456789abcdef"
             var out str = ""
             var k i64 = 0
@@ -4777,8 +4803,8 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             var mn i64 = l0
             if l1 < mn { mn = l1 }
             if mn > 0 && args[0].arr_cell >= 0 && args[1].arr_cell >= 0 {
-                a0 := heap_get(m, args[0].arr_cell)
-                a1 := heap_get(m, args[1].arr_cell)
+                a0 := arr_get(mut m, args[0].arr_cell)
+                a1 := arr_get(mut m, args[1].arr_cell)
                 var k i64 = 0
                 for k < mn {
                     b0 := heap_get(m, a0.elems[args[0].offset + k]).ival & 255
@@ -4795,7 +4821,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
         if (fn_name == "Contains" || fn_name == "HasPrefix" || fn_name == "HasSuffix" || fn_name == "Index") && len(args) >= 2 && args[0].kind == 5 && args[1].kind == 5 {
             var bs0 []u8 = make([]u8, 0)
             if args[0].arr_cell >= 0 {
-                a0 := heap_get(m, args[0].arr_cell)
+                a0 := arr_get(mut m, args[0].arr_cell)
                 var k0 i64 = 0
                 for k0 < args[0].length {
                     push(mut bs0, u8(heap_get(m, a0.elems[args[0].offset + k0]).ival & 255))
@@ -4804,7 +4830,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             }
             var bs1 []u8 = make([]u8, 0)
             if args[1].arr_cell >= 0 {
-                a1 := heap_get(m, args[1].arr_cell)
+                a1 := arr_get(mut m, args[1].arr_cell)
                 var k1 i64 = 0
                 for k1 < args[1].length {
                     push(mut bs1, u8(heap_get(m, a1.elems[args[1].offset + k1]).ival & 255))
@@ -4831,7 +4857,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
         if fn_name == "IndexByte" && len(args) >= 2 && args[0].kind == 5 {
             tb := args[1].ival & 255
             if args[0].arr_cell >= 0 {
-                a0 := heap_get(m, args[0].arr_cell)
+                a0 := arr_get(mut m, args[0].arr_cell)
                 var k0 i64 = 0
                 for k0 < args[0].length {
                     if (heap_get(m, a0.elems[args[0].offset + k0]).ival & 255) == tb {
@@ -4849,8 +4875,8 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
             if args[0].length == 0 {
                 return val_bool(1), 1
             }
-            a0 := heap_get(m, args[0].arr_cell)
-            a1 := heap_get(m, args[1].arr_cell)
+            a0 := arr_get(mut m, args[0].arr_cell)
+            a1 := arr_get(mut m, args[1].arr_cell)
             var k i64 = 0
             for k < args[0].length {
                 if heap_get(m, a0.elems[args[0].offset + k]).ival != heap_get(m, a1.elems[args[1].offset + k]).ival {
@@ -4863,7 +4889,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
         if fn_name == "NewReader" && len(args) >= 1 {
             var s str = ""
             if args[0].kind == 5 && args[0].arr_cell >= 0 {
-                arr := heap_get(m, args[0].arr_cell)
+                arr := arr_get(mut m, args[0].arr_cell)
                 var bs []u8 = make([]u8, 0)
                 var k i64 = 0
                 for k < args[0].length {
@@ -4891,7 +4917,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
         if (fn_name == "NewBuffer" || fn_name == "NewBufferString") && len(args) >= 1 {
             var s str = ""
             if args[0].kind == 5 && args[0].arr_cell >= 0 {
-                arr := heap_get(m, args[0].arr_cell)
+                arr := arr_get(mut m, args[0].arr_cell)
                 var bs []u8 = make([]u8, 0)
                 var k i64 = 0
                 for k < args[0].length {
@@ -4937,7 +4963,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
     if pkg_alias == "sort" {
         if fn_name == "Strings" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 {
             var sv Ref[GnoVal] = args[0]
-            arr := heap_get(m, sv.arr_cell)
+            arr := arr_get(mut m, sv.arr_cell)
             if check_val_write_guard(mut m, mut sv, "sort.Strings") == 1 {
                 return val_nil(), 1
             }
@@ -4970,7 +4996,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
         }
         if fn_name == "Ints" && len(args) >= 1 && args[0].kind == 5 && args[0].arr_cell >= 0 {
             var sv Ref[GnoVal] = args[0]
-            arr := heap_get(m, sv.arr_cell)
+            arr := arr_get(mut m, sv.arr_cell)
             if check_val_write_guard(mut m, mut sv, "sort.Ints") == 1 {
                 return val_nil(), 1
             }
@@ -6270,6 +6296,7 @@ func val_eq_checked(mut m Ref[GnoMachine], a Ref[GnoVal], b Ref[GnoVal]) i64 {
             m_panic(mut m, val_str("runtime error: comparing uncomparable type " + gno_qual_type_name(m, a)))
             return 0
         }
+        if a.arr_cell == -2 || b.arr_cell == -2 { return val_eq(m, a, b) }
         if len(a.elems) != len(b.elems) {
             return 0
         }
@@ -6784,6 +6811,7 @@ func eval_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVal] {
         }
         if bv.kind == 4 {
             idx := iv.ival
+            if bv.arr_cell == -2 && idx >= 0 && idx < bv.length { return val_int(0, bv.elem_type) }
             if idx >= 0 && idx < len(bv.elems) {
                 return heap_get(m, bv.elems[idx])
             }
@@ -6804,7 +6832,7 @@ func eval_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVal] {
                 return val_nil()
             }
             if bv.arr_cell >= 0 && iv.ival >= 0 && iv.ival < bv.length {
-                arr := heap_get(m, bv.arr_cell)
+                arr := arr_get(mut m, bv.arr_cell)
                 idx := bv.offset + iv.ival
                 if idx >= 0 && idx < len(arr.elems) {
                     return heap_get(m, arr.elems[idx])
@@ -6884,6 +6912,7 @@ func eval_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVal] {
             return val_str(str_slice(bv.sval, lo, hi))
         }
         if bv.kind == 4 {
+            if arr_fill(mut m, mut bv) == 1 { return val_nil() }
             var hi i64 = len(bv.elems)
             if !is_nil(e.z) {
                 hi = eval_expr(mut m, e.z, env_id).ival
@@ -7351,6 +7380,8 @@ func gno_val_raw_inner(m Ref[GnoMachine], v Ref[GnoVal], depth i64, quote_str i6
                 idx := v.offset + i
                 if idx >= 0 && idx < len(arr.elems) {
                     hs = hs + gno_hex_byte_upper(heap_get(m, arr.elems[idx]).ival & 255)
+                } else if arr.arr_cell == -2 {
+                    hs = hs + "00"
                 }
                 i++
             }
@@ -7639,7 +7670,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                         bv := eval_expr(mut m, e.args[0], env_id)
                         var add_s str = ""
                         if bv.kind == 5 && bv.arr_cell >= 0 {
-                            arr := heap_get(m, bv.arr_cell)
+                            arr := arr_get(mut m, bv.arr_cell)
                             var bs []u8 = make([]u8, 0)
                             var k i64 = 0
                             for k < bv.length {
@@ -7731,7 +7762,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                         ui++
                     }
                     if last_a.arr_cell >= 0 {
-                        arr := heap_get(m, last_a.arr_cell)
+                        arr := arr_get(mut m, last_a.arr_cell)
                         var si i64 = 0
                         for si < last_a.length {
                             idx := last_a.offset + si
@@ -7983,7 +8014,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                         return val_int(len(a0.sval), "int")
                     }
                     if a0.kind == 4 {
-                        return val_int(len(a0.elems), "int")
+                        return val_int(arr_len(a0), "int")
                     }
                     if a0.kind == 5 {
                         return val_int(a0.length, "int")
@@ -7992,7 +8023,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                         if a0.target_cell >= 0 {
                             tv := heap_get(m, a0.target_cell)
                             if tv.kind == 4 {
-                                return val_int(len(tv.elems), "int")
+                                return val_int(arr_len(tv), "int")
                             }
                         }
                         pal := array_len_from_type_name(m, pkg, a0.type_name)
@@ -8021,7 +8052,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                 if len(args) >= 1 {
                     a0 := args[0]
                     if a0.kind == 4 {
-                        return val_int(len(a0.elems), "int")
+                        return val_int(arr_len(a0), "int")
                     }
                     if a0.kind == 5 {
                         return val_int(a0.capacity, "int")
@@ -8030,7 +8061,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                         if a0.target_cell >= 0 {
                             tv := heap_get(m, a0.target_cell)
                             if tv.kind == 4 {
-                                return val_int(len(tv.elems), "int")
+                                return val_int(arr_len(tv), "int")
                             }
                         }
                         pal := array_len_from_type_name(m, pkg, a0.type_name)
@@ -8048,7 +8079,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                 if len(args) >= 1 {
                     var rest []Ref[GnoVal] = make([]Ref[GnoVal], 0)
                     if e.has_ellipsis == 1 && len(args) == 2 && args[1].kind == 5 && args[1].arr_cell >= 0 {
-                        src_arr := heap_get(m, args[1].arr_cell)
+                        src_arr := arr_get(mut m, args[1].arr_cell)
                         var k i64 = 0
                         for k < args[1].length {
                             idx := args[1].offset + k
@@ -8084,14 +8115,14 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                         if n == 0 {
                             return val_int(0, "int")
                         }
-                        da := heap_get(m, args[0].arr_cell)
+                        da := arr_get(mut m, args[0].arr_cell)
                         if args[0].ro_tainted == 1 || da.ro_tainted == 1 ||
                            (args[0].is_global == 1 && len(args[0].owner_pkg) > 0 && args[0].owner_pkg != m.cur_pkg) ||
                            (da.is_global == 1 && len(da.owner_pkg) > 0 && da.owner_pkg != m.cur_pkg) {
                             m_panic(mut m, val_str("cannot copy to readonly tainted slice"))
                             return val_nil()
                         }
-                        sa := heap_get(m, args[1].arr_cell)
+                        sa := arr_get(mut m, args[1].arr_cell)
                         var tmp_c []Ref[GnoVal] = make([]Ref[GnoVal], 0)
                         var k i64 = 0
                         for k < n {
@@ -8120,7 +8151,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                         if n == 0 {
                             return val_int(0, "int")
                         }
-                        da := heap_get(m, args[0].arr_cell)
+                        da := arr_get(mut m, args[0].arr_cell)
                         if args[0].ro_tainted == 1 || da.ro_tainted == 1 ||
                            (args[0].is_global == 1 && len(args[0].owner_pkg) > 0 && args[0].owner_pkg != m.cur_pkg) ||
                            (da.is_global == 1 && len(da.owner_pkg) > 0 && da.owner_pkg != m.cur_pkg) {
@@ -8938,7 +8969,7 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
             } else if rx.kind == 1 {
                 n = rx.ival
             } else if rx.kind == 4 {
-                n = len(rx.elems)
+                n = arr_len(rx)
             } else {
                 n = rx.length
             }
@@ -8951,10 +8982,12 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
                 iter_env := env_new(mut m, env_id, _cp)
                 var ev Ref[GnoVal] = val_nil()
                 if len(vname) > 0 && vname != "_" {
-                    if rx.kind == 4 && idx < len(rx.elems) {
+                    if rx.kind == 4 && rx.arr_cell == -2 {
+                        ev = val_int(0, rx.elem_type)
+                    } else if rx.kind == 4 && idx < len(rx.elems) {
                         ev = val_copy(mut m, heap_get(m, rx.elems[idx]))
                     } else if rx.kind == 5 && rx.arr_cell >= 0 {
-                        arr := heap_get(m, rx.arr_cell)
+                        arr := arr_get(mut m, rx.arr_cell)
                         ai := rx.offset + idx
                         if ai >= 0 && ai < len(arr.elems) {
                             ev = val_copy(mut m, heap_get(m, arr.elems[ai]))
@@ -10198,7 +10231,7 @@ func deploy_package_files(mut m Ref[GnoMachine], pkgpath_override str, srcs []st
                     target.alloc_gen = 0
                 }
                 if vv.kind == 5 && vv.arr_cell >= 0 {
-                    var barr Ref[GnoVal] = heap_get(m, vv.arr_cell)
+                    var barr Ref[GnoVal] = arr_get(mut m, vv.arr_cell)
                     barr.owner_pkg = ppath
                     barr.is_global = 1
                     barr.alloc_gen = 0

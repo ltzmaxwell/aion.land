@@ -2303,7 +2303,7 @@ func bc_exec_loop(
                         push(mut unp, args[ui])
                         ui++
                     }
-                    arr := heap_get(m, last_a.arr_cell)
+                    arr := arr_get(mut m, last_a.arr_cell)
                     var si i64 = 0
                     for si < last_a.length {
                         idx := last_a.offset + si
@@ -2345,7 +2345,7 @@ func bc_exec_loop(
                         push(mut unp, args[ui])
                         ui++
                     }
-                    arr := heap_get(m, last_a.arr_cell)
+                    arr := arr_get(mut m, last_a.arr_cell)
                     var si i64 = 0
                     for si < last_a.length {
                         idx := last_a.offset + si
@@ -2533,7 +2533,7 @@ func bc_exec_loop(
                     if ins.b == 1 && len(args) == 2 {
                         a1 := args[1]
                         if a1.kind == 5 && a1.arr_cell >= 0 {
-                            arr := heap_get(m, a1.arr_cell)
+                            arr := arr_get(mut m, a1.arr_cell)
                             var k i64 = 0
                             for k < a1.length {
                                 idx := a1.offset + k
@@ -2586,7 +2586,7 @@ func bc_exec_loop(
                 if len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 {
                     dst := args[0]
                     src := args[1]
-                    darr0 := heap_get(m, dst.arr_cell)
+                    darr0 := arr_get(mut m, dst.arr_cell)
                     if src.kind == 5 && src.arr_cell >= 0 {
                         var n i64 = dst.length
                         if src.length < n { n = src.length }
@@ -2596,8 +2596,8 @@ func bc_exec_loop(
                                (darr0.is_global == 1 && len(darr0.owner_pkg) > 0 && darr0.owner_pkg != m.cur_pkg) {
                                 m_panic(mut m, val_str("cannot copy to readonly tainted slice"))
                             } else if check_write_guard(mut m, dst.arr_cell, -1, "copy") == 0 {
-                                darr := heap_get(m, dst.arr_cell)
-                                sarr := heap_get(m, src.arr_cell)
+                                darr := arr_get(mut m, dst.arr_cell)
+                                sarr := arr_get(mut m, src.arr_cell)
                                 var tmp []Ref[GnoVal] = make([]Ref[GnoVal], 0)
                                 var k i64 = 0
                                 for k < n {
@@ -2621,7 +2621,7 @@ func bc_exec_loop(
                                (darr0.is_global == 1 && len(darr0.owner_pkg) > 0 && darr0.owner_pkg != m.cur_pkg) {
                                 m_panic(mut m, val_str("cannot copy to readonly tainted slice"))
                             } else if check_write_guard(mut m, dst.arr_cell, -1, "copy") == 0 {
-                                darr := heap_get(m, dst.arr_cell)
+                                darr := arr_get(mut m, dst.arr_cell)
                                 var j i64 = 0
                                 for j < n {
                                     heap_set(mut m, darr.elems[dst.offset + j], val_int(str_byte(src.sval, j), "uint8"))
@@ -2669,7 +2669,7 @@ func bc_exec_loop(
                             continue
                         }
                         if m_charge(mut m, a0.length * 2) == 1 { continue }
-                        darr := heap_get(m, a0.arr_cell)
+                        darr := arr_get(mut m, a0.arr_cell)
                         var j i64 = 0
                         for j < a0.length {
                             heap_set(mut m, darr.elems[a0.offset + j], zero_val_for_name(mut m, pkg, a0.elem_type))
@@ -3121,7 +3121,7 @@ func bc_exec_loop(
             } else {
                 if bc_charge_alloc(mut m, mut stats, 64) == 1 { continue }
             }
-            if alen > 100000000 {
+            if alen > MAX_BUILT_ARRAY {
                 m_panic(mut m, val_str("type [" + i64_to_str(alen) + "]" + et + " larger than address space"))
                 continue
             }
@@ -3323,7 +3323,7 @@ func bc_exec_loop(
                     } else if iv.ival >= bv.length {
                         m_panic(mut m, val_str("runtime error: index out of range [" + i64_to_str(iv.ival) + "] with length " + i64_to_str(bv.length)))
                     } else {
-                        arr := heap_get(m, bv.arr_cell)
+                        arr := arr_get(mut m, bv.arr_cell)
                         push(mut stack, heap_get(m, arr.elems[bv.offset + iv.ival]))
                     }
                 } else if bv.kind == 4 {
@@ -3420,6 +3420,10 @@ func bc_exec_loop(
                     bv = heap_get(m, bv.target_cell)
                 }
                 if bv.kind == 5 {
+                    if bv.arr_cell == -2 && iv.ival >= 0 && iv.ival < bv.length {
+                        m_alloc_abort(mut m)
+                        continue
+                    }
                     if bv.arr_cell < 0 || iv.ival < 0 || iv.ival >= bv.length {
                         if ins.b == 1 {
                             var ep Ref[GnoVal] = val_ptr(-2, "")
@@ -3429,7 +3433,7 @@ func bc_exec_loop(
                             m_panic(mut m, val_str("runtime error: index out of range"))
                         }
                     } else {
-                        arr := heap_get(m, bv.arr_cell)
+                        arr := arr_get(mut m, bv.arr_cell)
                         ecid := arr.elems[bv.offset + iv.ival]
                         var ptn str = "*" + bv.elem_type
                         var ev0 Ref[GnoVal] = heap_get(m, ecid)
@@ -3442,6 +3446,7 @@ func bc_exec_loop(
                         push(mut stack, ep)
                     }
                 } else if bv.kind == 4 {
+                    if arr_fill(mut m, mut bv) == 1 { continue }
                     if iv.ival < 0 || iv.ival >= len(bv.elems) {
                         m_panic(mut m, val_str("runtime error: index out of range"))
                     } else {
@@ -3612,6 +3617,7 @@ func bc_exec_loop(
                     } else {
                         arr_cid = heap_alloc(mut m, bv)
                     }
+                    if arr_fill(mut m, mut arr_v) == 1 { continue }
                     var lo i64 = 0
                     if has_lo == 1 { lo = lo_v.ival }
                     var hi i64 = len(arr_v.elems)
@@ -4221,6 +4227,7 @@ func bc_exec_loop(
                 if rx.kind == 4 {
                     rkind = 1
                     rlim = len(rx.elems)
+                    if rx.arr_cell == -2 { rlim = rx.length }
                 } else if rx.kind == 5 {
                     rkind = 1
                     rlim = rx.length
@@ -4255,10 +4262,12 @@ func bc_exec_loop(
                     kv := val_int(rs.idx, "int")
                     var ev Ref[GnoVal] = val_nil()
                     if ins.b != 0 {
-                        if rs.target.kind == 4 {
+                        if rs.target.arr_cell == -2 {
+                            ev = val_int(0, rs.target.elem_type)
+                        } else if rs.target.kind == 4 {
                             ev = val_copy(mut m, heap_get(m, rs.target.elems[rs.idx]))
                         } else if rs.target.kind == 5 && rs.target.arr_cell >= 0 {
-                            arr := heap_get(m, rs.target.arr_cell)
+                            arr := arr_get(mut m, rs.target.arr_cell)
                             ev = val_copy(mut m, heap_get(m, arr.elems[rs.target.offset + rs.idx]))
                         }
                     }
