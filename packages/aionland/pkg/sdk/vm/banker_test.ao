@@ -1,0 +1,135 @@
+package vm
+
+import "../../../../tm2/pkg/crypto"
+import "../../../../tm2/pkg/sdk"
+import "../../../../tm2/pkg/std"
+
+func TILL_PATH() str { return "gno.land/r/demo/till" }
+
+func till_src() str {
+    return "package till\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n)\n\n" +
+        "func coins(n int64) chain.Coins { return chain.Coins{chain.Coin{Denom: \"ugnot\", Amount: n}} }\n\n" +
+        "func Refund(cur realm, to address, n int64) {\n\tbanker.NewBanker(banker.BankerTypeOriginSend, cur).SendCoins(cur.Address(), to, coins(n))\n}\n\n" +
+        "func Pay(cur realm, to address, n int64) {\n\tbanker.NewBanker(banker.BankerTypeRealmSend, cur).SendCoins(cur.Address(), to, coins(n))\n}\n\n" +
+        "var kept banker.Banker\n\nfunc Keep(cur realm) { kept = banker.NewBanker(banker.BankerTypeRealmSend, cur) }\n\n" +
+        "func PayKept(cur realm, to address, n int64) {\n\tb := kept\n\tb.SendCoins(cur.Address(), to, coins(n))\n}\n\n" +
+        "func TakeOrigin(cur realm, from address, n int64) {\n\tbanker.NewBanker(banker.BankerTypeOriginSend, cur).SendCoins(from, cur.Address(), coins(n))\n}\n\n" +
+        "func TakeRealm(cur realm, from address, n int64) {\n\tbanker.NewBanker(banker.BankerTypeRealmSend, cur).SendCoins(from, cur.Address(), coins(n))\n}\n"
+}
+
+func bt_balance(mut tc Ref[TestChain], addr Address) i64 {
+    var ctx Ref[Context] = make_test_ctx(mut tc.rms, 2, 5000000)
+    acc, ok := sdk.cms_auth_get_account(ctx.cms, addr)
+    if !ok { return 0 }
+    return std.coins_amount_of(acc.coins, "ugnot")
+}
+
+func bt_call(mut tc Ref[TestChain], path str, fn_name str, who Address, n i64, send i64) str {
+    var args []str = make([]str, 0)
+    push(mut args, crypto.address_to_bech32(who))
+    push(mut args, i64_to_str(n))
+    var cs []Coin = make([]Coin, 0)
+    if send > 0 { cs = ugnot_coins(send) }
+    _, err := tc_call_args(mut tc, path, fn_name, args, cs, 5000000)
+    return err
+}
+
+// Asserts the balances as differences from `a0`, alice's balance before the first call.
+func bt_expect(mut tc Ref[TestChain], bob Address, a0 i64, spent i64, till i64, got i64) {
+    alice := tc.alice
+    s := a0 - bt_balance(mut tc, alice)
+    t := bt_balance(mut tc, derive_pkg_address(TILL_PATH()))
+    g := bt_balance(mut tc, bob)
+    assert(s == spent && t == till && g == got, "caller spent " + i64_to_str(s) + ", realm " + i64_to_str(t) + ", recipient " + i64_to_str(g))
+}
+
+func bt_setup(seed str) (Ref[TestChain], Address) {
+    var tc Ref[TestChain] = tc_new(seed)
+    bob := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(crypto.ed25519_gen_privkey_from_secret(str_to_bytes(seed + "-bob"))))
+    err := tc_deploy(mut tc, "till", TILL_PATH(), till_src())
+    assert(err == "", err)
+    return tc, bob
+}
+
+func test_banker_spends_only_its_own_realm() {
+    tc0, bob := bt_setup("banker-own")
+    var tc Ref[TestChain] = tc0
+    alice := tc.alice
+    a0 := bt_balance(mut tc, alice)
+
+    e1 := bt_call(mut tc, TILL_PATH(), "Refund", bob, 600, 1000)
+    assert(e1 == "", e1)
+    bt_expect(mut tc, bob, a0, 1000, 400, 600)
+
+    // The realm holds 400, but this message attached only 100.
+    e2 := bt_call(mut tc, TILL_PATH(), "Refund", bob, 300, 100)
+    assert(str_find(e2, "exceeded") > 0, e2)
+    bt_expect(mut tc, bob, a0, 1000, 400, 600)
+
+    e3 := bt_call(mut tc, TILL_PATH(), "Pay", bob, 300, 0)
+    assert(e3 == "", e3)
+    bt_expect(mut tc, bob, a0, 1000, 100, 900)
+
+    _, ek := tc_call(mut tc, TILL_PATH(), "Keep")
+    assert(ek == "", ek)
+    ep := bt_call(mut tc, TILL_PATH(), "PayKept", bob, 25, 0)
+    assert(ep == "", ep)
+    bt_expect(mut tc, bob, a0, 1000, 75, 925)
+
+    e4 := bt_call(mut tc, TILL_PATH(), "TakeOrigin", alice, 50, 50)
+    assert(str_find(e4, "can only send coins from realm that created banker") >= 0, e4)
+    e5 := bt_call(mut tc, TILL_PATH(), "TakeRealm", alice, 50, 50)
+    assert(str_find(e5, "can only send coins from realm that created banker") >= 0, e5)
+    bt_expect(mut tc, bob, a0, 1000, 75, 925)
+}
+
+func test_banker_in_a_called_realm() {
+    tc0, bob := bt_setup("banker-nested")
+    var tc Ref[TestChain] = tc0
+    fwd := "gno.land/r/demo/fwd"
+    derr := tc_deploy(mut tc, "fwd", fwd, "package fwd\n\nimport \"gno.land/r/demo/till\"\n\n" +
+        "func Pay(cur realm, to address, n int64) { till.Pay(cross(cur), to, n) }\n\nfunc Refund(cur realm, to address, n int64) { till.Refund(cross(cur), to, n) }\n")
+    assert(derr == "", derr)
+    alice := tc.alice
+    a0 := bt_balance(mut tc, alice)
+    e0 := bt_call(mut tc, TILL_PATH(), "Refund", bob, 1, 500)
+    assert(e0 == "", e0)
+
+    // `till` spends its own coins although the message called `fwd`.
+    e1 := bt_call(mut tc, fwd, "Pay", bob, 200, 0)
+    assert(e1 == "", e1)
+    bt_expect(mut tc, bob, a0, 500, 299, 201)
+
+    // The attached coins went to `fwd`, so `till` gets no OriginSend banker.
+    e2 := bt_call(mut tc, fwd, "Refund", bob, 10, 10)
+    assert(str_find(e2, "can only be instantiated by the origin package") > 0, e2)
+    bt_expect(mut tc, bob, a0, 500, 299, 201)
+}
+
+func bt_run(mut tc Ref[TestChain], kind str, to Address, n i64, send i64) str {
+    body := "package main\n\nimport (\n\t\"chain\"\n\t\"chain/banker\"\n)\n\nfunc main(cur realm) {\n\tbanker.NewBanker(banker." + kind + ", cur).SendCoins(cur.Address(), \"" + crypto.address_to_bech32(to) + "\", chain.Coins{chain.Coin{Denom: \"ugnot\", Amount: " + i64_to_str(n) + "}})\n}\n"
+    var cs []Coin = make([]Coin, 0)
+    if send > 0 { cs = ugnot_coins(send) }
+    _, err := tc_msg(mut tc, make_msg_run_data(VMMsgRun{
+        caller: tc.alice, send: cs, max_deposit: make([]Coin, 0), pkg: tc_pkg("main", "", body),
+    }), 5000000)
+    return err
+}
+
+// A run script spends its caller's account, up to the message's `send` for every banker type.
+func test_banker_in_a_run_script() {
+    tc0, bob := bt_setup("banker-run")
+    var tc Ref[TestChain] = tc0
+    alice := tc.alice
+    a0 := bt_balance(mut tc, alice)
+    e1 := bt_run(mut tc, "BankerTypeOriginSend", bob, 70, 70)
+    assert(e1 == "", e1)
+    e2 := bt_run(mut tc, "BankerTypeRealmSend", bob, 30, 30)
+    assert(e2 == "", e2)
+    bt_expect(mut tc, bob, a0, 100, 0, 100)
+    e3 := bt_run(mut tc, "BankerTypeOriginSend", bob, 71, 70)
+    assert(str_find(e3, "exceeded") > 0, e3)
+    e4 := bt_run(mut tc, "BankerTypeRealmSend", bob, 5, 0)
+    assert(str_find(e4, "exceeded") > 0, e4)
+    bt_expect(mut tc, bob, a0, 100, 0, 100)
+}

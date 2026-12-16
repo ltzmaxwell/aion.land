@@ -270,7 +270,7 @@ func vm_sync_exec_context(mut vmk Ref[VMKeeper], ctx Ref[Context], caller Addres
     // Any active realm the tx reaches may spend its own coins.
     var i i64 = 0
     for i < len(vmk.pkg_metas) {
-        if vmk.pkg_metas[i].status == PKG_STATUS_ACTIVE && vmk.pkg_metas[i].pkg_path != pkg_path {
+        if vmk.pkg_metas[i].status == PKG_STATUS_ACTIVE && vmk.pkg_metas[i].pkg_path != pkg_path && is_realm_path(vmk.pkg_metas[i].pkg_path) {
             vm_seed_addr_balances(mut m, ctx, derive_pkg_address(vmk.pkg_metas[i].pkg_path))
         }
         i++
@@ -355,6 +355,10 @@ func vm_reconcile_post_tx(mut vmk Ref[VMKeeper], mut ctx Ref[Context], exec_pkg_
                 m.emitted_events = make([]str, 0)
                 return "banker.RemoveCoin reconcile failed: " + serr
             }
+        } else {
+            m.bank_ops = make([]str, 0)
+            m.emitted_events = make([]str, 0)
+            return "malformed banker operation"
         }
         bi++
     }

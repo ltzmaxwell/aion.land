@@ -364,6 +364,15 @@ func alloc_owner_pkg(m Ref[GnoMachine]) str {
     return m.cur_pkg
 }
 
+// "Coin" or "Coins" when `ty` is that type of the native package `chain` (under any import name), else "".
+func chain_coin_type(pkg Ref[GnoPkg], ty Ref[GnoType]) str {
+    if is_nil(ty) || ty.kind != 0 || (ty.name != "Coin" && ty.name != "Coins") || len(ty.pkg) == 0 { return "" }
+    var path str = ty.pkg
+    if !is_nil(pkg) && map_has(pkg.imports, ty.pkg) == 1 { path = map_get(pkg.imports, ty.pkg) }
+    if path == "chain" { return ty.name }
+    return ""
+}
+
 func zero_val_for_type(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType]) Ref[GnoVal] {
     if is_nil(ty) {
         return val_nil()
@@ -407,6 +416,25 @@ func zero_val_for_type(mut m Ref[GnoMachine], pkg Ref[GnoPkg], ty Ref[GnoType]) 
                 uv.owner_pkg = alloc_owner_pkg(m)
                 uv.alloc_gen = m.frame_alloc_gen
                 return uv
+            }
+            coin_t := chain_coin_type(pkg, ty)
+            if coin_t == "Coin" {
+                var cv Ref[GnoVal] = make_val(6, "chain.Coin")
+                cv.owner_pkg = alloc_owner_pkg(m)
+                cv.alloc_gen = m.frame_alloc_gen
+                push(mut cv.field_names, "Denom")
+                push(mut cv.field_names, "Amount")
+                map_set(mut cv.field_cells, "Denom", heap_alloc(mut m, val_str("")))
+                map_set(mut cv.field_cells, "Amount", heap_alloc(mut m, val_int(0, "int64")))
+                return cv
+            }
+            if coin_t == "Coins" {
+                var csv Ref[GnoVal] = make_val(5, "chain.Coins")
+                csv.elem_type = "chain.Coin"
+                csv.arr_cell = -1
+                csv.owner_pkg = alloc_owner_pkg(m)
+                csv.alloc_gen = m.frame_alloc_gen
+                return csv
             }
             if ty.pkg == "time" && ty.name == "Duration" {
                 return val_int(0, "time.Duration")
@@ -2342,7 +2370,7 @@ func eval_call_fnval_ex(
                     }
                     map_set(mut m.bank_coins, bk, cur_b + amt)
                     map_set(mut m.bank_coins, tk, cur_t + amt)
-                    push(mut m.bank_ops, "issue|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt))
+                    push(mut m.bank_ops, "issue|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt) + "|" + bv.sval)
                 }
                 return val_nil()
             case "RemoveCoin":
@@ -2383,7 +2411,7 @@ func eval_call_fnval_ex(
                     if cur_t < amt { cur_t = amt }
                     map_set(mut m.bank_coins, bk, cur_b - amt)
                     map_set(mut m.bank_coins, tk, cur_t - amt)
-                    push(mut m.bank_ops, "remove|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt))
+                    push(mut m.bank_ops, "remove|" + addr_s + "|" + denom_s + "|" + i64_to_str(amt) + "|" + bv.sval)
                 }
                 return val_nil()
             case "SendCoins":
@@ -2394,27 +2422,27 @@ func eval_call_fnval_ex(
                 if len(args) >= 3 {
                     from_s := args[0].sval
                     to_s := args[1].sval
-                    // Strictly bind `from_s` to the banker's authority (fail closed on any invalid banker type or missing addr!)
-                    if bv.ival == 1 {
-                        if (m.allow_testing == 0 && len(m.origin_addr) == 0) || (len(m.origin_addr) > 0 && from_s != m.origin_addr) {
-                            m_panic(mut m, val_str("OriginSend banker can only spend from origin caller"))
-                            return val_nil()
-                        }
-                    } else if bv.ival == 2 || bv.ival == 3 {
-                        if len(bv.realm_addr) == 0 || from_s != bv.realm_addr {
-                            m_panic(mut m, val_str("RealmSend banker cannot spend from unauthorized address: " + from_s))
-                            return val_nil()
-                        }
-                    } else {
+                    if bv.ival < 1 || bv.ival > 3 {
                         m_panic(mut m, val_str("invalid banker type in SendCoins"))
                         return val_nil()
                     }
+                    if len(bv.realm_addr) == 0 || from_s != bv.realm_addr {
+                        m_panic(mut m, val_str("can only send coins from realm that created banker \"" + bv.realm_addr + "\", not \"" + from_s + "\""))
+                        return val_nil()
+                    }
+                    // A run script acts as its caller: whatever banker it uses, it spends at most the run's `send`.
+                    var capped i64 = 0
+                    if m.allow_testing == 0 && (bv.ival == 1 || (from_s == m.origin_addr && to_s != from_s)) { capped = 1 }
                     cv := args[2]
                     if cv.kind == 5 && cv.arr_cell >= 0 {
                         arr := heap_get(m, cv.arr_cell)
                         var ci i64 = 0
                         for ci < cv.length {
                             elem := heap_get(m, arr.elems[cv.offset + ci])
+                            if elem.kind != 6 {
+                                m_panic(mut m, val_str("invalid coin in banker.SendCoins"))
+                                return val_nil()
+                            }
                             var d_s str = "ugnot"
                             var a_v i64 = 0
                             if elem.kind == 6 {
@@ -2430,11 +2458,11 @@ func eval_call_fnval_ex(
                                 return val_nil()
                             }
                             if a_v > 0 {
-                                if bv.ival == 1 && m.allow_testing == 0 {
+                                if capped == 1 {
                                     var orem i64 = 0
                                     if map_has(m.origin_send_rem, d_s) == 1 { orem = map_get(m.origin_send_rem, d_s) }
                                     if orem < a_v {
-                                        m_panic(mut m, val_str("OriginSend exceeds coins sent with transaction"))
+                                        m_panic(mut m, val_str("cannot send \"" + i64_to_str(a_v) + d_s + "\", limit \"" + m.origin_send_str + "\" exceeded: \"" + i64_to_str(orem) + d_s + "\" left"))
                                         return val_nil()
                                     }
                                     map_set(mut m.origin_send_rem, d_s, orem - a_v)
@@ -2455,7 +2483,7 @@ func eval_call_fnval_ex(
                                 }
                                 map_set(mut m.bank_coins, fk, fb - a_v)
                                 map_set(mut m.bank_coins, tk, tb + a_v)
-                                push(mut m.bank_ops, "send|" + from_s + "|" + to_s + "|" + d_s + "|" + i64_to_str(a_v))
+                                push(mut m.bank_ops, "send|" + from_s + "|" + to_s + "|" + d_s + "|" + i64_to_str(a_v) + "|" + bv.sval)
                             }
                             ci++
                         }
@@ -3401,7 +3429,7 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                 return val_nil(), 1
             }
             if bt != 0 {
-                if len(args) < 2 || is_nil(args[1]) || args[1].kind != 12 || (m.cur_cross_id > 0 && args[1].realm_cross_id != m.cur_cross_id) {
+                if len(args) < 2 || is_nil(args[1]) || args[1].kind != 12 || args[1].realm_cross_id <= 0 || args[1].realm_cross_id != m.cur_cross_id {
                     m_panic(mut m, val_str("banker can only be instantiated for the current realm"))
                     return val_nil(), 1
                 }
@@ -3414,6 +3442,12 @@ func eval_pkg_stdlib_call(mut m Ref[GnoMachine], pkg_alias str, fn_name str, arg
                         m_panic(mut m, val_str("BankerTypeOriginSend not supported for sub-realm tokens"))
                         return val_nil(), 1
                     }
+                }
+                var prev_path str = ""
+                if args[1].realm_prev >= 0 { prev_path = heap_get(m, args[1].realm_prev).sval }
+                if bt == 1 && (args[1].realm_prev == -2 || len(prev_path) > 0) {
+                    m_panic(mut m, val_str("banker with type BankerTypeOriginSend can only be instantiated by the origin package"))
+                    return val_nil(), 1
                 }
             }
             var bv Ref[GnoVal] = make_val(6, "banker.Banker")

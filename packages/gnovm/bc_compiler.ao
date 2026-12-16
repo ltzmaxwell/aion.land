@@ -1122,6 +1122,10 @@ func bcc_compile_comp_lit(mut env Ref[BcCompileEnv], ci i64, e Ref[GnoExpr]) i64
         if !is_nil(ut_ty) {
             eff_kind = ut_ty.kind
         }
+        // Elements of a `chain.Coins` literal may omit their type.
+        if chain_coin_type(c.pkg, ut_ty) == "Coins" {
+            ut_ty = new(GnoType{kind: 2, elem: new_type_named(ut_ty.pkg, "Coin")})
+        }
     }
     // Map literal: push key, val pairs (propagating omitted nested composite literal key/value types!)
     if eff_kind == 4 {

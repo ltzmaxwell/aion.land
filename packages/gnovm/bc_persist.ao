@@ -283,6 +283,7 @@ func bc_encode_node(m Ref[GnoMachine], v Ref[GnoVal], mut ids Map[i64, i64], mut
         return "slice[" + v.type_name + "](off=" + i64_to_str(v.offset) + ",len=" + i64_to_str(v.length) + ",cap=" + i64_to_str(v.capacity) + "){" + bc_encode_child(m, v.arr_cell, 1, mut ids, mut queue) + "}"
     case 6:
         var s str = "struct[" + v.type_name + "]{"
+        if v.type_name == "banker.Banker" { s = s + i64_to_str(v.ival) + "," + v.sval }
         var i i64 = 0
         for i < len(v.field_names) {
             if i > 0 { s = s + "," }

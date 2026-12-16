@@ -660,6 +660,8 @@ func val_copy(mut m Ref[GnoMachine], v Ref[GnoVal]) Ref[GnoVal] {
         cp.ival = v.ival
         cp.sval = v.sval
         cp.is_pinned = v.is_pinned
+        cp.realm_addr = v.realm_addr
+        cp.is_subrealm = v.is_subrealm
         cp.has_unexported = v.has_unexported
         cp.owner_pkg = alloc_owner_pkg(m)
         cp.alloc_gen = m.frame_alloc_gen
