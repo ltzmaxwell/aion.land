@@ -15,6 +15,10 @@ func test_deploy_refuses_ill_typed_packages() {
     push(mut wants, "does not implement")
     push(mut bodies, "func F(cur realm) string { return 1 }\n")
     push(mut wants, "cannot")
+    push(mut bodies, "func F() int {\n\tgoto L\n\tx := 1\n\t_ = x\nL:\n\treturn 2\n}\n")
+    push(mut wants, "jumps over variable declaration")
+    push(mut bodies, "func F() int {\n\tgoto L\n\t{\n\tL:\n\t\treturn 1\n\t}\n}\n")
+    push(mut wants, "jumps into block")
     var i i64 = 0
     for i < len(bodies) {
         nm := "bad" + i64_to_str(i)

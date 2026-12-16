@@ -1499,6 +1499,117 @@ func tc_stmt_terminates(st Ref[GnoStmt]) i64 {
     return 0
 }
 
+// Forward gotos of one statement list still waiting for their label, with the list's count of
+// variable declarations at the jump.
+type TcGotos struct {
+    jumps []Ref[GnoStmt]
+    decls []i64
+}
+
+func tc_gotos_stmt(mut tc Ref[TypeCheckCtx], st Ref[GnoStmt], mut seen Map[str, i64], mut g TcGotos, mut decl_lines []i64) i64 {
+    if is_nil(st) { return 0 }
+    var inner []Ref[GnoStmt] = make([]Ref[GnoStmt], 0)
+    switch st.kind {
+    case 13:
+        if st.op == "goto" && map_has(seen, st.name) == 0 { push(mut inner, st) }
+    case 2, 3:
+        if st.kind == 2 || st.op == ":=" { push(mut decl_lines, st.line) }
+    case 16:
+        var jumps []Ref[GnoStmt] = make([]Ref[GnoStmt], 0)
+        var decls []i64 = make([]i64, 0)
+        var i i64 = 0
+        for i < len(g.jumps) {
+            if g.jumps[i].name != st.name {
+                push(mut jumps, g.jumps[i])
+                push(mut decls, g.decls[i])
+            } else if g.decls[i] < len(decl_lines) {
+                tc_report(mut tc, g.jumps[i].line, "CodeBranchLabel", "goto " + st.name + " jumps over variable declaration at line " + i64_to_str(decl_lines[len(decl_lines) - 1]))
+            }
+            i++
+        }
+        g.jumps = jumps
+        g.decls = decls
+        map_set(mut seen, st.name, 1)
+        return tc_gotos_stmt(mut tc, st.init_stmt, mut seen, mut g, mut decl_lines)
+    case 1:
+        if st.op == "decl_group" {
+            var di i64 = 0
+            for di < len(st.body) {
+                push(mut decl_lines, st.body[di].line)
+                di++
+            }
+        } else if st.op != "const_group" {
+            inner = tc_gotos_list(mut tc, st.body, mut seen)
+        }
+    default:
+        inner = tc_gotos_list(mut tc, st.body, mut seen)
+        var ci i64 = 0
+        for ci < len(st.cases) {
+            cj := tc_gotos_list(mut tc, st.cases[ci].body, mut seen)
+            var ck i64 = 0
+            for ck < len(cj) {
+                push(mut inner, cj[ck])
+                ck++
+            }
+            ci++
+        }
+        if !is_nil(st.else_stmt) {
+            var el []Ref[GnoStmt] = make([]Ref[GnoStmt], 0)
+            push(mut el, st.else_stmt)
+            ej := tc_gotos_list(mut tc, el, mut seen)
+            var ek i64 = 0
+            for ek < len(ej) {
+                push(mut inner, ej[ek])
+                ek++
+            }
+        }
+    }
+    var k i64 = 0
+    for k < len(inner) {
+        push(mut g.jumps, inner[k])
+        push(mut g.decls, len(decl_lines))
+        k++
+    }
+    return 0
+}
+
+// Go's goto rules for a statement list. `seen` holds the labels a goto here may jump back to.
+// Returns the gotos whose label is not in this list.
+func tc_gotos_list(mut tc Ref[TypeCheckCtx], list []Ref[GnoStmt], mut seen Map[str, i64]) []Ref[GnoStmt] {
+    var g TcGotos = TcGotos{jumps: make([]Ref[GnoStmt], 0), decls: make([]i64, 0)}
+    var decl_lines []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < len(list) {
+        tc_gotos_stmt(mut tc, list[i], mut seen, mut g, mut decl_lines)
+        i++
+    }
+    // This block's labels end with it
+    i = 0
+    for i < len(list) {
+        var l Ref[GnoStmt] = list[i]
+        for !is_nil(l) && l.kind == 16 {
+            map_del(mut seen, l.name)
+            l = l.init_stmt
+        }
+        i++
+    }
+    return g.jumps
+}
+
+func tc_check_gotos(mut tc Ref[TypeCheckCtx], body []Ref[GnoStmt], labels Map[str, i64]) i64 {
+    var seen Map[str, i64] = make(Map[str, i64])
+    left := tc_gotos_list(mut tc, body, mut seen)
+    var i i64 = 0
+    for i < len(left) {
+        // A label that does not exist at all is reported elsewhere
+        if map_has(labels, left[i].name) == 1 {
+            tc_report(mut tc, left[i].line, "CodeBranchLabel", "goto " + left[i].name + " jumps into block")
+        }
+        i++
+    }
+    return 0
+}
+
 func tc_expr_desc(e Ref[GnoExpr]) str {
     if is_nil(e) {
         return ""
@@ -6204,6 +6315,7 @@ func tc_mark_uses_func_lit(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[
         tc.cur_fn_ret_cnt = prev_rc
         tc.cur_fn_named_rets = prev_nr
         tc.cur_fn_rets = prev_rets
+        if len(sub_used_labels) > 0 { tc_check_gotos(mut tc, e.body, sub_labels) }
         sulks := map_keys(sub_used_labels)
         var suli i64 = 0
         for suli < len(sulks) {
@@ -9335,6 +9447,7 @@ func check_file_6344_ctx(f Ref[GnoFile], gas_limit i64, strict_unused i64, is_gn
                 if mr_line <= 0 { mr_line = fn.line }
                 tc_report(mut tc, mr_line, "CodeMissingReturn", "missing return at end of function")
             }
+            if len(used_labels) > 0 { tc_check_gotos(mut tc, fn.body, labels) }
             ulks := map_keys(used_labels)
             var uli i64 = 0
             for uli < len(ulks) {
