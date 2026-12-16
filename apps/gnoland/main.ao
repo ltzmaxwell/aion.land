@@ -4372,7 +4372,8 @@ func run_consensus_validator(
                             }
                         } else if env.type_url == types.TYPE_URL_BLOCK_PART_MSG {
                             bph, bpr, part_in, bpe := types.decode_block_part_msg_value(env.value)
-                            if bpe == "" && bph == cur_height && bpr == cur_round &&
+                            // In COMMIT the wanted block may be from an earlier round; the part proof still binds it.
+                            if bpe == "" && bph == cur_height && (bpr == cur_round || cur_step == CONS_STEP_COMMIT) &&
                                part_in.index >= 0 && part_in.index < types.MAX_BLOCK_PARTS_COUNT &&
                                len(part_in.bytes) <= types.BLOCK_PART_SIZE_BYTES &&
                                merkle.simple_proof_validate_basic(part_in.proof) == "" {
@@ -4677,8 +4678,9 @@ func run_consensus_validator(
         }
 
         // 5j. Check Precommit Quorum -> COMMIT BLOCK (never discarding a valid commit cert!) or ADVANCE ROUND!
-        pc_maj_bid, pc_has_maj := types.vote_set_two_thirds_majority(cur_precommits)
-        if pc_has_maj && !types.block_id_is_zero(pc_maj_bid) {
+        commit_round, pc_maj_bid, pc_has_commit := consensus.hvs_commit_majority(hvs)
+        _, pc_has_maj := types.vote_set_two_thirds_majority(cur_precommits)
+        if pc_has_commit {
             var have_commit_blk bool = false
             var commit_blk Block = prop_block
             if has_prop_block && types.block_id_equals(pc_maj_bid, cur_proposal.block_id) {
@@ -4704,7 +4706,7 @@ func run_consensus_validator(
                     }
                 }
             } else {
-                commit_obj, cerr_mk := types.vote_set_make_commit(cur_precommits)
+                commit_obj, cerr_mk := types.vote_set_make_commit(consensus.hvs_precommits(mut hvs, commit_round))
                 if cerr_mk == "" {
                     var sig_cnt i64 = 0
                     var si i64 = 0
@@ -4729,7 +4731,7 @@ func run_consensus_validator(
                     last_height = cur_height
                     last_bid = pc_maj_bid
                     last_commit = commit_obj
-                    last_commit_round = cur_round
+                    last_commit_round = commit_round
                     last_total_txs = last_total_txs + len(commit_blk.txs)
                     last_time_sec = commit_blk.header.time_sec
                     last_time_nsec = commit_blk.header.time_nsec
@@ -4792,9 +4794,10 @@ func run_consensus_validator(
                     last_nrs_ms = round_start_ms
                 }
             }
-        } else if (pc_has_maj && types.block_id_is_zero(pc_maj_bid)) || types.vote_set_has_two_thirds_any(cur_precommits) {
+        } else if pc_has_maj || types.vote_set_has_two_thirds_any(cur_precommits) {
+            // Any majority left here is for nil: a block majority was handled above.
             var advance_round bool = false
-            if pc_has_maj && types.block_id_is_zero(pc_maj_bid) {
+            if pc_has_maj {
                 advance_round = true
             } else if precommit_wait_ms == 0 {
                 precommit_wait_ms = time_ms()
