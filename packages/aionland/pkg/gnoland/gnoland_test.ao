@@ -1,5 +1,6 @@
 package gnoland
 
+import "../../../tm2/pkg/amino"
 import "../../../tm2/pkg/bft/abci"
 import "../../../tm2/pkg/bft/rpc"
 import "../../../tm2/pkg/crypto"
@@ -423,4 +424,125 @@ func test_wave1_ante_checkpoint_pipelining_and_vm_rollback() {
     tx_sq := build_signed_tx(pv_bob, "wave1-test", 1, 4, ma_sq, fee, "squat")
     res_sq := gnoland_broadcast_tx_commit(mut nd, tx_sq, 1700000023)
     assert(res_sq.err == "" && res_sq.deliver_tx.base.code != 0 && str_find(res_sq.deliver_tx.base.log, "unauthorized") >= 0, "bob cannot squat alice r/demo namespace")
+}
+
+func limit_test_memo(n i64) str {
+    var b []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < n {
+        push(mut b, 97)
+        i++
+    }
+    return bytes_to_str(b)
+}
+
+// One 100ugnot MsgSend to `to` per key, signed by every key at sequence `seq`.
+func limit_test_tx(keys []PrivKeyEd25519, to Address, amt i64, seq i64, fee Fee, memo str) []u8 {
+    var msgs []MsgData = make([]MsgData, 0)
+    var i i64 = 0
+    for i < len(keys) {
+        from := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(keys[i]))
+        var cs []Coin = make([]Coin, 0)
+        push(mut cs, Coin{denom: ugnot.DENOM, amount: amt})
+        push(mut msgs, sdk.make_msg_send_data(MsgSend{from_address: from, to_address: to, amount: cs}))
+        i++
+    }
+    var sigs []Signature = make([]Signature, 0)
+    i = 0
+    for i < len(keys) {
+        sdoc := sdk.tx_sign_doc_bytes("limits-1", i, seq, fee, msgs, memo)
+        sig, _ := crypto.ed25519_privkey_sign(keys[i], sdoc)
+        push(mut sigs, Signature{pub_key: crypto.ed25519_privkey_pubkey(keys[i]), signature: sig})
+        i++
+    }
+    return sdk.encode_tx(Tx{msgs: msgs, fee: fee, signatures: sigs, memo: memo})
+}
+
+func limit_test_coins(app Ref[GnoLandApp], addr Address) []Coin {
+    acc, ok := sdk.cms_auth_get_account(app.base.deliver_cms, addr)
+    if !ok { return make([]Coin, 0) }
+    return acc.coins
+}
+
+// CheckTx and DeliverTx must agree, and match what Go's default auth params accept.
+func test_tx_limits_match_go_in_check_and_deliver() {
+    var gs GnoGenesisState = default_genesis_state("limits-1")
+    var keys []PrivKeyEd25519 = make([]PrivKeyEd25519, 0)
+    var one []PrivKeyEd25519 = make([]PrivKeyEd25519, 0)
+    var i i64 = 0
+    for i < 8 {
+        pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("limits-" + i64_to_str(i)))
+        push(mut keys, pv)
+        if i < 1 { push(mut one, pv) }
+        addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv))
+        push(mut gs.balances, GenesisBalance{address: addr, amount: vm.ugnot_coins(50000000), lock_until_height: 0})
+        i++
+    }
+    to := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(crypto.ed25519_gen_privkey_from_secret(str_to_bytes("limits-to"))))
+    nd0, _, err := new_inmemory_node("limits-1", gs, default_app_options("local-1"))
+    assert(err == "")
+    var app Ref[GnoLandApp] = nd0.app
+    fee := Fee{gas_wanted: 3000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    no_fee := Fee{gas_wanted: 3000000, gas_fee: Coin{denom: "", amount: 0}}
+
+    // Refused txs: same answer on both paths, and neither fee nor sequence moves.
+    var bad []Bytes = make([]Bytes, 0)
+    var why []str = make([]str, 0)
+    push(mut bad, Bytes{data: limit_test_tx(one, to, 100, 0, fee, limit_test_memo(65537))})
+    push(mut why, "memo exceeds")
+    push(mut bad, Bytes{data: limit_test_tx(keys, to, 100, 0, fee, "")})
+    push(mut why, "too many signatures")
+    push(mut bad, Bytes{data: limit_test_tx(one, to, 100, 0, no_fee, "")})
+    push(mut why, "invalid fee")
+    push(mut bad, Bytes{data: limit_test_tx(one, to, 0, 0, fee, "")})
+    push(mut why, "invalid MsgSend")
+    i = 0
+    for i < len(bad) {
+        chk := gnoland_check_tx(mut app, RequestCheckTx{tx: bad[i].data, check_typ: abci.CHECK_TX_NEW})
+        del := gnoland_deliver_tx(mut app, RequestDeliverTx{tx: bad[i].data})
+        assert(chk.base.code != 0 && str_find(chk.base.log, why[i]) >= 0, "CheckTx must say '" + why[i] + "', got: " + chk.base.log)
+        assert(del.base.code == chk.base.code && del.base.log == chk.base.log, "DeliverTx must refuse like CheckTx (" + why[i] + "), got: " + del.base.log)
+        i++
+    }
+
+    // Accepted txs, at the limit; the sequence is still 0 because the refusals were free.
+    memo_tx := limit_test_tx(one, to, 100, 0, fee, limit_test_memo(65536))
+    c1 := gnoland_check_tx(mut app, RequestCheckTx{tx: memo_tx, check_typ: abci.CHECK_TX_NEW})
+    assert(c1.base.code == 0, "CheckTx takes a 65536-byte memo: " + c1.base.log)
+    d1 := gnoland_deliver_tx(mut app, RequestDeliverTx{tx: memo_tx})
+    assert(d1.base.code == 0, "DeliverTx takes a 65536-byte memo: " + d1.base.log)
+    assert(std.coins_amount_of(limit_test_coins(app, to), ugnot.DENOM) == 100, "the coins moved")
+}
+
+func test_seven_signers_and_session_signature() {
+    var gs GnoGenesisState = default_genesis_state("limits-1")
+    var seven []PrivKeyEd25519 = make([]PrivKeyEd25519, 0)
+    var i i64 = 0
+    for i < 7 {
+        pv := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("limits-" + i64_to_str(i)))
+        push(mut seven, pv)
+        addr := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv))
+        push(mut gs.balances, GenesisBalance{address: addr, amount: vm.ugnot_coins(50000000), lock_until_height: 0})
+        i++
+    }
+    to := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(seven[0]))
+    nd0, _, err := new_inmemory_node("limits-1", gs, default_app_options("local-1"))
+    assert(err == "")
+    var app Ref[GnoLandApp] = nd0.app
+    fee := Fee{gas_wanted: 3000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    d7 := gnoland_deliver_tx(mut app, RequestDeliverTx{tx: limit_test_tx(seven, to, 100, 0, fee, "")})
+    assert(d7.base.code == 0, "seven signatures are allowed: " + d7.base.log)
+
+    // Field 3 (session address) names an account Go would look up and refuse.
+    var sbz []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut sbz, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut sbz, crypto.ed25519_privkey_pubkey(seven[0]).data)
+    _ = amino.encode_field_key(mut sbz, 2, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut sbz, str_to_bytes("sig"))
+    _, ok_err := decode_upstream_sig_bytes(sbz)
+    assert(ok_err == "")
+    _ = amino.encode_field_key(mut sbz, 3, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut sbz, to.data)
+    _, sess_err := decode_upstream_sig_bytes(sbz)
+    assert(str_find(sess_err, "session") >= 0, "a session signature must be refused, not read as a plain one")
 }

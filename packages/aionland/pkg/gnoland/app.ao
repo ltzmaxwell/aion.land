@@ -722,10 +722,8 @@ func decode_upstream_sig_bytes(sbz []u8) (Signature, str) {
             sig = b
             soff = soff + sn
         } else if sf == 3 && st == amino.TYP3_BYTE_LENGTH {
-            // Optional session_addr in upstream std.Signature
-            _, sn, sde := amino.decode_byte_slice_at(sbz, soff)
-            if sde != "" { return empty, sde }
-            soff = soff + sn
+            // No session accounts here, and Go refuses a session it does not know.
+            return empty, "session signatures are not supported"
         } else {
             return empty, "unexpected field in Signature"
         }
@@ -869,7 +867,7 @@ func gnoland_amino_sign_docs_multi_for_cms(cms Ref[CacheMultiStore], chain_id st
     return out1, out2
 }
 
-// Stateless basic validation for every message in CheckTx so malformed msgs never enter mempool.
+// Stateless basic validation of every message, before any fee or sequence change (as Go's runTx).
 func gnoland_validate_msgs_basic(msgs []MsgData) str {
     var i i64 = 0
     for i < len(msgs) {
@@ -1029,12 +1027,12 @@ func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_
         return abci.response_err(3, "invalid gas_wanted"), 0, 0
     }
     var gm Ref[GasMeter] = store.new_gas_meter(gw)
+    mverr := gnoland_validate_msgs_basic(tx.msgs)
+    if mverr != "" {
+        return abci.response_err(3, mverr), gw, 0
+    }
 
     if is_check {
-        mverr := gnoland_validate_msgs_basic(tx.msgs)
-        if mverr != "" {
-            return abci.response_err(3, mverr), gw, 0
-        }
         var ba Ref[BaseApp] = app.base
         if is_nil(ba.check_cms) {
             ba.check_cms = store.rms_cache_multi_store(ba.rms)
