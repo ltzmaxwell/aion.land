@@ -62,3 +62,21 @@ func test_typecheck_gas_is_charged() {
     assert(str_find(err, "out of gas") >= 0 || str_find(err, "insufficient gas") >= 0, err)
     assert(!vm_has_meta(tc.vmk, "gno.land/r/demo/big"))
 }
+
+// The checker and compiler recurse on the syntax tree, so source too deep for the stack is an error.
+func test_deeply_nested_source_is_refused() {
+    var tc Ref[TestChain] = tc_new("typecheck-deep")
+    var sum str = "a"
+    var i i64 = 0
+    for i < 3000 {
+        sum = sum + "+a"
+        i++
+    }
+    body := "var a int = 1\n\nfunc F() int { return " + sum + " }\n"
+    err := tc_deploy(mut tc, "deep", "gno.land/r/demo/deep", "package deep\n\n" + body)
+    assert(str_find(err, "nesting depth exceeds limit") >= 0, err)
+    assert(!vm_has_meta(tc.vmk, "gno.land/r/demo/deep"))
+    _, rerr := tc_run(mut tc, "package main\n\n" + body + "\nfunc main() {}\n")
+    assert(str_find(rerr, "nesting depth exceeds limit") >= 0, rerr)
+    assert(tc_deploy(mut tc, "flat", "gno.land/r/demo/flat", "package flat\n\nfunc F(a int) int { return a + a + a + a + a + a + a + a + a + a }\n") == "")
+}

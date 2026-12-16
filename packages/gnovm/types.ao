@@ -3631,6 +3631,34 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
         return 1
     }
     switch e.kind {
+    case 7:
+        return tc_mark_uses_unary(mut tc, e, locals, local_consts, mut used_locals)
+    case 8:
+        return tc_mark_uses_binary(mut tc, e, locals, local_consts, mut used_locals)
+    case 9:
+        return tc_mark_uses_call(mut tc, e, locals, local_consts, mut used_locals)
+    case 10:
+        return tc_mark_uses_selector(mut tc, e, locals, local_consts, mut used_locals)
+    case 11:
+        return tc_mark_uses_index(mut tc, e, locals, local_consts, mut used_locals)
+    case 12:
+        return tc_mark_uses_slice(mut tc, e, locals, local_consts, mut used_locals)
+    case 13:
+        return tc_mark_uses_lit(mut tc, e, locals, local_consts, mut used_locals)
+    case 14:
+        return tc_mark_uses_func_lit(mut tc, e, locals, local_consts, mut used_locals)
+    case 15, 16:
+        return tc_mark_uses_type_expr(mut tc, e, locals, local_consts, mut used_locals)
+    case 17:
+        return tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
+    }
+    return tc_mark_uses_leaf(mut tc, e, locals, local_consts, mut used_locals)
+}
+
+// One function per kind of expression: a nested expression then stacks only the
+// temporaries of the kinds it uses.
+func tc_mark_uses_leaf(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 1:
         if e.name == "_" {
             tc_report(mut tc, e.line, "CodeCannotAssign", "cannot use _ as value or type")
@@ -3701,6 +3729,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 tc_report(mut tc, e.line, "CodeInvalidLit", rerr)
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_unary(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 7:
         tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
         tc_check_single_value_operand(mut tc, e.x, locals)
@@ -3828,6 +3862,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_binary(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 8:
         tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
         tc_mark_uses_expr(mut tc, e.y, locals, local_consts, mut used_locals)
@@ -4405,6 +4445,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_call(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 9:
         tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
         // Type conversion checks: multi-arg `T(a, b)`, `T(nil)`, fractional float -> int, float(1<<x)
@@ -5181,6 +5227,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
             tc_mark_uses_expr(mut tc, arg, locals, local_consts, mut used_locals)
             ai++
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_selector(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 10:
         if e.name == "_" {
             tc_report(mut tc, e.line, "CodeCannotAssign", "cannot refer to blank field _")
@@ -5406,6 +5458,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_index(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 11:
         if !is_nil(e.x) && e.x.kind == 1 && map_has(locals, e.x.name) == 0 && map_has(tc.pkg_vars, e.x.name) == 0 && map_has(tc.consts, e.x.name) == 0 && map_has(tc.pkg_funcs, e.x.name) == 0 && is_builtin_func_name(e.x.name) == 1 {
             tc_report(mut tc, e.line, "CodeBuiltinNotCalled", "cannot index " + e.x.name + "; use of builtin " + e.x.name + " not in function call")
@@ -5477,6 +5535,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_slice(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 12:
         tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
         tc_mark_uses_expr(mut tc, e.y, locals, local_consts, mut used_locals)
@@ -5596,6 +5660,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
                 }
             }
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_lit(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 13:
         if !is_nil(e.ty) {
             // Outermost [...]T is legal on a composite literal; only check its element type
@@ -6066,8 +6136,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
             tc_mark_uses_expr(mut tc, e.args[ci], locals, local_consts, mut used_locals)
             ci++
         }
-    case 17:
-        tc_mark_uses_expr(mut tc, e.x, locals, local_consts, mut used_locals)
+    }
+    return 0
+}
+
+func tc_mark_uses_func_lit(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 14:
         var sub_locals Map[str, Ref[GnoType]] = make(Map[str, Ref[GnoType]])
         ks := map_keys(locals)
@@ -6147,6 +6221,12 @@ func tc_mark_uses_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str,
             }
             tc_report(mut tc, mr_ln, "CodeMissingReturn", "missing return at end of function")
         }
+    }
+    return 0
+}
+
+func tc_mark_uses_type_expr(mut tc Ref[TypeCheckCtx], e Ref[GnoExpr], locals Map[str, Ref[GnoType]], local_consts Map[str, i64], mut used_locals Map[str, i64]) i64 {
+    switch e.kind {
     case 15:
         if !is_nil(e.ty) && e.ty.name == "type" {
             tc_report(mut tc, e.line, "CodeInvalidOp", "use of .(type) outside type switch")
