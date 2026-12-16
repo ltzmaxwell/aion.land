@@ -617,7 +617,13 @@ func append_line_fsync(path str, line str) str {
     }
     var sz i64 = file_size(fd)
     if sz < 0 { sz = 0 }
-    data := str_to_bytes(line + "\n")
+    // A write that failed half-way leaves a partial line: end it, so this record stays readable.
+    var lead str = ""
+    if sz > 0 {
+        tail := file_pread(fd, sz - 1, 1)
+        if len(tail) == 1 && tail[0] != 10 { lead = "\n" }
+    }
+    data := str_to_bytes(lead + line + "\n")
     w := file_pwrite(fd, sz, data)
     if w != len(data) {
         _ = file_close(fd)
@@ -2951,138 +2957,19 @@ func cons_apply_block_to_app(
     return cres.data, state.deliver_results_hash(d_res), eresp.validator_updates
 }
 
-// Validates a peer-proposed or catchup Block against ALL Tendermint2 BFT2 consensus rules!
-func cons_validate_proposal_block(
-    blk Block,
-    expected_hash []u8,
-    expected_parts_hdr PartSetHeader,
-    chain_id str,
-    cur_height i64,
-    genesis_sec i64,
-    genesis_nsec i64,
-    last_time_sec i64,
-    last_time_nsec i64,
-    last_bid BlockID,
-    last_total_txs i64,
-    last_app_hash []u8,
-    last_results_hash []u8,
-    valset_last Ref[ValidatorSet],
-    valset_cur Ref[ValidatorSet],
-    valset_next Ref[ValidatorSet],
-    cp ConsensusParams,
-    allow_foreign_app_hash bool
-) str {
-    bh := types.block_hash(blk)
-    if len(expected_hash) != 32 || !crypto.bytes_eq_ct(bh, expected_hash) {
-        return "block hash mismatch with Proposal.BlockID.Hash"
+// Appends a committed block to the block file. On error the caller must stop the node: a missing
+// block would end the replay at the next start.
+func cons_append_block_disk(db_file str, blk Block, commit Commit) str {
+    if db_file == "" {
+        return ""
     }
-    if blk.header.version != "v1.0.0-rc.0" {
-        return "wrong Block.Header.Version: " + blk.header.version
+    line := crypto.bytes_to_hex(types.encode_block_amino(blk)) + "|" + crypto.bytes_to_hex(types.encode_commit_amino(commit))
+    err := append_line_fsync(db_file, line)
+    if err != "" {
+        print_str("CRITICAL [AION_CONS] STOP: block " + i64_to_str(blk.header.height) + " was not saved to " + db_file + ": " + err + "\n")
+        _ = flush_stdout()
     }
-    if blk.header.chain_id != chain_id {
-        return "wrong Block.Header.ChainID"
-    }
-    if blk.header.height != cur_height {
-        return "wrong Block.Header.Height"
-    }
-    if !types.block_id_equals(blk.header.last_block_id, last_bid) {
-        return "wrong Block.Header.LastBlockID"
-    }
-    if blk.header.num_txs != len(blk.txs) {
-        return "wrong Block.Header.NumTxs"
-    }
-    if blk.header.total_txs != last_total_txs + len(blk.txs) {
-        return "wrong Block.Header.TotalTxs"
-    }
-    if !crypto.bytes_eq_ct(blk.header.data_hash, types.txs_hash(blk.txs)) {
-        return "wrong Block.Header.DataHash"
-    }
-    if !crypto.bytes_eq_ct(blk.header.last_commit_hash, types.commit_hash(blk.last_commit)) {
-        return "wrong Block.Header.LastCommitHash"
-    }
-    if !crypto.bytes_eq_ct(blk.header.validators_hash, types.valset_hash(valset_cur)) {
-        return "wrong Block.Header.ValidatorsHash"
-    }
-    if !crypto.bytes_eq_ct(blk.header.next_validators_hash, types.valset_hash(valset_next)) {
-        return "wrong Block.Header.NextValidatorsHash"
-    }
-    if !crypto.bytes_eq_ct(blk.header.consensus_hash, types.consensus_params_hash(cp)) {
-        return "wrong Block.Header.ConsensusHash"
-    }
-    if allow_foreign_app_hash {
-        if len(blk.header.app_hash) != 0 && len(blk.header.app_hash) != 32 {
-            return "invalid Block.Header.AppHash length"
-        }
-        if len(blk.header.last_results_hash) != 0 && len(blk.header.last_results_hash) != 32 {
-            return "invalid Block.Header.LastResultsHash length"
-        }
-    } else {
-        if !crypto.bytes_eq_ct(blk.header.app_hash, last_app_hash) {
-            return "wrong Block.Header.AppHash"
-        }
-        if !crypto.bytes_eq_ct(blk.header.last_results_hash, last_results_hash) {
-            return "wrong Block.Header.LastResultsHash"
-        }
-    }
-    _, _, has_prop := types.valset_get_by_address(valset_cur, blk.header.proposer_address)
-    if !has_prop {
-        return "Block.Header.ProposerAddress is not a validator"
-    }
-    // Enforce ConsensusParams.Block tx/data/block byte-size limits
-    var sum_tx_bytes i64 = 0
-    var ti i64 = 0
-    for ti < len(blk.txs) {
-        tlen := len(blk.txs[ti].data)
-        if cp.block.max_tx_bytes > 0 && tlen > cp.block.max_tx_bytes {
-            return "block tx exceeds MaxTxBytes"
-        }
-        sum_tx_bytes = sum_tx_bytes + tlen
-        if cp.block.max_data_bytes > 0 && sum_tx_bytes > cp.block.max_data_bytes {
-            return "block data exceeds MaxDataBytes"
-        }
-        ti++
-    }
-    if cp.block.max_block_bytes > 0 {
-        if len(types.encode_block_amino(blk)) > cp.block.max_block_bytes {
-            return "block exceeds MaxBlockBytes"
-        }
-    }
-    // Canonical PartSet header verification when validating a Proposal's PartSet
-    if expected_parts_hdr.total > 0 {
-        canon_ps := types.block_make_part_set(blk, types.BLOCK_PART_SIZE_BYTES)
-        canon_hdr := types.part_set_header(canon_ps)
-        if canon_hdr.total != expected_parts_hdr.total || !crypto.bytes_eq_ct(canon_hdr.hash, expected_parts_hdr.hash) {
-            return "non-canonical Proposal PartSetHeader"
-        }
-    }
-    if cur_height == 1 {
-        if len(blk.last_commit.precommits) != 0 || !types.block_id_is_zero(blk.last_commit.block_id) {
-            return "height 1 block must have empty LastCommit"
-        }
-        if blk.header.time_sec != genesis_sec || blk.header.time_nsec != genesis_nsec {
-            return "height 1 block time mismatch with genesis_time"
-        }
-    } else {
-        verr := types.verify_commit(valset_last, chain_id, last_bid, cur_height - 1, blk.last_commit)
-        if verr != "" {
-            return "invalid LastCommit: " + verr
-        }
-        if blk.header.time_sec < last_time_sec || (blk.header.time_sec == last_time_sec && blk.header.time_nsec <= last_time_nsec) {
-            return "block time is not strictly greater than last_block_time"
-        }
-        msec, mnsec := types.commit_median_time(blk.last_commit, valset_last)
-        if blk.header.time_sec != msec || blk.header.time_nsec != mnsec {
-            return "block time mismatch with LastCommit MedianTime"
-        }
-    }
-    return ""
-}
-
-func cons_append_block_disk(db_file str, blk Block, commit Commit) {
-    if db_file != "" {
-        line := crypto.bytes_to_hex(types.encode_block_amino(blk)) + "|" + crypto.bytes_to_hex(types.encode_commit_amino(commit))
-        _ = append_line_fsync(db_file, line)
-    }
+    return err
 }
 
 type ConsPeerConn struct {
@@ -3446,14 +3333,8 @@ func run_consensus_validator(
                 blk_r, be := types.decode_block_amino(blk_bz)
                 cm_r, ce := types.decode_commit_amino(cm_bz)
                 if be == "" && ce == "" && blk_r.header.height == last_height + 1 {
-                    ps_r := types.block_make_part_set(blk_r, types.BLOCK_PART_SIZE_BYTES)
-                    bid_r := BlockID{hash: types.block_hash(blk_r), parts_header: types.part_set_header(ps_r)}
                     // Verify persisted +2/3 Ed25519 commit certificate before replaying block!
-                    if len(cm_r.precommits) == 0 {
-                        print_str("[AION_CONS] STOP disk replay at H=" + i64_to_str(blk_r.header.height) + ": missing commit signatures\n")
-                        break
-                    }
-                    cverr := types.verify_commit(valset_cur, chain_id, bid_r, blk_r.header.height, cm_r)
+                    bid_r, cverr := consensus.verify_block_commit(valset_cur, chain_id, blk_r, cm_r)
                     if cverr != "" {
                         print_str("[AION_CONS] STOP disk replay at H=" + i64_to_str(blk_r.header.height) + ": invalid commit: " + cverr + "\n")
                         break
@@ -3636,6 +3517,7 @@ func run_consensus_validator(
         rpc_address: "tcp://127.0.0.1:" + i64_to_str(rpc_port),
     }
 
+    var disk_err str = ""
     for sig_shutdown_requested() == 0 {
         // 5a. Handle any pending slow/write HTTP RPC requests via per-request reply channels!
         slow_work, has_slow := chan_try_recv(pool.slow_req)
@@ -3990,10 +3872,9 @@ func run_consensus_validator(
                     var pv_tsec i64 = b_sec
                     var pv_tnsec i64 = b_nsec
                     if has_locked_block {
-                        var same_l i64 = 0
-                        if types.block_id_equals(bid_mine, locked_bid) { same_l = 1 }
-                        if !consensus.bft_lock_safety_can_prevote(locked_round, prop_pol_round, same_l) {
-                            pv_bid = locked_bid
+                        tgt, on_lock := consensus.lock_prevote_target(locked_round, locked_bid, bid_mine, prop_pol_round, pv_bid)
+                        pv_bid = tgt
+                        if on_lock {
                             pv_tsec = locked_block.header.time_sec
                             pv_tnsec = locked_block.header.time_nsec
                         }
@@ -4179,20 +4060,17 @@ func run_consensus_validator(
                                     breq_n := blockchain.encode_bc_msg(BlockchainWireMsg{kind: blockchain.BC_MSG_BLOCK_REQUEST, height: cur_height + 1, block: blockchain.empty_block()})
                                     _ = cons_peer_send_msg(mut pcur, p2p.CH_BLOCKCHAIN, breq_n)
                                 }
-                                // Verify (H, H+1) pair with FULL cons_validate_proposal_block + +2/3 Ed25519 commit verify BEFORE executing!
+                                // Block H is checked in full, with the +2/3 commit carried by H+1, BEFORE executing!
                                 if map_has(catchup_buf, cur_height) && map_has(catchup_buf, cur_height + 1) {
                                     blk_h := map_get(catchup_buf, cur_height)
                                     blk_h1 := map_get(catchup_buf, cur_height + 1)
-                                    ps_c := types.block_make_part_set(blk_h, types.BLOCK_PART_SIZE_BYTES)
-                                    bid_c := BlockID{hash: types.block_hash(blk_h), parts_header: types.part_set_header(ps_c)}
-                                    bverr := cons_validate_proposal_block(
-                                        blk_h, bid_c.hash, bid_c.parts_header, chain_id, cur_height,
+                                    bid_c, sync_err := consensus.validate_synced_block(
+                                        blk_h, blk_h1.last_commit, chain_id, cur_height,
                                         gen_sec, gen_nsec, last_time_sec, last_time_nsec, last_bid, last_total_txs,
                                         last_app_hash, last_results_hash, valset_last, valset_cur, valset_next, cp, allow_foreign_app_hash
                                     )
-                                    cverr := types.verify_commit(valset_cur, chain_id, bid_c, cur_height, blk_h1.last_commit)
-                                    if bverr != "" || cverr != "" {
-                                        print_str("[AION_CONS] REJECT_CATCHUP_BLOCK H=" + i64_to_str(cur_height) + " berr=" + bverr + " cerr=" + cverr + "\n")
+                                    if sync_err != "" {
+                                        print_str("[AION_CONS] REJECT_CATCHUP_BLOCK H=" + i64_to_str(cur_height) + " err=" + sync_err + "\n")
                                         _ = flush_stdout()
                                         map_del(mut catchup_buf, cur_height)
                                         map_del(mut catchup_buf, cur_height + 1)
@@ -4204,7 +4082,8 @@ func run_consensus_validator(
                                         last_results_hash = rh_c
                                         map_set(mut blocks_by_height, cur_height, format_tm2_block_result_json(blk_h, bid_c))
                                         map_set(mut raw_blocks_by_height, cur_height, blk_h)
-                                        cons_append_block_disk(blocks_db_path, blk_h, blk_h1.last_commit)
+                                        disk_err = cons_append_block_disk(blocks_db_path, blk_h, blk_h1.last_commit)
+                                        if disk_err != "" { break }
                                         cons_evict_committed_txs(mut pending_txs, mut pending_txs_seen, blk_h.txs)
                                         pending_txs_bytes = 0
                                         var pbi i64 = 0
@@ -4344,35 +4223,32 @@ func run_consensus_validator(
                     if eerr == "" {
                         if env.type_url == types.TYPE_URL_PROPOSAL_MSG {
                             p_in, pe := types.decode_proposal_msg_value(env.value)
-                            // Never jump_round on ProposalMessage; require 32-byte hashes, valid pol_round & MaxBlockPartsCount!
+                            // Never jump_round on ProposalMessage!
                             if pe == "" && p_in.height == cur_height && p_in.round == cur_round && !has_proposal {
-                                if p_in.pol_round >= -1 && p_in.pol_round < p_in.round &&
-                                   len(p_in.block_id.hash) == 32 && len(p_in.block_id.parts_header.hash) == 32 &&
-                                   p_in.block_id.parts_header.total > 0 && p_in.block_id.parts_header.total <= types.MAX_BLOCK_PARTS_COUNT {
-                                    psb_in, psbe_in := types.proposal_sign_bytes(chain_id, p_in)
-                                    if psbe_in == "" && crypto.ed25519_pubkey_verify(proposer_v.pub_key, psb_in, p_in.signature) {
-                                        cur_proposal = p_in
-                                        has_proposal = true
-                                        prop_block_checked = false
-                                        prop_parts = types.new_part_set_from_header(p_in.block_id.parts_header)
-                                        var bpi i64 = 0
-                                        for bpi < len(buffered_parts) {
-                                            _, _ = types.part_set_add_part(mut prop_parts, buffered_parts[bpi])
-                                            bpi++
-                                        }
-                                        buffered_parts = make([]Part, 0)
-                                        print_str("[AION_CONS] RECV_PROPOSAL height=" + i64_to_str(p_in.height) + " round=" + i64_to_str(p_in.round) + " pol=" + i64_to_str(p_in.pol_round) + " hash=" + crypto.bytes_to_hex(p_in.block_id.hash) + " sig=VALID\n")
-                                        _ = flush_stdout()
-                                        cons_broadcast_msg(peers, p2p.CH_CONS_DATA, pay, pi_rx)
-                                    } else {
-                                        print_str("[AION_CONS] REJECT_PROPOSAL invalid Ed25519 sig at H=" + i64_to_str(p_in.height) + " R=" + i64_to_str(p_in.round) + "\n")
-                                        _ = flush_stdout()
+                                perr := consensus.validate_proposal(chain_id, p_in, proposer_v.pub_key)
+                                if perr == "" {
+                                    cur_proposal = p_in
+                                    has_proposal = true
+                                    prop_block_checked = false
+                                    prop_parts = types.new_part_set_from_header(p_in.block_id.parts_header)
+                                    var bpi i64 = 0
+                                    for bpi < len(buffered_parts) {
+                                        _, _ = types.part_set_add_part(mut prop_parts, buffered_parts[bpi])
+                                        bpi++
                                     }
+                                    buffered_parts = make([]Part, 0)
+                                    print_str("[AION_CONS] RECV_PROPOSAL height=" + i64_to_str(p_in.height) + " round=" + i64_to_str(p_in.round) + " pol=" + i64_to_str(p_in.pol_round) + " hash=" + crypto.bytes_to_hex(p_in.block_id.hash) + " sig=VALID\n")
+                                    _ = flush_stdout()
+                                    cons_broadcast_msg(peers, p2p.CH_CONS_DATA, pay, pi_rx)
+                                } else {
+                                    print_str("[AION_CONS] REJECT_PROPOSAL " + perr + " at H=" + i64_to_str(p_in.height) + " R=" + i64_to_str(p_in.round) + "\n")
+                                    _ = flush_stdout()
                                 }
                             }
                         } else if env.type_url == types.TYPE_URL_BLOCK_PART_MSG {
                             bph, bpr, part_in, bpe := types.decode_block_part_msg_value(env.value)
-                            if bpe == "" && bph == cur_height && bpr == cur_round &&
+                            // In COMMIT the wanted block may be from an earlier round; the part proof still binds it.
+                            if bpe == "" && bph == cur_height && (bpr == cur_round || cur_step == CONS_STEP_COMMIT) &&
                                part_in.index >= 0 && part_in.index < types.MAX_BLOCK_PARTS_COUNT &&
                                len(part_in.bytes) <= types.BLOCK_PART_SIZE_BYTES &&
                                merkle.simple_proof_validate_basic(part_in.proof) == "" {
@@ -4434,8 +4310,10 @@ func run_consensus_validator(
                     }
                 }
             }
+            if disk_err != "" { break }
             pi_rx++
         }
+        if disk_err != "" { break }
 
         // Verified >1/3 (f+1) future-round catchup — preserves HeightVoteSet, locked_*, and valid_*!
         if jump_round > cur_round {
@@ -4472,7 +4350,7 @@ func run_consensus_validator(
                 print_str("[AION_CONS] BLOCK_DECODE_ERR: " + bde + "\n")
                 _ = flush_stdout()
             } else {
-                val_err := cons_validate_proposal_block(
+                val_err := consensus.validate_block(
                     blk_dec, cur_proposal.block_id.hash, cur_proposal.block_id.parts_header, chain_id, cur_height,
                     gen_sec, gen_nsec, last_time_sec, last_time_nsec, last_bid, last_total_txs,
                     last_app_hash, last_results_hash, valset_last, valset_cur, valset_next, cp, allow_foreign_app_hash
@@ -4508,20 +4386,12 @@ func run_consensus_validator(
             if found_me && !sent_prevote {
                 // Enforce Tendermint BFT2 PoL lock safety before prevoting!
                 if has_locked_block {
-                    var same_locked i64 = 0
-                    if has_prop_block && types.block_id_equals(cur_proposal.block_id, locked_bid) {
-                        same_locked = 1
-                    }
-                    var verified_pol_r i64 = -1
-                    if cur_proposal.pol_round > locked_round && cur_proposal.pol_round < cur_round && has_prop_block {
-                        pol_vs := consensus.hvs_prevotes(mut hvs, cur_proposal.pol_round)
-                        pol_maj, has_pol := types.vote_set_two_thirds_majority(pol_vs)
-                        if has_pol && types.block_id_equals(pol_maj, cur_proposal.block_id) {
-                            verified_pol_r = cur_proposal.pol_round
-                        }
-                    }
-                    if !consensus.bft_lock_safety_can_prevote(locked_round, verified_pol_r, same_locked) {
-                        vote_bid = locked_bid
+                    var cand_bid BlockID = types.zero_block_id()
+                    if has_prop_block { cand_bid = cur_proposal.block_id }
+                    pol_r := consensus.verified_pol_round(mut hvs, cur_proposal.pol_round, cand_bid, locked_round, cur_round)
+                    tgt, on_lock := consensus.lock_prevote_target(locked_round, locked_bid, cand_bid, pol_r, vote_bid)
+                    vote_bid = tgt
+                    if on_lock {
                         vt_sec = locked_block.header.time_sec
                         vt_nsec = locked_block.header.time_nsec
                     }
@@ -4677,8 +4547,9 @@ func run_consensus_validator(
         }
 
         // 5j. Check Precommit Quorum -> COMMIT BLOCK (never discarding a valid commit cert!) or ADVANCE ROUND!
-        pc_maj_bid, pc_has_maj := types.vote_set_two_thirds_majority(cur_precommits)
-        if pc_has_maj && !types.block_id_is_zero(pc_maj_bid) {
+        commit_round, pc_maj_bid, pc_has_commit := consensus.hvs_commit_majority(hvs)
+        _, pc_has_maj := types.vote_set_two_thirds_majority(cur_precommits)
+        if pc_has_commit {
             var have_commit_blk bool = false
             var commit_blk Block = prop_block
             if has_prop_block && types.block_id_equals(pc_maj_bid, cur_proposal.block_id) {
@@ -4704,7 +4575,7 @@ func run_consensus_validator(
                     }
                 }
             } else {
-                commit_obj, cerr_mk := types.vote_set_make_commit(cur_precommits)
+                commit_obj, cerr_mk := types.vote_set_make_commit(consensus.hvs_precommits(mut hvs, commit_round))
                 if cerr_mk == "" {
                     var sig_cnt i64 = 0
                     var si i64 = 0
@@ -4717,7 +4588,8 @@ func run_consensus_validator(
                     last_results_hash = rh_cm
                     map_set(mut blocks_by_height, cur_height, format_tm2_block_result_json(commit_blk, pc_maj_bid))
                     map_set(mut raw_blocks_by_height, cur_height, commit_blk)
-                    cons_append_block_disk(blocks_db_path, commit_blk, commit_obj)
+                    disk_err = cons_append_block_disk(blocks_db_path, commit_blk, commit_obj)
+                    if disk_err != "" { break }
                     cons_evict_committed_txs(mut pending_txs, mut pending_txs_seen, commit_blk.txs)
                     pending_txs_bytes = 0
                     var pbi2 i64 = 0
@@ -4729,7 +4601,7 @@ func run_consensus_validator(
                     last_height = cur_height
                     last_bid = pc_maj_bid
                     last_commit = commit_obj
-                    last_commit_round = cur_round
+                    last_commit_round = commit_round
                     last_total_txs = last_total_txs + len(commit_blk.txs)
                     last_time_sec = commit_blk.header.time_sec
                     last_time_nsec = commit_blk.header.time_nsec
@@ -4792,9 +4664,10 @@ func run_consensus_validator(
                     last_nrs_ms = round_start_ms
                 }
             }
-        } else if (pc_has_maj && types.block_id_is_zero(pc_maj_bid)) || types.vote_set_has_two_thirds_any(cur_precommits) {
+        } else if pc_has_maj || types.vote_set_has_two_thirds_any(cur_precommits) {
+            // Any majority left here is for nil: a block majority was handled above.
             var advance_round bool = false
-            if pc_has_maj && types.block_id_is_zero(pc_maj_bid) {
+            if pc_has_maj {
                 advance_round = true
             } else if precommit_wait_ms == 0 {
                 precommit_wait_ms = time_ms()
@@ -4843,6 +4716,7 @@ func run_consensus_validator(
         }
         _ = tcp_close(rpc_fd)
     }
+    if disk_err != "" { return 1 }
     return 0
 }
 

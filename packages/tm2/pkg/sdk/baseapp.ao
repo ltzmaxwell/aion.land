@@ -122,6 +122,9 @@ func run_ante_handler_multi_ex(
     alt_sdocs_1 []Bytes,
     alt_sdocs_2 []Bytes
 ) str {
+    if !ante_sig_count_valid(len(tx.signatures), TX_SIG_LIMIT) {
+        return "too many signatures"
+    }
     verr := std.tx_validate_basic(tx)
     if verr != "" {
         return verr

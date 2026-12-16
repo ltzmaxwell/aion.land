@@ -14,10 +14,13 @@ import "../store"
 // - `bank_mint_conserves`: proves balance & total-supply increase identically without overflow
 // - `bank_burn_conserves`: proves balance & total-supply decrease identically without underflow
 // - `ante_memo_len_valid`: enforces max memo bytes DoS cap
+// - `ante_sig_count_valid`: enforces max signatures per tx
 // - `ante_tx_size_gas_safe`: overflow-safe tx-size gas cost `len * cost_per_byte`
 
 const SDK_MAX_I64      i64 = 9223372036854775807
-const MAX_MEMO_CHARS   i64 = 256
+// Go's auth params defaults (memo in bytes): other values split tx results from Go.
+const MAX_MEMO_CHARS   i64 = 65536
+const TX_SIG_LIMIT     i64 = 7
 const MAX_TX_WIRE_SIZE i64 = 1048576 // 1 MiB
 const TX_SIZE_GAS_COST i64 = 10
 const ED25519_SIG_GAS  i64 = 1000
@@ -109,6 +112,21 @@ func ante_memo_len_valid(memo_len i64, max_chars i64) bool
         return false
     }
     if memo_len > max_chars {
+        return false
+    }
+    return true
+}
+
+// Go's TxSigLimit: at most `limit` signatures per tx.
+func ante_sig_count_valid(sig_count i64, limit i64) bool
+    nopanic
+    ensures result ==> (sig_count >= 0 && sig_count <= limit)
+    ensures (sig_count > limit) ==> !result
+{
+    if sig_count < 0 {
+        return false
+    }
+    if sig_count > limit {
         return false
     }
     return true

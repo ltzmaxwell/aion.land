@@ -230,6 +230,7 @@ echo "--- Building & Smoke-Testing CLI Binaries (gnoland, gnokey, gnoweb) ---"
 gnoland_out="$(./bin/gnoland start --chain-id aionland-smoke --smoke)"
 echo "  gnoland: $gnoland_out"
 [[ "$gnoland_out" == *"gnoland_smoke_ok"* ]] || { echo "FAIL: gnoland smoke"; exit 1; }
+AION_GNOLAND=./bin/gnoland bash scripts/consensus_disk_error_test.sh
 
 gnokey_out="$(./bin/gnokey addr alice test-seed && ./bin/gnokey cla sign test-seed "Aion CLA v1")"
 echo "  gnokey:  $gnokey_out"
