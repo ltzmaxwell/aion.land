@@ -637,51 +637,59 @@ func append_line_fsync(path str, line str) str {
     return ""
 }
 
-func persist_last_block_wal(wal_file str, nd Ref[GnoLandNode]) {
-    if wal_file != "" && !is_nil(nd) {
-        h := gnoland.gnoland_node_height(nd)
-        line, ok := gnoland.gnoland_bft_export_sync_block(nd, h)
-        if ok && len(line) > 0 {
-            werr := append_line_fsync(wal_file, line)
-            if werr != "" {
-                print_str("[wal] ERROR: " + werr + "\n")
-                _ = flush_stdout()
-            }
-        }
+// Saves the newest block to the log first, then to the block store and state.db.
+func save_tip_block(wal_file str, mut dbs Ref[DiskBlockStore], mut dkv Ref[DiskKV], nd Ref[GnoLandNode]) str {
+    h := gnoland.gnoland_node_height(nd)
+    line, has_line := gnoland.gnoland_bft_export_sync_block(nd, h)
+    if has_line && len(line) > 0 {
+        werr := append_line_fsync(wal_file, line)
+        if werr != "" { return werr }
+    }
+    blk, seen, ok := gnoland.gnoland_bft_tip_block_commit(nd)
+    if ok && blk.header.height > dbs.indexed_height {
+        berr := storage.disk_bs_save_block_indexed_only(mut dbs, blk, seen, true)
+        if berr != "" { return berr }
+    }
+    if is_nil(dkv) {
+        return ""
+    }
+    kerr := storage.disk_kv_set(mut dkv, str_to_bytes("latest_height"), str_to_bytes(i64_to_str(h)))
+    if kerr != "" { return kerr }
+    return storage.disk_kv_set(mut dkv, str_to_bytes("latest_app_hash"), nd.app.app_hash)
+}
+
+// Keeps the first error in dbs.save_err; the main loop stops on it.
+func persist_committed_block_all(wal_file str, mut dbs Ref[DiskBlockStore], mut dkv Ref[DiskKV], nd Ref[GnoLandNode]) {
+    if is_nil(nd) || is_nil(dbs) || dbs.save_err != "" {
+        return
+    }
+    err := save_tip_block(wal_file, mut dbs, mut dkv, nd)
+    if err != "" {
+        dbs.save_err = err
+        print_str("CRITICAL STOP: block " + i64_to_str(gnoland.gnoland_node_height(nd)) + " was not saved: " + err + "\n")
+        _ = flush_stdout()
     }
 }
 
-// Persists every committed block atomically to:
-// 1. `blocks.wal` (fsynced sync-wire log for Fast-Sync)
-// 2. `blockstore.db` + `blockstore.db.idx` (O(1) indexed CRC32C DiskBlockStore without RAM duplication)
-// 3. `state.db` (CRC32C-framed DiskKV storing latest height & app_hash with error reporting)
-func persist_committed_block_all(wal_file str, mut dbs Ref[DiskBlockStore], mut dkv Ref[DiskKV], nd Ref[GnoLandNode]) {
-    if !is_nil(nd) {
-        persist_last_block_wal(wal_file, nd)
-        if !is_nil(dbs) {
-            blk, seen, ok := gnoland.gnoland_bft_tip_block_commit(nd)
-            if ok && blk.header.height > dbs.indexed_height {
-                berr := storage.disk_bs_save_block_indexed_only(mut dbs, blk, seen, true)
-                if berr != "" {
-                    print_str("[disk_bs] ERROR: " + berr + "\n")
-                    _ = flush_stdout()
-                }
-            }
-        }
-        if !is_nil(dkv) {
-            h := gnoland.gnoland_node_height(nd)
-            kerr1 := storage.disk_kv_set(mut dkv, str_to_bytes("latest_height"), str_to_bytes(i64_to_str(h)))
-            if kerr1 != "" {
-                print_str("[disk_kv] ERROR setting latest_height: " + kerr1 + "\n")
-                _ = flush_stdout()
-            }
-            kerr2 := storage.disk_kv_set(mut dkv, str_to_bytes("latest_app_hash"), nd.app.app_hash)
-            if kerr2 != "" {
-                print_str("[disk_kv] ERROR setting latest_app_hash: " + kerr2 + "\n")
-                _ = flush_stdout()
-            }
-        }
+func block_save_failed(dbs Ref[DiskBlockStore]) bool {
+    return !is_nil(dbs) && dbs.save_err != ""
+}
+
+// Cuts the log back to its first `n` complete lines, so line h stays block h after a failed save.
+func trim_wal_lines(wal_file str, raw str, n i64) ([]str, str) {
+    all := gnoland.split_char(raw, 10)
+    var keep []str = make([]str, 0)
+    var out str = ""
+    var i i64 = 0
+    for i < n && i + 1 < len(all) {
+        push(mut keep, all[i])
+        out = out + all[i] + "\n"
+        i++
     }
+    if len(out) == len(raw) {
+        return keep, ""
+    }
+    return keep, storage.write_file_atomic(wal_file, str_to_bytes(out))
 }
 
 // Atomically fsyncs priv_validator_state.json BEFORE any consensus signature leaves this process!
@@ -692,7 +700,7 @@ func persist_pv_state(pv_state_file str, nd Ref[GnoLandNode]) str {
     return storage.save_priv_validator_state(pv_state_file, nd.cs.priv_val)
 }
 
-func replay_disk_wal(mut nd Ref[GnoLandNode], wal_file str) i64 {
+func replay_disk_wal(mut nd Ref[GnoLandNode], wal_file str, mut dbs Ref[DiskBlockStore]) i64 {
     if wal_file == "" {
         return 0
     }
@@ -716,6 +724,11 @@ func replay_disk_wal(mut nd Ref[GnoLandNode], wal_file str) i64 {
             }
             valid_out = valid_out + lines[i] + "\n"
             replayed = replayed + 1
+            // The block store is behind the log: fill it, or the next save would leave a gap.
+            blk, seen, ok := gnoland.gnoland_bft_tip_block_commit(nd)
+            if ok && !is_nil(dbs) && dbs.save_err == "" && blk.header.height > dbs.indexed_height {
+                dbs.save_err = storage.disk_bs_save_block_indexed_only(mut dbs, blk, seen, true)
+            }
         }
         i++
     }
@@ -785,7 +798,7 @@ func fast_sync_from_peers(
     for ci < len(cands) {
         cand := cands[ci]
         var next_h i64 = gnoland.gnoland_node_height(nd) + 1
-        for next_h <= cand.height {
+        for next_h <= cand.height && !block_save_failed(dbs) {
             c, frame := p2p_get_peer(p2p_transport, loc_nk, cand.peer, "/p2p/block?height=" + i64_to_str(next_h))
             if c != 200 || len(frame) == 0 {
                 break
@@ -5718,7 +5731,12 @@ func main() i64 {
             if wal_file != "" && file_exists(wal_file) {
                 wraw := file_read_text(wal_file)
                 if len(wraw) > 0 {
-                    wal_lines = gnoland.split_char(wraw, 10)
+                    kept, terr := trim_wal_lines(wal_file, wraw, dbs.indexed_height)
+                    if terr != "" {
+                        print_str("CRITICAL: cannot repair " + wal_file + ": " + terr + "\n")
+                        return 1
+                    }
+                    wal_lines = kept
                 }
             }
             var rs Ref[BftRestoreState] = gnoland.gnoland_bft_restore_init(nd)
@@ -5746,7 +5764,11 @@ func main() i64 {
             disk_bs_restored = rest_h
             tx_blocks_replayed = tx_rep
         } else {
-            replayed = replay_disk_wal(mut nd, wal_file)
+            replayed = replay_disk_wal(mut nd, wal_file, mut dbs)
+            if block_save_failed(dbs) {
+                print_str("CRITICAL: cannot fill the block store from the log: " + dbs.save_err + "\n")
+                return 1
+            }
         }
         // 2. Fast-Sync any missed blocks from live peers before binding/joining consensus!
         synced := fast_sync_from_peers(mut nd, p2p_transport, peers, p2p_port, wal_file, mut dbs, mut dkv)
@@ -5807,7 +5829,7 @@ func main() i64 {
         failover_ms := eff_block_ms * 2 + 1200
         stagger_sync_ms := eff_block_ms + 900 + val_idx * 300
 
-        for running && sig_shutdown_requested() == 0 {
+        for running && sig_shutdown_requested() == 0 && !block_save_failed(dbs) {
             var need_sync bool = false
             var snap_dirty bool = false
             pfd := tcp_accept_timeout(p2p_fd, 25)
@@ -5864,7 +5886,7 @@ func main() i64 {
 
             // Drain any pending slow/write RPC requests forwarded from worker threads (per-request reply channels!)
             var slow_drained i64 = 0
-            for slow_drained < 8 {
+            for slow_drained < 8 && !block_save_failed(dbs) {
                 slow_work, has_slow := chan_try_recv(rpc_pool.slow_req)
                 if !has_slow { break }
                 rresp, stop := handle_rpc_http(mut nd, tx_gossip_ch, len(peers), val_cnt, wal_file, pv_state_file, mut dbs, mut dkv, allow_shutdown, slow_work.raw)
@@ -5913,7 +5935,8 @@ func main() i64 {
             }
 
             has_pending := mempool.mp_size(nd.mempool) > 0
-            if (has_pending && (now_ms - last_block_ms) >= 120) || (now_ms - last_block_ms) >= eff_block_ms {
+            block_due := (has_pending && (now_ms - last_block_ms) >= 120) || (now_ms - last_block_ms) >= eff_block_ms
+            if block_due && !block_save_failed(dbs) {
                 if gnoland.gnoland_bft_is_proposer_round(nd, cur_round) {
                     var ts i64 = time_ms() / 1000
                     prev_ts := nd.cs.state.last_block_time_sec
@@ -5959,11 +5982,13 @@ func main() i64 {
             _ = thread_join(rpc_worker_tids[wt_i])
             wt_i++
         }
+        var status i64 = 0
+        if block_save_failed(dbs) { status = 1 }
         storage.disk_bs_close(mut dbs)
         storage.disk_kv_close(mut dkv)
         _ = tcp_close(rpc_fd)
         _ = tcp_close(p2p_fd)
-        return 0
+        return status
     }
     print_str("unknown command: " + cmd + "\n")
     return 1

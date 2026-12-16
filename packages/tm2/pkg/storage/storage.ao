@@ -728,6 +728,7 @@ type DiskBlockStore struct {
     write_off      i64
     indexed_height i64
     bs             Ref[BlockStore]
+    save_err       str // first failed save; the node must stop, later blocks cannot be saved
 }
 
 func push_be64(mut buf []u8, v u64) {
@@ -903,7 +904,7 @@ func disk_bs_open(path str) (Ref[DiskBlockStore], str) {
     }
     return new(DiskBlockStore{
         path: path, idx_path: idx_path, fd: fd, idx_fd: idx_fd,
-        write_off: valid_off, indexed_height: max_h, bs: bs,
+        write_off: valid_off, indexed_height: max_h, bs: bs, save_err: "",
     }), ""
 }
 
@@ -926,7 +927,7 @@ func disk_bs_open_indexed(path str) (Ref[DiskBlockStore], str) {
                     cand := new(DiskBlockStore{
                         path: path, idx_path: idx_path, fd: fd, idx_fd: idx_fd,
                         write_off: toff + tlen, indexed_height: th,
-                        bs: blockstore.new_block_store(),
+                        bs: blockstore.new_block_store(), save_err: "",
                     })
                     // Verify tail block frame magic + CRC32C + decoded height before trusting O(1) open
                     _, _, verr := disk_bs_load_block_indexed(cand, th)
