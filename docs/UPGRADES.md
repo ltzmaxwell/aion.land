@@ -12,8 +12,10 @@
    Then sign and broadcast `MsgScheduleUpgrade` for height `U` and rules version `v`:
 
    ```sh
-   gnokey maketx schedule-upgrade --remote <host:rpc_port> --broadcast <secret> <chain_id> <U> <v>
+   gnokey maketx schedule-upgrade --key <name> --remote <host:rpc_port> --broadcast <chain_id> <U> <v>
    ```
+
+   (Dev chains may pass a dev secret instead of `--key`: `... --broadcast <secret> <chain_id> <U> <v>`.)
 
    Any other signer is refused with `signer <addr> is not the upgrade_authority`. At the end of
    block `U` every binary writes `rules_version = v` into chain state.
@@ -32,7 +34,8 @@
 A binary that reaches an upgrade whose `rules_version` is above its `MAX_RULES` commits block
 `U`, writes no snapshot at `U`, logs
 `upgrade to rules_version v at height U needs a newer binary (this one supports up to MAX)`,
-and exits 1 before block `U+1`. Start the newer binary on the same home; state is identical.
+and exits 1 before block `U+1`. The same stop happens when it replays stored blocks or syncs
+past `U`: block `U+1` is refused. Start the newer binary on the same home; state is identical.
 
 ## Snapshot format
 
