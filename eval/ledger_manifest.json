@@ -15544,6 +15544,20 @@
       "verdict": "Clean"
     },
     {
+      "file": "map_delete_reset_gas.gno",
+      "corpus": "gnovm",
+      "bucket": "gnovm_top_general",
+      "gno_version": "0.9",
+      "pkgpath": "main",
+      "has_error": false,
+      "has_typecheck_error": false,
+      "has_realm": false,
+      "has_gas": true,
+      "has_stacktrace": false,
+      "sha256": "sha256:068d5d16cb45b5125106ec3131f868984186b44683342962dee2cec95e5f4ee4",
+      "verdict": "Clean"
+    },
+    {
       "file": "map_delete_reset_range.gno",
       "corpus": "gnovm",
       "bucket": "gnovm_top_general",
