@@ -113,7 +113,7 @@ ls "$TMP/node2/snapshots/" | grep -q '^10\.snap$' || fail "validator 2 wrote no 
 
 echo "[3/6] stop validator 2 (SIGTERM); the other three commit >= 3 blocks"
 stop_node 2
-TIP=$(( $(stat -f %z "$TMP/node2/blockstore.db.idx" 2>/dev/null || stat -c %s "$TMP/node2/blockstore.db.idx") / 24 ))
+TIP=$(( $(wc -c <"$TMP/node2/blockstore.db.idx") / 24 ))
 echo "  validator 2 stopped at height $TIP"
 send 1003
 incr
