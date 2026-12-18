@@ -1,0 +1,159 @@
+package gnoland
+
+import "../../../tm2/pkg/iavl"
+import "../../../tm2/pkg/store"
+import "../sdk/vm"
+
+// A node restored from disk skips empty blocks; it must end up exactly like a twin that ran them.
+
+// One block with a single alice -> bob send (alice's sequence `seq`).
+func twin_send_block(mut app Ref[GnoLandApp], h i64, seq i64) str {
+    var txs []Bytes = make([]Bytes, 0)
+    push(mut txs, snap_test_send("alice", 0, seq, "bob", 100 + h))
+    _, hx := snap_test_block(mut app, h, txs)
+    return hx
+}
+
+func twin_same_snapshot(a Ref[GnoLandApp], b Ref[GnoLandApp], what str) {
+    ea := encode_non_vm(a)
+    eb := encode_non_vm(b)
+    assert(bytes_to_hex(a.app_hash) == bytes_to_hex(b.app_hash), what + ": app hash")
+    assert(bytes_to_str(ea) == bytes_to_str(eb), what + ": snapshot bytes differ, lens " + i64_to_str(len(ea)) + "/" + i64_to_str(len(eb)))
+}
+
+// Restored: block 1, skip empty block 2, block 3 with a tx. Twin runs block 2 empty.
+func twin_gap_middle() (Ref[GnoLandApp], Ref[GnoLandApp]) {
+    var d Ref[GnoLandApp] = snap_test_app(snap_test_opts("twin", 0))
+    _, _ = snap_test_block(mut d, 1, snap_test_txs(1, 100))
+    base_ver := d.base.rms.last_commit_id.version - 1
+    var rd Ref[RootMultiStore] = d.base.rms
+    fast_forward_rms_version(mut rd, base_ver + 3 - 1, d.app_hash)
+    _ = twin_send_block(mut d, 3, 1)
+    var n Ref[GnoLandApp] = snap_test_app(snap_test_opts("twin", 0))
+    _, _ = snap_test_block(mut n, 1, snap_test_txs(1, 100))
+    _, _ = snap_test_block(mut n, 2, make([]Bytes, 0))
+    _ = twin_send_block(mut n, 3, 1)
+    return d, n
+}
+
+func test_restore_twin_gap_middle() {
+    d0, n0 := twin_gap_middle()
+    var d Ref[GnoLandApp] = d0
+    var n Ref[GnoLandApp] = n0
+    twin_same_snapshot(d, n, "gap in the middle")
+    assert(twin_send_block(mut d, 4, 2) == twin_send_block(mut n, 4, 2), "block 4 hash")
+    assert(twin_send_block(mut d, 5, 3) == twin_send_block(mut n, 5, 3), "block 5 hash")
+    twin_same_snapshot(d, n, "gap in the middle, two blocks later")
+}
+
+func test_restore_twin_gap_tip() {
+    var d Ref[GnoLandApp] = snap_test_app(snap_test_opts("twin", 0))
+    snap_test_history(mut d, 1, 2, 100)
+    base_ver := d.base.rms.last_commit_id.version - 2
+    var rd Ref[RootMultiStore] = d.base.rms
+    fast_forward_rms_version(mut rd, base_ver + 4, d.app_hash)
+    d.height = 4
+    var n Ref[GnoLandApp] = snap_test_app(snap_test_opts("twin", 0))
+    snap_test_history(mut n, 1, 2, 100)
+    _, _ = snap_test_block(mut n, 3, make([]Bytes, 0))
+    _, _ = snap_test_block(mut n, 4, make([]Bytes, 0))
+    twin_same_snapshot(d, n, "gap at the tip")
+    _, hd := snap_test_block(mut d, 5, snap_test_txs(3, 100))
+    _, hn := snap_test_block(mut n, 5, snap_test_txs(3, 100))
+    assert(hd == hn, "block 5 hash after the tip gap")
+}
+
+func twin_proof_str(ep ExistenceProof) str {
+    var s str = bytes_to_hex(ep.leaf.key) + "/" + bytes_to_hex(ep.leaf.value_hash) + "/" + i64_to_str(ep.leaf.version)
+    var i i64 = 0
+    for i < len(ep.path) {
+        p := ep.path[i]
+        s = s + "|" + i64_to_str(p.height) + "," + i64_to_str(p.size) + "," + i64_to_str(p.version) + "," + bytes_to_hex(p.left) + "," + bytes_to_hex(p.right)
+        i++
+    }
+    return s
+}
+
+func twin_absence_str(ap AbsenceProof, err str) str {
+    return err + ";" + bool_to_str(ap.has_left) + ":" + i64_to_str(ap.left_idx) + ":" + twin_proof_str(ap.left_proof) + ";" + bool_to_str(ap.has_right) + ":" + i64_to_str(ap.right_idx) + ":" + twin_proof_str(ap.right_proof)
+}
+
+func bool_to_str(b bool) str {
+    if b { return "1" }
+    return "0"
+}
+
+func test_restore_twin_old_heights() {
+    d, n := twin_gap_middle()
+    assert(len(d.base.rms.stores) == len(n.base.rms.stores), "store count")
+    var si i64 = 0
+    for si < len(d.base.rms.stores) {
+        name := d.base.rms.stores[si].name
+        td := d.base.rms.stores[si].tree
+        tn := n.base.rms.stores[si].tree
+        assert(td.version == tn.version && len(td.versions) == len(tn.versions), "versions of " + name)
+        ks0, _ := iavl.tree_range(td, make([]u8, 0), make([]u8, 0), false)
+        var ks []HashBytes = ks0
+        push(mut ks, HashBytes{data: str_to_bytes("~twin-missing")})
+        var v i64 = 0
+        for v <= td.version {
+            at := name + " v" + i64_to_str(v)
+            hd, okd := iavl.tree_hash_versioned(td, v)
+            hn, okn := iavl.tree_hash_versioned(tn, v)
+            assert(okd == okn && bytes_to_hex(hd) == bytes_to_hex(hn), "root hash of " + at)
+            var k i64 = 0
+            for k < len(ks) {
+                key := ks[k].data
+                vd, fd := iavl.tree_get_versioned(td, key, v)
+                vn, fn := iavl.tree_get_versioned(tn, key, v)
+                assert(fd == fn && bytes_to_hex(vd) == bytes_to_hex(vn), "versioned read of " + at)
+                _, pd, pfd := iavl.tree_get_with_proof(td, key, v)
+                _, pn, pfn := iavl.tree_get_with_proof(tn, key, v)
+                assert(pfd == pfn && twin_proof_str(pd) == twin_proof_str(pn), "existence proof of " + at)
+                ad, aed := iavl.tree_prove_absence(td, key, v)
+                an, aen := iavl.tree_prove_absence(tn, key, v)
+                assert(twin_absence_str(ad, aed) == twin_absence_str(an, aen), "absence proof of " + at)
+                qvd, qpd, qhd, qod := store.rms_query_with_proof(d.base.rms, name, key, v)
+                qvn, qpn, qhn, qon := store.rms_query_with_proof(n.base.rms, name, key, v)
+                assert(qod == qon && bytes_to_hex(qvd) == bytes_to_hex(qvn) && bytes_to_hex(qhd) == bytes_to_hex(qhn) && twin_proof_str(qpd) == twin_proof_str(qpn), "store query of " + at)
+                k++
+            }
+            v++
+        }
+        si++
+    }
+}
+
+// Node A runs blocks 1 (tx), 2 (empty), 3 (tx), 4 and 5 (empty); node B restores from A's block store.
+func twin_node() Ref[GnoLandNode] {
+    var gs GnoGenesisState = default_genesis_state("snap-1")
+    push(mut gs.balances, GenesisBalance{address: snap_test_addr("alice"), amount: vm.ugnot_coins(50000000), lock_until_height: 0})
+    push(mut gs.balances, GenesisBalance{address: snap_test_addr("bob"), amount: vm.ugnot_coins(20000000), lock_until_height: 0})
+    nd, _, err := new_inmemory_node("snap-1", gs, snap_test_opts("twin", 0))
+    assert(err == "", "node: " + err)
+    return nd
+}
+
+func twin_produce(mut nd Ref[GnoLandNode], h i64, tx Bytes, with_tx bool) {
+    if with_tx {
+        _, serr := gnoland_node_submit_tx(mut nd, tx.data)
+        assert(serr == "", "submit at " + i64_to_str(h) + ": " + serr)
+    }
+    blk, _, perr := gnoland_node_produce_block(mut nd, 1700000000 + h * 5)
+    assert(perr == "", "produce " + i64_to_str(h) + ": " + perr)
+    assert(blk.header.height == h && (len(blk.txs) == 1) == with_tx, "block " + i64_to_str(h) + " shape")
+}
+
+func test_restore_twin_real_path() {
+    var a Ref[GnoLandNode] = twin_node()
+    twin_produce(mut a, 1, snap_test_send("alice", 0, 0, "bob", 101), true)
+    twin_produce(mut a, 2, Bytes{data: make([]u8, 0)}, false)
+    twin_produce(mut a, 3, snap_test_send("alice", 0, 1, "bob", 103), true)
+    twin_produce(mut a, 4, Bytes{data: make([]u8, 0)}, false)
+    twin_produce(mut a, 5, Bytes{data: make([]u8, 0)}, false)
+    var b Ref[GnoLandNode] = twin_node()
+    tip, replayed, rerr := gnoland_bft_restore_from_disk_store(mut b, a.block_store, make([]str, 0))
+    assert(rerr == "" && tip == 5 && replayed == 2, "restore from disk: " + rerr)
+    assert(b.app.base.rms.last_commit_id.version == a.app.base.rms.last_commit_id.version, "commit version")
+    twin_same_snapshot(b.app, a.app, "restored node vs never-stopped node")
+}
