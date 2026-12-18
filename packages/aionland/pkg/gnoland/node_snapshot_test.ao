@@ -1,0 +1,164 @@
+package gnoland
+
+import "../../../tm2/pkg/bft/state"
+import "../../../tm2/pkg/bft/types"
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/sdk"
+import "../sdk/vm"
+
+func ns_test_node() Ref[GnoLandNode] {
+    nd0, _, err := new_testchain_node("nsnap-test", 0, 1, 26656)
+    assert(err == "", "testchain node")
+    var nd Ref[GnoLandNode] = nd0
+    var t i64 = 1
+    for t <= 3 {
+        if t == 3 {
+            // Block 3 carries a send, so its results hash is not the empty one.
+            pv_bob := testchain_dev_privkey("bob")
+            bob := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_bob))
+            charlie := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(testchain_dev_privkey("charlie")))
+            var signers []Address = make([]Address, 0)
+            push(mut signers, bob)
+            var msgs []MsgData = make([]MsgData, 0)
+            push(mut msgs, MsgData{type_url: sdk.TYPE_URL_MSG_SEND, signers: signers,
+                payload: sdk.encode_msg_send(MsgSend{from_address: bob, to_address: charlie, amount: vm.ugnot_coins(100)})})
+            tx := build_signed_tx(pv_bob, "nsnap-test", 1, 0, msgs, Fee{gas_wanted: 500000, gas_fee: Coin{denom: "ugnot", amount: 500}}, "s")
+            c, e := gnoland_node_submit_tx(mut nd, tx)
+            assert(e == "" && c.base.code == 0, "submit send: " + e)
+        }
+        _, _, berr := gnoland_node_produce_block(mut nd, 1700000000 + t)
+        assert(berr == "", "produce block")
+        t++
+    }
+    assert(len(nd.tx_res_list) == 1 && nd.tx_res_list[0].height == 3 && nd.tx_res_list[0].code == 0, "send delivered in block 3")
+    return nd
+}
+
+func test_node_snapshot_restore_matches_source() {
+    var src Ref[GnoLandNode] = ns_test_node()
+    bz := node_snapshot_encode(src)
+    ns, derr, fatal := node_snapshot_decode(bz)
+    assert(derr == "" && !fatal, "decode: " + derr)
+    assert(ns.height == 3 && len(ns.vals.validators) == 1, "height and validators")
+
+    nd0, _, err := new_testchain_node("nsnap-test", 0, 1, 26656)
+    assert(err == "", "fresh node")
+    var dst Ref[GnoLandNode] = nd0
+    blk, cm, ok := gnoland_bft_tip_block_commit(src)
+    assert(ok, "tip block")
+    rs, rerr := gnoland_bft_restore_from_snapshot(mut dst, ns, blk, cm)
+    assert(rerr == "", "restore: " + rerr)
+    _, _, ferr := gnoland_bft_restore_finish(mut dst, rs)
+    assert(ferr == "", "finish: " + ferr)
+    assert(bytes_to_str(encode_non_vm(dst.app)) == bytes_to_str(encode_non_vm(src.app)), "app snapshot bytes")
+    assert(types.block_id_equals(dst.cs.state.last_block_id, src.cs.state.last_block_id), "last block id")
+    empty_rh := bytes_to_hex(state.deliver_results_hash(make([]ResponseDeliverTx, 0)))
+    assert(bytes_to_hex(src.cs.state.last_results_hash) != empty_rh, "source results hash covers the send")
+    assert(bytes_to_hex(dst.cs.state.last_results_hash) == bytes_to_hex(src.cs.state.last_results_hash), "results hash")
+    h := src.tx_res_list[0].hash_hex
+    assert(map_has(dst.tx_res_idx, h) && dst.tx_res_list[map_get(dst.tx_res_idx, h)].height == 3, "tx by hash below the snapshot")
+    assert(len(dst.rpc_env.block_results) == len(src.rpc_env.block_results), "block results count")
+    assert(len(dst.rpc_env.tx_index) == 1 && dst.rpc_env.tx_index[0].tx_hash_hex == h, "rpc tx index")
+    var bi i64 = 0
+    for bi < len(src.rpc_env.block_results) {
+        a := src.rpc_env.block_results[bi]
+        b := dst.rpc_env.block_results[bi]
+        assert(a.height == b.height && len(a.deliver_txs) == len(b.deliver_txs), "block result entry")
+        bi++
+    }
+    assert(dst.cs.state.last_block_total_txs == src.cs.state.last_block_total_txs, "total txs")
+    _, _, e1 := gnoland_node_produce_block(mut src, 1700000010)
+    _, _, e2 := gnoland_node_produce_block(mut dst, 1700000010)
+    assert(e1 == "" && e2 == "", "next block")
+    assert(bytes_to_hex(src.app.app_hash) == bytes_to_hex(dst.app.app_hash), "app hash after the next block")
+}
+
+func test_node_snapshot_bad_version_and_body() {
+    var src Ref[GnoLandNode] = ns_test_node()
+    bz := node_snapshot_encode(src)
+    var bad []u8 = bz
+    bad[len(NODE_SNAP_MAGIC) + 1] = u8(57)
+    _, verr, vfatal := node_snapshot_decode(bad)
+    assert(vfatal && verr == "format version 9, this binary reads 2", "version: " + verr)
+    var v1 []u8 = bz
+    v1[len(NODE_SNAP_MAGIC) + 1] = u8(49)
+    _, v1err, v1fatal := node_snapshot_decode(v1)
+    assert(v1fatal && v1err == "format version 1, this binary reads 2", "version 1 body refused: " + v1err)
+    assert(node_snapshot_check(bz) == "" && node_snapshot_check(v1) != "" && node_snapshot_check(make([]u8, 0)) != "", "check")
+    var flip []u8 = bz
+    flip[len(flip) - 2] = u8(i64(flip[len(flip) - 2]) ^ 1)
+    _, ferr, ffatal := node_snapshot_decode(flip)
+    assert(!ffatal && ferr == "body sha256 differs from the header", "body: " + ferr)
+}
+
+func test_snapshot_due_skips_pending_validator_updates() {
+    var nd Ref[GnoLandNode] = ns_test_node()
+    d0, w0 := gnoland_snapshot_due(nd, 3, 0, 3, 0)
+    assert(d0 && w0 == "", "due at a multiple")
+    d1, _ := gnoland_snapshot_due(nd, 4, 3, 3, 0)
+    assert(!d1, "not due right after one")
+    v := nd.cs.state.validators.validators[0]
+    var app Ref[GnoLandApp] = nd.app
+    gnoland_queue_validator_update(mut app, ValidatorUpdate{address: v.address, pub_key: v.pub_key, power: 20})
+    d2, w2 := gnoland_snapshot_due(nd, 3, 0, 3, 0)
+    assert(!d2 && w2 == "validator updates pending", "no snapshot with pending validator updates")
+    app.pending_val_updates = make([]ValidatorUpdate, 0)
+    d3, _ := gnoland_snapshot_due(nd, 4, 0, 3, 0)
+    assert(d3, "written at the next height once nothing is pending")
+    d4, _ := gnoland_snapshot_due(nd, 4, 0, 0, 0)
+    assert(!d4, "interval 0 never writes")
+    d5, _ := gnoland_snapshot_due(nd, 4, 3, 3, 4)
+    assert(d5, "halt height always writes")
+}
+
+func test_parse_snapshot_heights_drops_bad_lines() {
+    hs, bad := parse_snapshot_heights("5\n10\n999999\nabc\n-3\n\n15\n", 20)
+    assert(bad == 3, "three bad lines, got " + i64_to_str(bad))
+    assert(len(hs) == 3 && hs[0] == 5 && hs[1] == 10 && hs[2] == 15, "valid heights kept")
+}
+
+func ns_ints(xs []i64) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(xs) {
+        out = out + i64_to_str(xs[i]) + ","
+        i++
+    }
+    return out
+}
+
+func ns_retain(hs str, st str, new_h i64, halt i64) str {
+    hl := split_char(hs, 44)
+    sl := split_char(st, 44)
+    var h []i64 = make([]i64, 0)
+    var s []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < len(hl) && i < len(sl) {
+        push(mut h, str_to_i64(hl[i]))
+        push(mut s, str_to_i64(sl[i]))
+        i++
+    }
+    keep, drop := gnoland_snapshot_retain(h, s, new_h, halt)
+    return "keep " + ns_ints(keep) + " drop " + ns_ints(drop)
+}
+
+func test_snapshot_retain_skips_bad_files() {
+    // status: 0 good, 1 bad (readable, fails header/sha256), 2 unreadable
+    r1 := ns_retain("25,30,35", "0,1,0", 40, 0)
+    assert(r1 == "keep 25,35,40, drop 30,", "bad 30 not counted: " + r1)
+    r2 := ns_retain("25,30,35,40", "0,1,0,0", 45, 25)
+    assert(r2 == "keep 25,35,40,45, drop 30,", "halt 25 kept: " + r2)
+    r3 := ns_retain("25,30,35,40", "0,1,0,0", 45, 0)
+    assert(r3 == "keep 35,40,45, drop 30,25,", "oldest good dropped: " + r3)
+}
+
+func test_snapshot_retain_keeps_unreadable_files() {
+    r1 := ns_retain("30,35,40", "0,2,0", 45, 0)
+    assert(r1 == "keep 30,35,40,45, drop ", "unreadable 35 kept and not counted: " + r1)
+    r2 := ns_retain("20,25,30,35,40", "0,0,0,2,0", 45, 0)
+    assert(r2 == "keep 30,35,40,45, drop 25,20,", "unreadable kept, two good kept: " + r2)
+    r3 := ns_retain("5,10,15", "1,2,0", 20, 0)
+    assert(r3 == "keep 10,15,20, drop 5,", "live case: unreadable 10 kept, bad 5 deleted: " + r3)
+    r4 := ns_retain("5,10,15", "3,0,0", 20, 0)
+    assert(r4 == "keep 10,15,20, drop ", "missing 5 leaves the list, nothing deleted: " + r4)
+}

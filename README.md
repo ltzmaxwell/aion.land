@@ -103,6 +103,7 @@ make tm2-sim-bug
 make tm2-verify
 make aionland-verify
 make gnosight-certs                      # Emit Ed25519-signed `aion/cert/v1` proof bundles for 3 top-level packages (gnovm + tm2/aionland facades = 860 obs; ephemeral key unless --sign-key/--pub-key passed) -> load into ltzmaxwell/gnosight
+bash scripts/verify_snapshot_restart.sh # 4 validators + full node: restart from the newest snapshot, catch up, refuse a bad snapshot version
 bash scripts/bench_storage_scale.sh      # 10,000-account + 500-block indexed compacting storage scale benchmark
 
 # Upstream Go interop & unified drift gates (requires upstream gnoland/gnokey + GNOROOT_DIR)
@@ -117,6 +118,16 @@ bash scripts/testchain.sh demo    # Realms + gnoprove reject/accept demo
 bash scripts/testchain.sh chaos   # Proposer-kill failover + Fast-Sync test
 bash scripts/testchain.sh down
 ```
+
+### Node snapshots
+
+`gnoland start --data-dir <dir>` writes `<dir>/snapshots/<height>.snap` atomically every `--snapshot-interval`
+blocks (default 100, `0` turns it off), keeps the newest 3 and never deletes a halt-height snapshot. A snapshot holds
+the app state and the consensus state the next block needs (validator sets with priorities, last block id, time,
+results hash, total txs); none is written while a validator change is pending. On start the node loads the newest
+snapshot whose app hash the stored chain confirms and re-executes only later blocks; a snapshot with an unknown
+format version stops the node with a message naming the file and both versions. `--full-node` runs a testchain
+node that holds no validator key and never votes.
 
 ## Licensing
 

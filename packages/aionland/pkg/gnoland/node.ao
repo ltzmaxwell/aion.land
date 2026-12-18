@@ -73,6 +73,8 @@ type GnoLandNode struct {
     committed_blocks []CommittedBlockRecord
     seen_votes       Map[str, str]
     evidence_pool    []GnoEvidenceRecord
+    snap_dir         str
+    snap_interval    i64
 }
 
 // Constructs and initializes a complete GnoLandNode from GenesisDoc + GnoGenesisState.
@@ -129,6 +131,8 @@ func new_gnoland_node(
         committed_blocks: make([]CommittedBlockRecord, 0),
         seen_votes: make(Map[str, str]),
         evidence_pool: make([]GnoEvidenceRecord, 0),
+        snap_dir: "",
+        snap_interval: 0,
     }), rep, ""
 }
 

@@ -113,6 +113,12 @@ jobs:
         working-directory: aion.land
         run: bash scripts/verify_aionland.sh
 
+      - name: "[3a/5] Snapshot Restart Gate (4 validators + full node, SIGTERM only)"
+        working-directory: aion.land
+        run: |
+          bash scripts/verify_snapshot_restart.sh | tee /tmp/aionland-snapshot-restart.log
+          grep -q SNAPSHOT_RESTART_PASS /tmp/aionland-snapshot-restart.log
+
       - name: "[3b/5] Export Ed25519-Signed GnoSight Proof Certificates (aion/cert/v1)"
         working-directory: aion.land
         run: bash scripts/export_gnosight_certs.sh --out-dir /tmp/aionland-gnosight-certs

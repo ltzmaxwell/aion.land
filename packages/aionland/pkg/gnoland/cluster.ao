@@ -276,6 +276,20 @@ func new_testchain_node(chain_id str, val_index i64, val_count i64, p2p_port i64
     return new_gnoland_node(gen, gs, opts, val_pv, p2p_nk, p2p_port)
 }
 
+// Testchain full node: same genesis, a key outside the validator set, so it never votes.
+func new_testchain_full_node(chain_id str, val_count i64, p2p_port i64) (Ref[GnoLandNode], ReplayReport, str) {
+    empty_rep := ReplayReport{txs_total: 0, txs_ok: 0, txs_failed: 0, first_err: ""}
+    if val_count < 1 || val_count >= TESTCHAIN_MAX_VALS {
+        return nil, empty_rep, "invalid val_count"
+    }
+    gen, gs := build_testchain_genesis(chain_id, val_count)
+    var opts AppOptions = default_app_options("full-" + i64_to_str(val_count))
+    opts.skip_genesis_sig_verify = true
+    var p2p_seed []u8 = make([]u8, 32)
+    p2p_seed[0] = u8(50 + val_count)
+    return new_gnoland_node(gen, gs, opts, testchain_val_privkey(chain_id, val_count), p2p.node_key_from_seed(p2p_seed), p2p_port)
+}
+
 // Boots a clean validator node with zero pre-installed demo realms or pre-funded accounts,
 // intended for loading upstream `--genesis-dir` (`genesis_balances.txt` + `genesis_params.toml`)
 // and deploying unmodified upstream flagship packages & realms at canonical paths!
@@ -461,6 +475,12 @@ func gnoland_bft_is_proposer_round(nd Ref[GnoLandNode], round i64) bool {
         return false
     }
     return consensus.cs_is_proposer(nd.cs, round)
+}
+
+func gnoland_bft_is_validator(nd Ref[GnoLandNode]) bool {
+    if is_nil(nd) || is_nil(nd.cs) || is_nil(nd.cs.priv_val) { return false }
+    _, _, ok := types.valset_get_by_address(nd.cs.state.validators, nd.cs.priv_val.address)
+    return ok
 }
 
 func gnoland_bft_is_proposer(nd Ref[GnoLandNode]) bool {
@@ -1062,6 +1082,8 @@ type BftRestoreState struct {
     tx_replayed i64
     restored_h  i64
     halted      str
+    snap_results     []u8
+    use_snap_results bool
 }
 
 func gnoland_bft_restore_init(nd Ref[GnoLandNode]) Ref[BftRestoreState] {
@@ -1079,6 +1101,8 @@ func gnoland_bft_restore_init(nd Ref[GnoLandNode]) Ref[BftRestoreState] {
         tx_replayed: 0,
         restored_h: 0,
         halted: "",
+        snap_results: make([]u8, 0),
+        use_snap_results: false,
     })
 }
 
@@ -1138,8 +1162,10 @@ func gnoland_bft_restore_apply(mut nd Ref[GnoLandNode], mut rs Ref[BftRestoreSta
         rpc.env_index_block_results(mut env, blk.header.height, blk.txs, d_res, e_resp)
         cur_d_res = d_res
         val_updates = e_resp.validator_updates
+        rs.use_snap_results = false
         rs.tx_replayed = rs.tx_replayed + 1
     } else {
+        rs.use_snap_results = false
         // Mirror EndBlocker empty-block gas price decay so restored nodes match live nodes' auth/gasprice.
         var app_r Ref[GnoLandApp] = nd.app
         if app_r.min_gas_price_amt > 1 {
@@ -1221,6 +1247,7 @@ func gnoland_bft_restore_finish(mut nd Ref[GnoLandNode], rs Ref[BftRestoreState]
     st.validators = rs.cur_vals
     st.next_validators = rs.cur_next
     st.last_results_hash = state.deliver_results_hash(rs.tip_d_res)
+    if rs.use_snap_results { st.last_results_hash = rs.snap_results }
     st.app_hash = nd.app.app_hash
     cs.state = st
     cs.height = tip_h + 1
