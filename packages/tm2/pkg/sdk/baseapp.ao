@@ -81,6 +81,7 @@ func baseapp_init_chain(mut app Ref[BaseApp], chain_id str, init_addrs []Address
         cms: cms,
         gas_meter: store.new_infinite_gas_meter(),
         is_check_tx: false,
+        rules_version: cms_rules_version(cms),
         events: make([]Event, 0),
     })
     params_set(mut ctx, "auth/max_memo_chars", i64_to_str(MAX_MEMO_CHARS))
@@ -374,6 +375,7 @@ func baseapp_run_tx(mut app Ref[BaseApp], tx_bytes []u8, is_check bool) (Respons
             cms: chk_branch,
             gas_meter: gm,
             is_check_tx: true,
+            rules_version: cms_rules_version(chk_branch),
             events: make([]Event, 0),
         })
         ante_err := run_ante_handler(mut chk_ctx, tx, len(tx_bytes), app.has_min_gp, app.min_gas_price)
@@ -397,6 +399,7 @@ func baseapp_run_tx(mut app Ref[BaseApp], tx_bytes []u8, is_check bool) (Respons
         cms: ante_branch,
         gas_meter: gm,
         is_check_tx: false,
+        rules_version: cms_rules_version(ante_branch),
         events: make([]Event, 0),
     })
     ante_err := run_ante_handler(mut ante_ctx, tx, len(tx_bytes), app.has_min_gp, app.min_gas_price)
@@ -415,6 +418,7 @@ func baseapp_run_tx(mut app Ref[BaseApp], tx_bytes []u8, is_check bool) (Respons
         cms: msg_branch,
         gas_meter: gm,
         is_check_tx: false,
+        rules_version: cms_rules_version(msg_branch),
         events: make([]Event, 0),
     })
     var vm Ref[GnoMachine] = app.vm

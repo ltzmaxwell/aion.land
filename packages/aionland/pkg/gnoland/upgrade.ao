@@ -1,5 +1,6 @@
 package gnoland
 
+import "../../../tm2/pkg/amino"
 import "../../../tm2/pkg/crypto"
 import "../../../tm2/pkg/sdk"
 import "../../../tm2/pkg/store"
@@ -10,45 +11,80 @@ import "../../../tm2/pkg/store"
 const UPG_KEY_AUTHORITY  str = "upgrade/authority"
 const UPG_KEY_AT_HEIGHT  str = "upgrade/at_height"
 const UPG_KEY_AT_VERSION str = "upgrade/at_version"
-const UPG_KEY_RULES      str = "upgrade/rules_version"
 
-// Rules versions this binary can run; a snapshot outside [MIN, MAX] is refused.
-const RULES_MIN_SUPPORTED i64 = 1
-const RULES_MAX_SUPPORTED i64 = 2
+const TYPE_URL_MSG_SCHEDULE_UPGRADE str = "/upgrade.MsgScheduleUpgrade"
 
-// The one gas constant v2 changes: a base charge per VM message (v1 had none).
-const GAS_VM_MSG_BASE_V2 i64 = 500
+// Rules versions this binary can run; build variants patch these two constants.
+const MIN_RULES i64 = 1
+const MAX_RULES i64 = 2
+
+type MsgScheduleUpgrade struct {
+    authority     Address
+    height        i64
+    rules_version i64
+}
+
+func encode_msg_schedule_upgrade(m MsgScheduleUpgrade) []u8 {
+    var buf []u8 = make([]u8, 0)
+    _ = amino.encode_field_key(mut buf, 1, amino.TYP3_BYTE_LENGTH)
+    amino.encode_byte_slice(mut buf, m.authority.data)
+    _ = amino.encode_field_key(mut buf, 2, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, m.height)
+    _ = amino.encode_field_key(mut buf, 3, amino.TYP3_VARINT)
+    amino.encode_varint(mut buf, m.rules_version)
+    return buf
+}
+
+func decode_msg_schedule_upgrade(buf []u8) (MsgScheduleUpgrade, str) {
+    empty := MsgScheduleUpgrade{authority: crypto.zero_address(), height: 0, rules_version: 0}
+    var m MsgScheduleUpgrade = empty
+    var off i64 = 0
+    for off < len(buf) {
+        fnum, typ, hlen, err := amino.decode_field_key_at(buf, off)
+        if err != "" { return empty, err }
+        off = off + hlen
+        if fnum == 1 && typ == amino.TYP3_BYTE_LENGTH {
+            bs, n, e := amino.decode_byte_slice_at(buf, off)
+            if e != "" { return empty, e }
+            a, ae := sdk.decode_addr_flex(bs)
+            if ae != "" { return empty, ae }
+            m.authority = a
+            off = off + n
+        } else if fnum == 2 && typ == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            m.height = v
+            off = off + n
+        } else if fnum == 3 && typ == amino.TYP3_VARINT {
+            v, n, e := amino.decode_varint_at(buf, off)
+            if e != "" { return empty, e }
+            m.rules_version = v
+            off = off + n
+        } else {
+            return empty, "unexpected field in MsgScheduleUpgrade"
+        }
+    }
+    return m, ""
+}
+
+func make_msg_schedule_upgrade_data(m MsgScheduleUpgrade) MsgData {
+    var signers []Address = make([]Address, 0)
+    push(mut signers, m.authority)
+    return MsgData{type_url: TYPE_URL_MSG_SCHEDULE_UPGRADE, signers: signers, payload: encode_msg_schedule_upgrade(m)}
+}
 
 func upg_parse_pos(s str) (i64, bool) {
     v, ok := snap_hdr_i64(s)
     return v, ok && v >= 1
 }
 
-// "" when rules_version rv can run on this binary, else the reason naming both bounds.
-func gnoland_rules_supported(rv i64) str {
-    if rv < RULES_MIN_SUPPORTED {
-        return "rules_version " + i64_to_str(rv) + " is below the oldest this binary supports (" +
-            i64_to_str(RULES_MIN_SUPPORTED) + ")"
-    }
-    if rv > RULES_MAX_SUPPORTED {
-        return "rules_version " + i64_to_str(rv) + " is above the newest this binary supports (" +
-            i64_to_str(RULES_MAX_SUPPORTED) + ")"
+// The node calls this at start with the state's rules_version: "" or the reason.
+func gnoland_rules_in_range(rv i64) str {
+    if rv < MIN_RULES || rv > MAX_RULES {
+        return "state rules_version " + i64_to_str(rv) + " is outside this binary's supported range " +
+            i64_to_str(MIN_RULES) + ".." + i64_to_str(MAX_RULES)
     }
     return ""
-}
-
-// Gas charged before a VM message runs, chosen by the chain's rules_version.
-func gnoland_rules_vm_msg_gas(rv i64) i64 {
-    if rv >= 2 { return GAS_VM_MSG_BASE_V2 }
-    return 0
-}
-
-func gnoland_cms_rules_version(cms Ref[CacheMultiStore]) i64 {
-    s, ok := sdk.cms_params_get(cms, UPG_KEY_RULES)
-    if !ok { return 1 }
-    v, vok := upg_parse_pos(s)
-    if !vok { return 1 }
-    return v
 }
 
 // Pending upgrade_at as (height, version); (0, 0) when none is scheduled.
@@ -62,43 +98,53 @@ func gnoland_cms_upgrade_at(cms Ref[CacheMultiStore]) (i64, i64) {
     return h, v
 }
 
-// MsgScheduleUpgrade handler: sets upgrade_at = (at_h, ver). Returns "" or why it is refused.
-func gnoland_schedule_upgrade(mut ctx Ref[Context], signer Address, at_h i64, ver i64) str {
+// MsgScheduleUpgrade handler: sets upgrade_at = (m.height, m.rules_version) or says why not.
+func gnoland_schedule_upgrade(mut ctx Ref[Context], m MsgScheduleUpgrade) str {
     auth, ok := sdk.params_get(ctx, UPG_KEY_AUTHORITY)
     if !ok || auth == "" {
         return "schedule upgrade refused: genesis sets no upgrade_authority"
     }
-    who := crypto.address_to_bech32(signer)
+    who := crypto.address_to_bech32(m.authority)
     if who != auth {
         return "schedule upgrade refused: signer " + who + " is not the upgrade_authority"
     }
-    if at_h <= ctx.block_height {
-        return "schedule upgrade refused: height " + i64_to_str(at_h) + " is not above the current height " +
+    if m.height <= ctx.block_height {
+        return "schedule upgrade refused: height " + i64_to_str(m.height) + " is not above the current height " +
             i64_to_str(ctx.block_height)
     }
-    cur := gnoland_cms_rules_version(ctx.cms)
-    if ver != cur + 1 {
-        return "schedule upgrade refused: rules_version " + i64_to_str(ver) + " is not the next after " + i64_to_str(cur)
+    cur := sdk.cms_rules_version(ctx.cms)
+    if m.rules_version <= cur {
+        return "schedule upgrade refused: rules_version " + i64_to_str(m.rules_version) +
+            " is not above the current rules_version " + i64_to_str(cur)
     }
     ph, pv := gnoland_cms_upgrade_at(ctx.cms)
     if ph > 0 {
-        return "schedule upgrade refused: an upgrade to rules_version " + i64_to_str(pv) + " is already set at height " +
+        return "schedule upgrade refused: an upgrade to rules_version " + i64_to_str(pv) + " is already scheduled at height " +
             i64_to_str(ph)
     }
-    sdk.params_set(mut ctx, UPG_KEY_AT_HEIGHT, i64_to_str(at_h))
-    sdk.params_set(mut ctx, UPG_KEY_AT_VERSION, i64_to_str(ver))
+    sdk.params_set(mut ctx, UPG_KEY_AT_HEIGHT, i64_to_str(m.height))
+    sdk.params_set(mut ctx, UPG_KEY_AT_VERSION, i64_to_str(m.rules_version))
     return ""
 }
 
-// EndBlock of the upgrade height: sets rules_version = v once and clears upgrade_at.
-// Returns the new version, or 0 when no upgrade is due at h.
-func gnoland_apply_due_upgrade(mut app Ref[GnoLandApp], h i64) i64 {
+// "" or the sentence the node halts on when the upgrade at h needs rules this binary lacks.
+func gnoland_upgrade_supported(v i64, h i64) str {
+    if v > MAX_RULES {
+        return "upgrade to rules_version " + i64_to_str(v) + " at height " + i64_to_str(h) +
+            " needs a newer binary (this one supports up to " + i64_to_str(MAX_RULES) + ")"
+    }
+    return ""
+}
+
+// EndBlock of block h: when upgrade_at is h, sets rules_version = v and clears upgrade_at.
+// Returns (v, check) where check is gnoland_upgrade_supported's sentence; (0, "") when none is due.
+func gnoland_apply_due_upgrade(mut app Ref[GnoLandApp], h i64) (i64, str) {
     var ba Ref[BaseApp] = app.base
     if is_nil(ba.deliver_cms) {
         ba.deliver_cms = store.rms_cache_multi_store(ba.rms)
     }
     at_h, ver := gnoland_cms_upgrade_at(ba.deliver_cms)
-    if at_h == 0 || at_h != h { return 0 }
+    if at_h == 0 || at_h != h { return 0, "" }
     var ctx Ref[Context] = new(Context{
         chain_id: ba.chain_id,
         block_height: h,
@@ -107,10 +153,11 @@ func gnoland_apply_due_upgrade(mut app Ref[GnoLandApp], h i64) i64 {
         gas_meter: store.new_infinite_gas_meter(),
         is_check_tx: false,
         events: make([]Event, 0),
+        rules_version: sdk.cms_rules_version(ba.deliver_cms),
     })
-    sdk.params_set(mut ctx, UPG_KEY_RULES, i64_to_str(ver))
+    sdk.params_set(mut ctx, sdk.PARAM_KEY_RULES_VERSION, i64_to_str(ver))
     sdk.params_set(mut ctx, UPG_KEY_AT_HEIGHT, "")
     sdk.params_set(mut ctx, UPG_KEY_AT_VERSION, "")
-    app.rules_version = ver
-    return ver
+    app.rules_version = sdk.cms_rules_version(ba.deliver_cms)
+    return ver, gnoland_upgrade_supported(ver, h)
 }

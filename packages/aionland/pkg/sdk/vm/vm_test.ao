@@ -16,6 +16,7 @@ func make_test_ctx(mut rms Ref[RootMultiStore], height i64, gas_limit i64) Ref[C
         cms: cms,
         gas_meter: store.new_gas_meter(gas_limit),
         is_check_tx: false,
+        rules_version: sdk.cms_rules_version(cms),
         events: make([]Event, 0),
     })
 }

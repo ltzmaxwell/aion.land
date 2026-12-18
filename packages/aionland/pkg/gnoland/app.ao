@@ -40,7 +40,7 @@ type GnoLandApp struct {
     pending_val_updates []ValidatorUpdate
     upgrade_halt_height i64
     evidence_slashed    i64
-    rules_version       i64 // chain state (D5); selects gas/VM rules
+    rules_version       i64 // copy of the params store value, refilled at BeginBlock and snapshot load
 }
 
 func default_app_options(moniker str) AppOptions {
@@ -91,10 +91,6 @@ func gnoland_init_chain(mut app Ref[GnoLandApp], gs GnoGenesisState) (ReplayRepo
     if verr != "" {
         return empty_rep, verr
     }
-    rerr := gnoland_rules_supported(1)
-    if rerr != "" {
-        return empty_rep, "cannot start from genesis (rules_version 1): " + rerr
-    }
     app.genesis = gs
     var base_app Ref[BaseApp] = app.base
     base_app.chain_id = gs.chain_id
@@ -108,6 +104,7 @@ func gnoland_init_chain(mut app Ref[GnoLandApp], gs GnoGenesisState) (ReplayRepo
         cms: cms,
         gas_meter: store.new_infinite_gas_meter(),
         is_check_tx: false,
+        rules_version: sdk.cms_rules_version(cms),
         events: make([]Event, 0),
     })
     sdk.params_set(mut ctx, "auth/max_memo_chars", i64_to_str(sdk.MAX_MEMO_CHARS))
@@ -170,6 +167,7 @@ func gnoland_credit_genesis_balances(mut app Ref[GnoLandApp], sheet str) (i64, s
         cms: cms,
         gas_meter: store.new_infinite_gas_meter(),
         is_check_tx: false,
+        rules_version: sdk.cms_rules_version(cms),
         events: make([]Event, 0),
     })
     var i i64 = 0
@@ -196,7 +194,7 @@ func gnoland_block_refusal(app Ref[GnoLandApp], h i64) str {
     if app.upgrade_halt_height > 0 && h >= 1 && !upgrades.upgrades_height_in_range(h, 1, app.upgrade_halt_height) {
         return "upgrade halt_height reached"
     }
-    return gnoland_rules_supported(app.rules_version)
+    return ""
 }
 
 func gnoland_begin_block(mut app Ref[GnoLandApp], req RequestBeginBlock) ResponseBeginBlock {
@@ -209,7 +207,9 @@ func gnoland_begin_block(mut app Ref[GnoLandApp], req RequestBeginBlock) Respons
     }
     app.height = req.header.height
     app.block_gas_used = 0
-    return sdk.baseapp_begin_block(mut app.base, req)
+    resp := sdk.baseapp_begin_block(mut app.base, req)
+    app.rules_version = sdk.cms_rules_version(app.base.deliver_cms)
+    return resp
 }
 
 // Unified Msg Router: handles both TM2 Bank MsgSend and all 5 GnoVM messages!
@@ -242,20 +242,22 @@ func gnoland_run_msgs(mut app Ref[GnoLandApp], mut ctx Ref[Context], msgs []MsgD
                   m.type_url == vm.TYPE_URL_MSG_RUN ||
                   m.type_url == vm.TYPE_URL_MSG_ENABLEPKG ||
                   m.type_url == vm.TYPE_URL_MSG_REJECTPKG {
-            base_gas := gnoland_rules_vm_msg_gas(app.rules_version)
-            if base_gas > 0 {
-                var vgm Ref[GasMeter] = ctx.gas_meter
-                vgerr := store.gas_consume(mut vgm, base_gas, "vmMsgBase")
-                if vgerr != "" {
-                    return "", vgerr
-                }
-            }
             var vmk Ref[VMKeeper] = app.vmk
             out, verr := vm.vm_process_msg(mut vmk, mut ctx, m)
             if verr != "" {
                 return "", verr
             }
             last_out = out
+        } else if m.type_url == TYPE_URL_MSG_SCHEDULE_UPGRADE {
+            su, derr := decode_msg_schedule_upgrade(m.payload)
+            if derr != "" {
+                return "", derr
+            }
+            serr := gnoland_schedule_upgrade(mut ctx, su)
+            if serr != "" {
+                return "", serr
+            }
+            last_out = ""
         } else {
             return "", "unknown message route: " + m.type_url
         }
@@ -292,6 +294,10 @@ func gnoland_hydrate_tx_signers(tx_in Tx) (Tx, str) {
                 dm, err := vm.decode_msg_reject_package(m.payload)
                 if err != "" { return tx, err }
                 push(mut m.signers, dm.caller)
+            } else if m.type_url == TYPE_URL_MSG_SCHEDULE_UPGRADE {
+                dm, err := decode_msg_schedule_upgrade(m.payload)
+                if err != "" { return tx, err }
+                push(mut m.signers, dm.authority)
             }
         }
         push(mut msgs, m)
@@ -495,6 +501,12 @@ func gnoland_msg_amino_json(m MsgData) (str, bool) {
             "\",\"pkg_path\":\"" + gnoland_amino_json_escape(dm.pkg_path) +
             "\",\"reason\":\"" + gnoland_amino_json_escape(dm.reason) + "\"}", true
     }
+    if m.type_url == TYPE_URL_MSG_SCHEDULE_UPGRADE {
+        dm, err := decode_msg_schedule_upgrade(m.payload)
+        if err != "" { return "", false }
+        return "{\"@type\":\"/upgrade.MsgScheduleUpgrade\",\"authority\":\"" + crypto.address_to_bech32(dm.authority) +
+            "\",\"height\":\"" + i64_to_str(dm.height) + "\",\"rules_version\":\"" + i64_to_str(dm.rules_version) + "\"}", true
+    }
     return "", false
 }
 
@@ -657,6 +669,7 @@ func gnoland_apply_genesis_params(mut app Ref[GnoLandApp], toml_raw str) (i64, s
         cms: cms,
         gas_meter: store.new_infinite_gas_meter(),
         is_check_tx: false,
+        rules_version: sdk.cms_rules_version(cms),
         events: make([]Event, 0),
     })
     lines := split_char(toml_raw, 10)
@@ -916,6 +929,12 @@ func gnoland_validate_msgs_basic(msgs []MsgData) str {
             }
         } else if m.type_url == sdk.TYPE_URL_MSG_PARAM {
             if len(m.payload) == 0 { return "empty MsgSetParam payload" }
+        } else if m.type_url == TYPE_URL_MSG_SCHEDULE_UPGRADE {
+            su, derr := decode_msg_schedule_upgrade(m.payload)
+            if derr != "" { return derr }
+            if len(su.authority.data) != 20 || su.height < 1 || su.rules_version < 1 {
+                return "invalid MsgScheduleUpgrade"
+            }
         } else if m.type_url == vm.TYPE_URL_MSG_ADDPKG {
             dm, derr := vm.decode_msg_add_package(m.payload)
             if derr != "" { return derr }
@@ -1006,6 +1025,7 @@ func gnoland_simulate_tx(mut app Ref[GnoLandApp], tx_bytes []u8) (ResponseBase, 
         cms: sim_branch,
         gas_meter: gm,
         is_check_tx: false,
+        rules_version: sdk.cms_rules_version(sim_branch),
         events: make([]Event, 0),
     })
     // Charge txSize + sigVerify baseline gas to mirror real AnteHandler
@@ -1071,6 +1091,7 @@ func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_
             cms: chk_branch,
             gas_meter: gm,
             is_check_tx: true,
+            rules_version: sdk.cms_rules_version(chk_branch),
             events: make([]Event, 0),
         })
         if !skip_sig {
@@ -1098,6 +1119,7 @@ func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_
             cms: ante_branch,
             gas_meter: gm,
             is_check_tx: false,
+            rules_version: sdk.cms_rules_version(ante_branch),
             events: make([]Event, 0),
         })
         sdocs1, sdocs2 := gnoland_amino_sign_docs_multi_for_cms(ante_branch, ba_del.chain_id, tx)
@@ -1118,6 +1140,7 @@ func gnoland_run_tx(mut app Ref[GnoLandApp], tx_bytes []u8, is_check bool, skip_
         cms: msg_branch,
         gas_meter: gm,
         is_check_tx: false,
+        rules_version: sdk.cms_rules_version(msg_branch),
         events: make([]Event, 0),
     })
 
@@ -1192,10 +1215,13 @@ func gnoland_end_block_tail(mut app Ref[GnoLandApp], h i64, resp ResponseEndBloc
         }
         app.pending_val_updates = make([]ValidatorUpdate, 0)
     }
-    nv := gnoland_apply_due_upgrade(mut app, h)
+    nv, ncheck := gnoland_apply_due_upgrade(mut app, h)
     if nv > 0 {
         var uattrs []EventAttribute = make([]EventAttribute, 0)
         push(mut uattrs, EventAttribute{key: "rules_version", value: i64_to_str(nv)})
+        if ncheck != "" {
+            push(mut uattrs, EventAttribute{key: "needs_binary", value: ncheck})
+        }
         push(mut r.base.events, Event{kind: "upgrade_applied", attrs: uattrs})
     }
     if app.upgrade_halt_height > 0 && h >= app.upgrade_halt_height {
