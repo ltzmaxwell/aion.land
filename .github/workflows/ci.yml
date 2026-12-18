@@ -72,6 +72,22 @@ jobs:
           python3 scripts/gnoprove_fuzz.py ./bin/gnovm 1000 1
           python3 scripts/gnovm_test.py interrealm
           python3 scripts/gnovm_test.py core_
+          python3 scripts/gnovm_test.py map_delete
+          printf '#!/bin/sh\nexec %s/bin/gnovm --engine=ast "$@"\n' "$PWD" > /tmp/gnovm-ast && chmod +x /tmp/gnovm-ast
+          python3 scripts/gnovm_test.py --runner /tmp/gnovm-ast map_delete
+          python3 - <<'PY'
+          # eval/ledger.py --verify has no filter: grade the map_delete entries (Output and // Gas:) with its grader.
+          import hashlib, json, os, sys
+          sys.path.insert(0, "eval"); import ledger as L
+          ents = [e for e in json.load(open(L.MANIFEST_PATH))["entries"] if e["file"].startswith("map_delete")]
+          assert len(ents) >= 6, len(ents)
+          for e in ents:
+              full = os.path.join(L.UPSTREAM_FILES, e["file"]); raw = open(full, "rb").read()
+              assert e["sha256"] == "sha256:" + hashlib.sha256(raw).hexdigest(), e["file"]
+              ok, why = L.run_and_grade_gnovm("./bin/gnovm", full, L.parse_filetest(raw.decode()))
+              assert ok, (e["file"], why)
+          print("MAP_DELETE_LEDGER_OK", len(ents))
+          PY
           python3 - <<'PY'
           import subprocess
           out = subprocess.check_output(["./bin/gnovm", "packages/gnovm/tests/files/milestone_d_natives.gno"]).decode()
