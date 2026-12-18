@@ -79,7 +79,12 @@ func test_node_snapshot_bad_version_and_body() {
     var bad []u8 = bz
     bad[len(NODE_SNAP_MAGIC) + 1] = u8(57)
     _, verr, vfatal := node_snapshot_decode(bad)
-    assert(vfatal && verr == "format version 9, this binary reads 1", "version: " + verr)
+    assert(vfatal && verr == "format version 9, this binary reads 2", "version: " + verr)
+    var v1 []u8 = bz
+    v1[len(NODE_SNAP_MAGIC) + 1] = u8(49)
+    _, v1err, v1fatal := node_snapshot_decode(v1)
+    assert(v1fatal && v1err == "format version 1, this binary reads 2", "version 1 body refused: " + v1err)
+    assert(node_snapshot_check(bz) == "" && node_snapshot_check(v1) != "" && node_snapshot_check(make([]u8, 0)) != "", "check")
     var flip []u8 = bz
     flip[len(flip) - 2] = u8(i64(flip[len(flip) - 2]) ^ 1)
     _, ferr, ffatal := node_snapshot_decode(flip)
@@ -110,4 +115,33 @@ func test_parse_snapshot_heights_drops_bad_lines() {
     hs, bad := parse_snapshot_heights("5\n10\n999999\nabc\n-3\n\n15\n", 20)
     assert(bad == 3, "three bad lines, got " + i64_to_str(bad))
     assert(len(hs) == 3 && hs[0] == 5 && hs[1] == 10 && hs[2] == 15, "valid heights kept")
+}
+
+func ns_ints(xs []i64) str {
+    var out str = ""
+    var i i64 = 0
+    for i < len(xs) {
+        out = out + i64_to_str(xs[i]) + ","
+        i++
+    }
+    return out
+}
+
+func test_snapshot_retain_skips_bad_files() {
+    var hs []i64 = make([]i64, 0)
+    var good []bool = make([]bool, 0)
+    push(mut hs, 25)
+    push(mut good, true)
+    push(mut hs, 30)
+    push(mut good, false)
+    push(mut hs, 35)
+    push(mut good, true)
+    keep, drop := gnoland_snapshot_retain(hs, good, 40, 0)
+    assert(ns_ints(keep) == "25,35,40," && ns_ints(drop) == "30,", "bad 30 not counted: keep " + ns_ints(keep) + " drop " + ns_ints(drop))
+    push(mut hs, 40)
+    push(mut good, true)
+    k2, d2 := gnoland_snapshot_retain(hs, good, 45, 25)
+    assert(ns_ints(k2) == "25,35,40,45," && ns_ints(d2) == "30,", "halt 25 kept: keep " + ns_ints(k2) + " drop " + ns_ints(d2))
+    k3, d3 := gnoland_snapshot_retain(hs, good, 45, 0)
+    assert(ns_ints(k3) == "35,40,45," && ns_ints(d3) == "30,25,", "oldest good dropped: keep " + ns_ints(k3) + " drop " + ns_ints(d3))
 }

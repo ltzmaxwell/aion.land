@@ -204,7 +204,7 @@ STATUS=0
 wait "${PIDS[2]}" || STATUS=$?
 PIDS[2]=""
 [[ "$STATUS" -ne 0 ]] || fail "exit status 0 on a bad snapshot version"
-grep -F "$SNAP" "$TMP/node2.log" | grep -q "99" && grep -F "$SNAP" "$TMP/node2.log" | grep -q "reads 1" ||
+grep -F "$SNAP" "$TMP/node2.log" | grep -q "99" && grep -F "$SNAP" "$TMP/node2.log" | grep -q "reads 2" ||
     fail "log does not name $SNAP and both versions: $(tail -n 3 "$TMP/node2.log")"
 echo "  exit $STATUS: $(grep -F "$SNAP" "$TMP/node2.log" | head -n 1)"
 

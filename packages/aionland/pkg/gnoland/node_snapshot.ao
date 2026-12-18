@@ -8,7 +8,8 @@ import "../../../tm2/pkg/store"
 // the consensus state the next block needs and the app snapshot (snapshot.ao) as one string.
 
 const NODE_SNAP_MAGIC str = "AIONNODESNAP"
-const NODE_SNAP_FORMAT_VERSION i64 = 1
+// 2: adds the RPC tx and block-result indexes.
+const NODE_SNAP_FORMAT_VERSION i64 = 2
 
 type NodeSnapshot struct {
     height        i64
@@ -413,4 +414,46 @@ func gnoland_snapshot_due(nd Ref[GnoLandNode], h i64, newest i64, interval i64, 
     if h != halt && !(last_mult >= interval && newest < last_mult) { return false, "" }
     if gnoland_snapshot_blocked(nd) { return false, "validator updates pending" }
     return true, ""
+}
+
+// "" when the header names this format version and the body sha256 matches.
+func node_snapshot_check(bz []u8) str {
+    hdr, at := snap_split_header(bz)
+    if at < 0 || len(hdr) != 4 || hdr[0] != NODE_SNAP_MAGIC { return "not an AIONNODESNAP snapshot" }
+    fv, ok := snap_hdr_i64(hdr[1])
+    if !ok || fv != NODE_SNAP_FORMAT_VERSION { return "format version " + hdr[1] }
+    if sha256_hex(bytes_to_str(bz[at:len(bz)])) != hdr[3] { return "body sha256 differs from the header" }
+    return ""
+}
+
+// Splits listed heights (ascending) into kept and deleted after writing new_h: keeps new_h, the
+// halt-height one and the 2 newest good older ones; bad ones never count toward the 3.
+func gnoland_snapshot_retain(hs []i64, good []bool, new_h i64, halt i64) ([]i64, []i64) {
+    var rev []i64 = make([]i64, 0)
+    var drop []i64 = make([]i64, 0)
+    var regular i64 = 1
+    var i i64 = len(hs) - 1
+    for i >= 0 {
+        oh := hs[i]
+        ok := i < len(good) && good[i]
+        if oh != new_h {
+            if halt > 0 && oh == halt && ok {
+                push(mut rev, oh)
+            } else if ok && regular < 3 {
+                push(mut rev, oh)
+                regular++
+            } else {
+                push(mut drop, oh)
+            }
+        }
+        i = i - 1
+    }
+    var keep []i64 = make([]i64, 0)
+    i = len(rev) - 1
+    for i >= 0 {
+        push(mut keep, rev[i])
+        i = i - 1
+    }
+    push(mut keep, new_h)
+    return keep, drop
 }

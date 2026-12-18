@@ -722,29 +722,20 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
         print_str("[snapshot] warn: cannot write " + path + ": " + werr + "\n")
         return
     }
-    var keep []i64 = make([]i64, 0)
-    var drop []i64 = make([]i64, 0)
-    var regular i64 = 1
-    var i i64 = len(old) - 1
-    for i >= 0 {
-        oh := old[i]
-        if oh != h {
-            if (halt > 0 && oh == halt) || regular < 3 {
-                push(mut keep, oh)
-                if !(halt > 0 && oh == halt) { regular++ }
-            } else {
-                push(mut drop, oh)
-            }
-        }
-        i = i - 1
+    var good []bool = make([]bool, 0)
+    var gi i64 = 0
+    for gi < len(old) {
+        gp := nd.snap_dir + "/" + i64_to_str(old[gi]) + ".snap"
+        push(mut good, file_exists(gp) && gnoland.node_snapshot_check(str_to_bytes(file_read_text(gp))) == "")
+        gi++
     }
+    keep, drop := gnoland.gnoland_snapshot_retain(old, good, h, halt)
     var list str = ""
-    i = len(keep) - 1
-    for i >= 0 {
+    var i i64 = 0
+    for i < len(keep) {
         list = list + i64_to_str(keep[i]) + "\n"
-        i = i - 1
+        i++
     }
-    list = list + i64_to_str(h) + "\n"
     lerr := storage.write_file_atomic(nd.snap_dir + "/heights", str_to_bytes(list))
     if lerr != "" {
         print_str("[snapshot] warn: cannot write the snapshot list: " + lerr + "\n")
