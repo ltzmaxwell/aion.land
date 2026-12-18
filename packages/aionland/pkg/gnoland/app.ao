@@ -1229,11 +1229,7 @@ func gnoland_end_block_tail(mut app Ref[GnoLandApp], h i64, resp ResponseEndBloc
         }
         push(mut r.base.events, Event{kind: "upgrade_applied", attrs: uattrs})
     }
-    if app.upgrade_halt_height > 0 && h >= app.upgrade_halt_height {
-        var attrs []EventAttribute = make([]EventAttribute, 0)
-        push(mut attrs, EventAttribute{key: "halt_height", value: i64_to_str(app.upgrade_halt_height)})
-        push(mut r.base.events, Event{kind: "upgrade_halt", attrs: attrs})
-    }
+    // The halt height is an operator setting (D8): the node layer acts on it, never a response.
     return r
 }
 
