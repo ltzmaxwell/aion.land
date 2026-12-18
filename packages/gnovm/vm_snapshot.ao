@@ -1964,3 +1964,48 @@ func vm_snapshot_decode(mut r Ref[VsRd]) []Ref[GnoMachine] {
     }
     return out
 }
+
+// =========================================================================
+// 4. Test probes (read only)
+// =========================================================================
+
+// Encodes `ms` and decodes the result: how many function-decl records carry `name`.
+func vm_snapshot_fdecl_records(ms []Ref[GnoMachine], name str) i64 {
+    var b []u8 = make([]u8, 0)
+    vm_snapshot_encode(mut b, ms)
+    var r Ref[VsRd] = new(VsRd{bz: b, pos: 0, err: ""})
+    var d Ref[VsDec] = new(VsDec{})
+    for r.err == "" {
+        kind := vs_r_i64(mut r)
+        if r.err != "" || kind == VS_K_END { break }
+        vs_d_record(mut r, mut d, kind)
+    }
+    var n i64 = 0
+    var i i64 = 0
+    for i < len(d.fdecls) {
+        if d.fdecls[i].name == name { n++ }
+        i++
+    }
+    return n
+}
+
+// Pairs (first cell, later cell) of heap cells that hold the same value object.
+func vm_heap_shared_pairs(m Ref[GnoMachine]) []i64 {
+    var ids IdMap = idmap_new()
+    var out []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < len(m.heap) {
+        v := m.heap[i]
+        if !is_nil(v) {
+            first, ok := idmap_get(ids, v)
+            if ok {
+                push(mut out, first)
+                push(mut out, i)
+            } else {
+                _ = idmap_put(mut ids, v, i)
+            }
+        }
+        i++
+    }
+    return out
+}

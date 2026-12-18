@@ -567,3 +567,215 @@ func test_snapshot_decodes_every_commit_path() {
     _, hg7 := snap_test_block(mut g3, 7, snap_test_txs(4, 100))
     assert(hf7 == hg7, "restored tip commits block 7 like the original")
 }
+
+// =========================================================================
+// VM state (T5): A never snapshotted, S encoded at block k, B decoded from S.
+// =========================================================================
+
+type SnapStep struct {
+    h   i64
+    who str
+    msg MsgData
+}
+
+func snap_vm_deploy(h i64, who str, path str, src str) SnapStep {
+    var files []MemFile = make([]MemFile, 0)
+    var name str = path
+    var i i64 = 0
+    for i < len(path) {
+        if str_byte(path, i) == 47 { name = str_slice(path, i + 1, len(path)) }
+        i++
+    }
+    push(mut files, MemFile{name: name + ".gno", body: src})
+    m := vm.make_msg_add_package_data(VMMsgAddPackage{creator: snap_test_addr(who),
+        pkg: MemPackage{name: name, path: path, files: files}, send: make([]Coin, 0), max_deposit: vm.ugnot_coins(5000000)})
+    return SnapStep{h: h, who: who, msg: m}
+}
+
+func snap_vm_call(h i64, who str, path str, fname str, arg str) SnapStep {
+    var args []str = make([]str, 0)
+    if arg != "" { push(mut args, arg) }
+    m := vm.make_msg_call_data(VMMsgCall{caller: snap_test_addr(who), send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: path, func_name: fname, args: args})
+    return SnapStep{h: h, who: who, msg: m}
+}
+
+func snap_vm_send(h i64, who str, to str, amt i64) SnapStep {
+    var cs []Coin = make([]Coin, 0)
+    push(mut cs, Coin{denom: ugnot.DENOM, amount: amt})
+    return SnapStep{h: h, who: who, msg: sdk.make_msg_send_data(MsgSend{from_address: snap_test_addr(who), to_address: snap_test_addr(to), amount: cs})}
+}
+
+// A pseudo step run before the txs of block h: "!inert_on" / "!inert_off" (bob approves).
+func snap_vm_hook(h i64, what str) SnapStep {
+    return SnapStep{h: h, who: what, msg: sdk.make_msg_send_data(MsgSend{from_address: snap_test_addr("alice"), to_address: snap_test_addr("bob"), amount: make([]Coin, 0)})}
+}
+
+func snap_vm_tx(who str, seq i64, msg MsgData) Bytes {
+    pv := snap_test_key(who)
+    var acc i64 = 0
+    if who == "bob" { acc = 1 }
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, msg)
+    fee := Fee{gas_wanted: 50000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    sdoc := sdk.tx_sign_doc_bytes("snap-1", acc, seq, fee, msgs, "")
+    sig, _ := crypto.ed25519_privkey_sign(pv, sdoc)
+    var sigs []Signature = make([]Signature, 0)
+    push(mut sigs, Signature{pub_key: crypto.ed25519_privkey_pubkey(pv), signature: sig})
+    return Bytes{data: sdk.encode_tx(Tx{msgs: msgs, fee: fee, signatures: sigs, memo: ""})}
+}
+
+// Runs block h; returns "code|gas|data" per tx, then the commit hash.
+func snap_vm_block(mut app Ref[GnoLandApp], h i64, steps []SnapStep) []str {
+    var vk Ref[VMKeeper] = app.vmk
+    var i i64 = 0
+    for i < len(steps) {
+        if steps[i].h == h && steps[i].who == "!inert_on" { vm.vm_set_inert_mode(mut vk, true, snap_test_addr("bob")) }
+        if steps[i].h == h && steps[i].who == "!inert_off" { vm.vm_set_inert_mode(mut vk, false, snap_test_addr("bob")) }
+        i++
+    }
+    hdr := ABCIHeader{chain_id: "snap-1", height: h, time_sec: 1700000000 + h * 5, num_txs: 0, total_txs: 0, app_hash: app.app_hash, proposer_address: crypto.zero_address()}
+    bb := gnoland_begin_block(mut app, RequestBeginBlock{hash: make([]u8, 0), header: hdr})
+    assert(bb.base.code == 0, "begin block " + i64_to_str(h) + ": " + bb.base.log)
+    var out []str = make([]str, 0)
+    i = 0
+    for i < len(steps) {
+        st := steps[i]
+        if st.h == h && (st.who == "alice" || st.who == "bob") {
+            var seq i64 = 0
+            var j i64 = 0
+            for j < i {
+                if steps[j].who == st.who { seq++ }
+                j++
+            }
+            d := gnoland_deliver_tx(mut app, RequestDeliverTx{tx: snap_vm_tx(st.who, seq, st.msg).data})
+            push(mut out, i64_to_str(d.base.code) + "|" + i64_to_str(d.gas_used) + "|" + bytes_to_str(d.base.data) + "|" + d.base.log)
+        }
+        i++
+    }
+    _ = gnoland_end_block(mut app, RequestEndBlock{height: h})
+    c := gnoland_commit(mut app)
+    push(mut out, bytes_to_hex(c.data))
+    return out
+}
+
+func snap_vm_run(mut app Ref[GnoLandApp], from_h i64, to_h i64, steps []SnapStep) []str {
+    var out []str = make([]str, 0)
+    var h i64 = from_h
+    for h <= to_h {
+        res := snap_vm_block(mut app, h, steps)
+        var i i64 = 0
+        for i < len(res) {
+            push(mut out, i64_to_str(h) + ":" + res[i])
+            i++
+        }
+        h++
+    }
+    return out
+}
+
+func snap_vm_same_out(a []str, b []str, what str) {
+    assert(len(a) == len(b), what + ": tx count")
+    var i i64 = 0
+    for i < len(a) {
+        assert(a[i] == b[i], what + ": A '" + a[i] + "' vs B '" + b[i] + "'")
+        i++
+    }
+}
+
+func snap_vm_same_prog1(pa Ref[BcProgram], pb Ref[BcProgram], what str) {
+    assert(is_nil(pa) == is_nil(pb), what + ": program presence")
+    if is_nil(pa) { return }
+    assert(len(pa.funcs) == len(pb.funcs), what + ": len(prog.funcs) " + i64_to_str(len(pa.funcs)) + " vs " + i64_to_str(len(pb.funcs)))
+    assert(len(pa.code) == len(pb.code), what + ": len(prog.code)")
+    ka := map_keys(pa.func_by_key)
+    kb := map_keys(pb.func_by_key)
+    assert(len(ka) == len(kb), what + ": func_by_key size")
+    var i i64 = 0
+    for i < len(ka) {
+        assert(ka[i] == kb[i] && map_get(pa.func_by_key, ka[i]) == map_get(pb.func_by_key, kb[i]), what + ": func_by_key " + ka[i])
+        i++
+    }
+}
+
+func snap_vm_same_prog(a Ref[GnoLandApp], b Ref[GnoLandApp]) {
+    snap_vm_same_prog1(a.vmk.machine.bc_prog, b.vmk.machine.bc_prog, "keeper machine")
+    snap_vm_same_prog1(a.base.vm.bc_prog, b.base.vm.bc_prog, "base machine")
+}
+
+// A and S run blocks 1..k; B is a fresh app decoded from S's snapshot. Returns (A, B, snapshot).
+func snap_vm_setup(steps []SnapStep, k i64) (Ref[GnoLandApp], Ref[GnoLandApp], []u8) {
+    opts := snap_test_opts("snap-a", 0)
+    var a Ref[GnoLandApp] = snap_test_app(opts)
+    var s Ref[GnoLandApp] = snap_test_app(opts)
+    oa := snap_vm_run(mut a, 1, k, steps)
+    os := snap_vm_run(mut s, 1, k, steps)
+    snap_vm_same_out(oa, os, "history")
+    bz := encode_non_vm(s)
+    var b Ref[GnoLandApp] = new_gnoland_app(opts)
+    err := decode_non_vm(bz, opts, mut b)
+    assert(err == "", "decode: " + err)
+    assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(bz), "B re-encodes to the same bytes")
+    assert(bytes_to_hex(a.app_hash) == bytes_to_hex(b.app_hash), "app hash at k")
+    snap_vm_same_prog(a, b)
+    return a, b, bz
+}
+
+// Blocks k+1..n on A and B: same results, gas and app hashes; same programs after.
+func snap_vm_continue(mut a Ref[GnoLandApp], mut b Ref[GnoLandApp], steps []SnapStep, k i64, n i64) []str {
+    oa := snap_vm_run(mut a, k + 1, n, steps)
+    ob := snap_vm_run(mut b, k + 1, n, steps)
+    snap_vm_same_out(oa, ob, "after restore")
+    snap_vm_same_prog(a, b)
+    return oa
+}
+
+func snap_vm_ok(out []str, what str) {
+    var i i64 = 0
+    for i < len(out) {
+        parts := str_find(out[i], ":0|")
+        last := str_find(out[i], "|")
+        assert(last < 0 || parts >= 0, what + ": tx failed: " + out[i])
+        i++
+    }
+}
+
+// The value a package-level variable names, through env and heap.
+func snap_vm_global(m Ref[GnoMachine], path str, name str) Ref[GnoVal] {
+    p := map_get(m.pkgs, path)
+    e := m.envs[p.env_id]
+    return m.heap[map_get(e.vars, name)]
+}
+
+const SNAP_CNT_SRC str = "package cnt\n\nvar n int\n\nfunc Inc(d string) string {\n\tn = n + len(d)\n\treturn Get()\n}\n\nfunc Get() string {\n\treturn \"n=\" + itoa(n)\n}\n\nfunc itoa(x int) string {\n\tif x == 0 {\n\t\treturn \"0\"\n\t}\n\ts := \"\"\n\tfor x > 0 {\n\t\ts = string(rune(48+x%10)) + s\n\t\tx = x / 10\n\t}\n\treturn s\n}\n"
+
+func test_snapshot_round_trip_same_app_hash() {
+    var steps []SnapStep = make([]SnapStep, 0)
+    push(mut steps, snap_vm_send(1, "alice", "bob", 1234))
+    push(mut steps, snap_vm_deploy(2, "alice", "gno.land/r/snap/cnt", SNAP_CNT_SRC))
+    push(mut steps, snap_vm_call(3, "alice", "gno.land/r/snap/cnt", "Inc", "ab"))
+    push(mut steps, snap_vm_call(4, "bob", "gno.land/r/snap/cnt", "Inc", "abc"))
+    push(mut steps, snap_vm_call(5, "alice", "gno.land/r/snap/cnt", "Inc", "abcd"))
+    push(mut steps, snap_vm_call(6, "bob", "gno.land/r/snap/cnt", "Inc", "x"))
+    push(mut steps, snap_vm_send(7, "alice", "bob", 99))
+    push(mut steps, snap_vm_call(8, "alice", "gno.land/r/snap/cnt", "Inc", "yz"))
+    a0, b0, _ := snap_vm_setup(steps, 5)
+    var a Ref[GnoLandApp] = a0
+    var b Ref[GnoLandApp] = b0
+    qe := gnoland_query(mut a, RequestQuery{path: "vm/qeval", data: str_to_bytes("gno.land/r/snap/cnt.Get()"), height: 0, prove: false})
+    qb := gnoland_query(mut b, RequestQuery{path: "vm/qeval", data: str_to_bytes("gno.land/r/snap/cnt.Get()"), height: 0, prove: false})
+    assert(qe.base.code == 0 && str_find(bytes_to_str(qe.value), "n=9") >= 0, "qeval on A: " + bytes_to_str(qe.value) + qe.base.log)
+    assert(bytes_to_str(qe.value) == bytes_to_str(qb.value), "qeval A vs B")
+    var who []str = make([]str, 0)
+    push(mut who, "alice")
+    push(mut who, "bob")
+    var i i64 = 0
+    for i < len(who) {
+        b32 := crypto.address_to_bech32(snap_test_addr(who[i]))
+        assert(snap_test_query(mut a, "bank/balances/" + b32) == snap_test_query(mut b, "bank/balances/" + b32), "balance of " + who[i])
+        i++
+    }
+    out := snap_vm_continue(mut a, mut b, steps, 5, 8)
+    snap_vm_ok(out, "round trip")
+    assert(len(out) == 6, "3 txs and 3 hashes after k")
+}
