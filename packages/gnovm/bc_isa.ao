@@ -409,6 +409,7 @@ type BcRangeState struct {
     idx      i64
     byte_pos i64
     limit    i64
+    keys     []str // map key order at range start; inserts may compact map_keys
 }
 
 type BcFrame struct {

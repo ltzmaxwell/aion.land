@@ -1807,7 +1807,7 @@ func eval_lvalue_with_container(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i6
             nc := heap_alloc(mut m, zv)
             map_set(mut bv.map_entries, k, nc)
             map_set(mut bv.map_key_cells, k, heap_alloc(mut m, val_copy(mut m, iv)))
-            push(mut bv.map_keys, k)
+            map_order_add(mut m, mut bv, k)
             return nc, ccell
         }
         return -1, -1
@@ -9157,8 +9157,9 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
             }
         } else if rx.kind == 8 {
             var idx i64 = 0
-            for idx < len(rx.map_keys) {
-                k := rx.map_keys[idx]
+            rks := rx.map_keys
+            for idx < len(rks) {
+                k := rks[idx]
                 if map_has(rx.map_entries, k) == 0 {
                     idx++
                     continue

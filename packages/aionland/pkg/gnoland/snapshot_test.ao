@@ -867,6 +867,42 @@ func test_snapshot_closures_and_methods() {
     assert(str_find(out[0], "|12,7,4|") >= 0, "closure, method and imported func after restore: " + out[0])
 }
 
+const SNAP_MAP_SRC str = "package mp\n\nvar m = map[string]int{}\n\nfunc Put(k string) string {\n\tm[k] = len(k)\n\treturn List()\n}\n\nfunc Del(k string) string {\n\tdelete(m, k)\n\treturn List()\n}\n\nfunc List() string {\n\ts := \"\"\n\tfor k := range m {\n\t\ts += k + \",\"\n\t}\n\treturn s\n}\n"
+
+// A realm map with a deleted key across the snapshot: B lists keys in A's order, each once.
+func test_snapshot_map_delete_reset_order() {
+    var steps []SnapStep = make([]SnapStep, 0)
+    push(mut steps, snap_vm_deploy(1, "alice", "gno.land/r/snap/mp", SNAP_MAP_SRC))
+    push(mut steps, snap_vm_call(2, "alice", "gno.land/r/snap/mp", "Put", "a"))
+    push(mut steps, snap_vm_call(3, "alice", "gno.land/r/snap/mp", "Put", "b"))
+    push(mut steps, snap_vm_call(4, "alice", "gno.land/r/snap/mp", "Put", "c"))
+    push(mut steps, snap_vm_call(5, "bob", "gno.land/r/snap/mp", "Del", "b"))
+    push(mut steps, snap_vm_call(6, "bob", "gno.land/r/snap/mp", "Put", "b"))
+    push(mut steps, snap_vm_call(7, "alice", "gno.land/r/snap/mp", "Del", "a"))
+    push(mut steps, snap_vm_call(8, "alice", "gno.land/r/snap/mp", "Put", "a"))
+    a0, b0, _ := snap_vm_setup(steps, 5)
+    var a Ref[GnoLandApp] = a0
+    var b Ref[GnoLandApp] = b0
+    out := snap_vm_continue(mut a, mut b, steps, 5, 8)
+    snap_vm_ok(out, "map order")
+    var all str = ""
+    var i i64 = 0
+    for i < len(out) {
+        all = all + out[i] + "\n"
+        i++
+    }
+    assert(str_find(all, "|a,c,b,|") >= 0, "re-set key moves to the end once: " + all)
+    assert(str_find(all, "|c,b,a,|") >= 0, "second delete and re-set: " + all)
+    va := snap_vm_global(a.vmk.machine, "gno.land/r/snap/mp", "m")
+    vb := snap_vm_global(b.vmk.machine, "gno.land/r/snap/mp", "m")
+    assert(len(va.map_keys) == len(vb.map_keys), "same key list length on A and B")
+    i = 0
+    for i < len(va.map_keys) {
+        assert(va.map_keys[i] == vb.map_keys[i], "same key order on A and B at " + i64_to_str(i))
+        i++
+    }
+}
+
 func test_snapshot_compile_history() {
     var steps []SnapStep = make([]SnapStep, 0)
     push(mut steps, snap_vm_hook(1, "!inert_on"))

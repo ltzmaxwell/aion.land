@@ -3519,7 +3519,7 @@ func bc_exec_loop(
                                 ecid = heap_alloc(mut m, zv)
                                 map_set(mut mref.map_entries, ks, ecid)
                                 map_set(mut mref.map_key_cells, ks, heap_alloc(mut m, val_copy(mut m, iv)))
-                                push(mut mref.map_keys, ks)
+                                map_order_add(mut m, mut mref, ks)
                             }
                             push(mut stack, val_ptr(ecid, "*" + mref.elem_type))
                         }
@@ -4247,7 +4247,9 @@ func bc_exec_loop(
                         rlim = str_to_i64(str_slice(rx.type_name, 2, rb))
                     }
                 }
-                push(mut fr.ranges, new(BcRangeState{kind: rkind, target: rx, idx: 0, byte_pos: 0, limit: rlim}))
+                var rkeys []str = make([]str, 0)
+                if rkind == 3 { rkeys = rx.map_keys }
+                push(mut fr.ranges, new(BcRangeState{kind: rkind, target: rx, idx: 0, byte_pos: 0, limit: rlim, keys: rkeys}))
             }
         case BC_RANGE_NEXT:
             if len(fr.ranges) == 0 {
@@ -4317,7 +4319,7 @@ func bc_exec_loop(
             } else if rs.kind == 3 {
                 var found i64 = 0
                 for rs.idx < rs.limit {
-                    k := rs.target.map_keys[rs.idx]
+                    k := rs.keys[rs.idx]
                     rs.idx = rs.idx + 1
                     if map_has(rs.target.map_entries, k) == 1 {
                         var kv Ref[GnoVal] = val_str(k)
