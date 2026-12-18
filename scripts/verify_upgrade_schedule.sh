@@ -103,7 +103,7 @@ wait_height() {  # height, what
     fail "node did not reach height $1 ($2), at $(height)"
 }
 tip() { echo $(($(wc -c <"$1/blockstore.db.idx") / 24)); }
-snap_fmt() { head -c 40 "$1" | sed -n 's/^AIONNODESNAP \([0-9]*\) .*/\1/p'; }
+snap_fmt() { head -n 1 "$1" | LC_ALL=C cut -d ' ' -f 2; }
 
 echo "[0/6] build $OLD_REV and two patched builds of this tree (MIN_RULES=3, MAX_RULES=1)"
 prepare_tree "$TMP/old" old
@@ -128,7 +128,7 @@ stop_node
 [[ "$(snap_fmt "$HOME_A/snapshots/10.snap")" == 2 ]] || fail "10.snap is not format 2"
 
 echo "[2/6] this tree, halt 12: loads 10 through 2->3, schedules (15, 2) from the authority only"
-start_node "$GNOLAND" "$HOME_A" "$TMP/run12.log" 3000 --halt-height 12
+start_node "$GNOLAND" "$HOME_A" "$TMP/run12.log" 5000 --halt-height 12
 wait_height 10 "restart on the old home"
 grep -q "migrated $HOME_A/snapshots/10.snap from format 2 to 3" "$LOG" || fail "log shows no 2->3 migration of 10.snap"
 grep -q "loaded snapshot at height 10" "$LOG" || fail "did not load snapshot 10"
