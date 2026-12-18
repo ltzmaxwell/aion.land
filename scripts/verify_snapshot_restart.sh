@@ -107,6 +107,9 @@ tx "addpkg" addpkg --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-charl
 incr
 send 1002
 incr
+wait_height 1 6 "validator 1's first snapshot"
+# A bad line in validator 1's snapshot list must not stop its later snapshots.
+printf '999999\njunk\n' >>"$TMP/node1/snapshots/heights"
 wait_height 2 12 "height 12"
 ls "$TMP/node2/snapshots/" | grep -q '^10\.snap$' || fail "validator 2 wrote no snapshot at height 10: $(ls "$TMP/node2/snapshots/" 2>&1 | tr '\n' ' ')"
 [[ ! -d "$TMP/node4/snapshots" ]] || [[ -z "$(ls "$TMP/node4/snapshots")" ]] || fail "full node wrote snapshots with --snapshot-interval 0"
@@ -130,6 +133,23 @@ REEXEC="$(sed -n 's/.*re-executed \([0-9]*\) blocks.*/\1/p' "$TMP/node2.log" | h
 [[ -n "$REEXEC" && "$REEXEC" -le 3 && "$REEXEC" -eq $((TIP - LOADED)) ]] ||
     fail "re-executed '$REEXEC' blocks, want $((TIP - LOADED)) (tip $TIP - snapshot $LOADED) and <= 3"
 echo "  loaded snapshot at height $LOADED, re-executed $REEXEC blocks, fast-synced to $(height 2)"
+wait_height 4 "$(height 2)" "full node catch-up"
+# Lookups at or below the snapshot answer like the full node, which ran every block.
+OLD_TXS="$(rpc 4 "/txs?limit=100" | python3 -c 'import json,sys
+for t in json.load(sys.stdin):
+    if t["height"] <= int(sys.argv[1]): print(t["hash"])' "$LOADED")"
+[[ -n "$OLD_TXS" ]] || fail "no tx at or below the snapshot height $LOADED"
+for th in $OLD_TXS; do
+    a="$(rpc 2 "/tx?hash=$th")" || fail "validator 2: /tx?hash=$th failed: $a"
+    [[ "$a" == "$(rpc 4 "/tx?hash=$th")" ]] || fail "validator 2 /tx?hash=$th differs from the full node: $a"
+done
+for h in $(seq 1 "$LOADED"); do
+    req="{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"block_results\",\"params\":{\"height\":\"$h\"}}"
+    a="$(curl -sf --max-time 3 -X POST "http://127.0.0.1:$((BASE + 21))/" -d "$req")"
+    b="$(curl -sf --max-time 3 -X POST "http://127.0.0.1:$((BASE + 41))/" -d "$req")"
+    [[ -n "$a" && "$a" == "$b" ]] || fail "block_results at height $h differ: validator 2 '$a', full node '$b'"
+done
+echo "  $(echo "$OLD_TXS" | wc -w | tr -d ' ') tx lookups and block_results 1..$LOADED match the full node"
 
 echo "[5/6] validator 2 signs the next 3 commits and matches the full node"
 signers() {  # validator addresses (hex) in the commit for height $1, from validator 0's block log
@@ -156,6 +176,12 @@ app_hashes 4 | awk -v r="$TIP" -v e="$END_H" '$1 > r && $1 <= e' >"$TMP/ah4"
 [[ "$(wc -l <"$TMP/ah2")" -ge $((END_H - TIP)) ]] || fail "validator 2 lists $(wc -l <"$TMP/ah2") heights in ($TIP, $END_H]"
 diff "$TMP/ah2" "$TMP/ah4" >/dev/null || fail "app hash differs from the full node: $(diff "$TMP/ah2" "$TMP/ah4" | head -n 4 | tr '\n' ' ')"
 echo "  signed heights $((R + 1))..$((R + 3)); app hash equals the full node's at heights $((TIP + 1))..$END_H"
+
+V1_NEWEST="$(sed -n 's/.*\[snapshot\] wrote height \([0-9]*\).*/\1/p' "$TMP/node1.log" | tail -n 1)"
+[[ "${V1_NEWEST:-0}" -ge 15 ]] || fail "validator 1 stopped writing snapshots after a bad list line (newest ${V1_NEWEST:-none})"
+[[ "$(grep -c 'ignoring .* line(s) in' "$TMP/node1.log")" -eq 1 ]] || fail "want exactly one warning about the bad list lines"
+grep -qx 999999 "$TMP/node1/snapshots/heights" && fail "bad list line was kept"
+echo "  validator 1 ignored bad list lines once and kept writing (newest $V1_NEWEST)"
 
 echo "[6/6] a bad format version in the newest snapshot stops the node"
 stop_node 2
