@@ -1,6 +1,7 @@
 package gnoland
 
 import "../../../tm2/pkg/bft/abci"
+import "../../../tm2/pkg/bptree"
 import "../../../tm2/pkg/bft/blockstore"
 import "../../../tm2/pkg/bft/consensus"
 import "../../../tm2/pkg/bft/mempool"
@@ -10,6 +11,7 @@ import "../../../tm2/pkg/bft/state"
 import "../../../tm2/pkg/bft/types"
 import "../../../tm2/pkg/crypto"
 import "../../../tm2/pkg/crypto/tmhash"
+import "../../../tm2/pkg/iavl"
 import "../../../tm2/pkg/p2p"
 import "../../../tm2/pkg/sdk"
 import "../../../tm2/pkg/std"
@@ -1008,21 +1010,42 @@ func gnoland_bft_tip_block_commit(nd Ref[GnoLandNode]) (Block, Commit, bool) {
     return blk, cm, true
 }
 
+// Saves each unchanged tree once per skipped empty block, so its version roots
+// match a node that ran those blocks (an empty block leaves every root as is).
 func fast_forward_rms_version(mut rms Ref[RootMultiStore], target_v i64, app_hash []u8) {
     if !is_nil(rms) {
         rms.last_commit_id = CommitID{version: target_v, hash: app_hash}
         var si i64 = 0
         for si < len(rms.stores) {
             var tr Ref[Tree] = rms.stores[si].tree
-            if !is_nil(tr) {
-                tr.version = target_v
+            var terr str = ""
+            for !is_nil(tr) && terr == "" && tr.version < target_v {
+                _, _, terr = iavl.tree_save_version(mut tr)
             }
             var bpt Ref[BPTree] = rms.stores[si].bp_tree
-            if !is_nil(bpt) {
-                bpt.version = target_v
+            var berr str = ""
+            for !is_nil(bpt) && berr == "" && bpt.version < target_v {
+                _, _, berr = bptree.bp_save_version_checked(mut bpt)
             }
             si++
         }
+    }
+}
+
+// Leaves the app as a node that also ran the skipped empty blocks up to the tip:
+// same tree roots, block height and time, and no gas used in an empty tip block.
+func restore_app_at_tip(mut app Ref[GnoLandApp], target_v i64, tip_h i64, tip_time i64, tip_empty bool) {
+    if is_nil(app) {
+        return
+    }
+    var rms Ref[RootMultiStore] = app.base.rms
+    fast_forward_rms_version(mut rms, target_v, app.app_hash)
+    app.height = tip_h
+    var ba Ref[BaseApp] = app.base
+    ba.deliver_height = tip_h
+    ba.deliver_time = tip_time
+    if tip_empty {
+        app.block_gas_used = 0
     }
 }
 
@@ -1161,8 +1184,8 @@ func gnoland_bft_restore_finish(mut nd Ref[GnoLandNode], rs Ref[BftRestoreState]
     if tip_h < 1 {
         return 0, 0, ""
     }
-    var rms_tip Ref[RootMultiStore] = nd.app.base.rms
-    fast_forward_rms_version(mut rms_tip, rs.base_ver + tip_h, nd.app.app_hash)
+    var app_tip Ref[GnoLandApp] = nd.app
+    restore_app_at_tip(mut app_tip, rs.base_ver + tip_h, tip_h, rs.tip_blk.header.time_sec, len(rs.tip_blk.txs) == 0)
     // Ensure nd.block_store has at least the tip block if streaming skipped intermediate in-memory saves
     var bs_nd Ref[BlockStore] = nd.block_store
     if blockstore.bs_height(bs_nd) < tip_h {

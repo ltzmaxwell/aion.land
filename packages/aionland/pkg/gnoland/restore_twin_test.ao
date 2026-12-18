@@ -50,9 +50,7 @@ func test_restore_twin_gap_tip() {
     var d Ref[GnoLandApp] = snap_test_app(snap_test_opts("twin", 0))
     snap_test_history(mut d, 1, 2, 100)
     base_ver := d.base.rms.last_commit_id.version - 2
-    var rd Ref[RootMultiStore] = d.base.rms
-    fast_forward_rms_version(mut rd, base_ver + 4, d.app_hash)
-    d.height = 4
+    restore_app_at_tip(mut d, base_ver + 4, 4, 1700000000 + 4 * 5, true)
     var n Ref[GnoLandApp] = snap_test_app(snap_test_opts("twin", 0))
     snap_test_history(mut n, 1, 2, 100)
     _, _ = snap_test_block(mut n, 3, make([]Bytes, 0))
