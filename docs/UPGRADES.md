@@ -21,7 +21,8 @@
    block `U` every binary writes `rules_version = v` into chain state.
 
 2. **Halt**. Restart the node with `--halt-height H` (an operator setting, never stored in a
-   snapshot). At height `H` the node writes `snapshots/H.snap`, logs
+   snapshot). At height `H` (live, or while replaying stored blocks at start; `H+1` is never
+   applied) the node writes `snapshots/H.snap`, logs
    `[halt] reached halt height H`, and exits 0. Halt heights are listed in `snapshots/halts`;
    retention never deletes those snapshots.
 
