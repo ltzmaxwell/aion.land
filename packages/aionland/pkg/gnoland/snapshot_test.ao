@@ -1,0 +1,569 @@
+package gnoland
+
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/iavl"
+import "../../../tm2/pkg/sdk"
+import "../../../tm2/pkg/store"
+import "../sdk/vm"
+import "./ugnot"
+
+// Each test runs the same history on app A (never snapshotted) and app B (restored).
+
+func snap_test_key(name str) PrivKeyEd25519 {
+    return crypto.ed25519_gen_privkey_from_secret(str_to_bytes("snap-" + name))
+}
+
+func snap_test_addr(name str) Address {
+    return crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(snap_test_key(name)))
+}
+
+func snap_test_opts(moniker str, halt i64) AppOptions {
+    var o AppOptions = default_app_options(moniker)
+    o.halt_height = halt
+    return o
+}
+
+// Genesis: alice (account 0) and bob (account 1) funded.
+func snap_test_app(opts AppOptions) Ref[GnoLandApp] {
+    var gs GnoGenesisState = default_genesis_state("snap-1")
+    push(mut gs.balances, GenesisBalance{address: snap_test_addr("alice"), amount: vm.ugnot_coins(50000000), lock_until_height: 0})
+    push(mut gs.balances, GenesisBalance{address: snap_test_addr("bob"), amount: vm.ugnot_coins(20000000), lock_until_height: 0})
+    var app Ref[GnoLandApp] = new_gnoland_app(opts)
+    _, err := gnoland_init_chain(mut app, gs)
+    assert(err == "", "genesis: " + err)
+    return app
+}
+
+func snap_test_send(from str, acc_num i64, seq i64, to str, amt i64) Bytes {
+    pv := snap_test_key(from)
+    var cs []Coin = make([]Coin, 0)
+    push(mut cs, Coin{denom: ugnot.DENOM, amount: amt})
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, sdk.make_msg_send_data(MsgSend{from_address: snap_test_addr(from), to_address: snap_test_addr(to), amount: cs}))
+    fee := Fee{gas_wanted: 3000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    sdoc := sdk.tx_sign_doc_bytes("snap-1", acc_num, seq, fee, msgs, "")
+    sig, _ := crypto.ed25519_privkey_sign(pv, sdoc)
+    var sigs []Signature = make([]Signature, 0)
+    push(mut sigs, Signature{pub_key: crypto.ed25519_privkey_pubkey(pv), signature: sig})
+    return Bytes{data: sdk.encode_tx(Tx{msgs: msgs, fee: fee, signatures: sigs, memo: ""})}
+}
+
+// Runs one block; returns the gas used by each tx followed by the commit hash as hex.
+func snap_test_block(mut app Ref[GnoLandApp], height i64, txs []Bytes) ([]i64, str) {
+    hdr := ABCIHeader{chain_id: "snap-1", height: height, time_sec: 1700000000 + height * 5, num_txs: len(txs), total_txs: 0, app_hash: app.app_hash, proposer_address: crypto.zero_address()}
+    bb := gnoland_begin_block(mut app, RequestBeginBlock{hash: make([]u8, 0), header: hdr})
+    assert(bb.base.code == 0, "begin block " + i64_to_str(height) + ": " + bb.base.log)
+    var gas []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < len(txs) {
+        d := gnoland_deliver_tx(mut app, RequestDeliverTx{tx: txs[i].data})
+        assert(d.base.code == 0, "deliver: " + d.base.log)
+        push(mut gas, d.gas_used)
+        i++
+    }
+    _ = gnoland_end_block(mut app, RequestEndBlock{height: height})
+    c := gnoland_commit(mut app)
+    return gas, bytes_to_hex(c.data)
+}
+
+// Blocks 1..n: alice pays bob `amt + h` in block h, and bob pays alice back from block 2.
+func snap_test_history(mut app Ref[GnoLandApp], from_h i64, to_h i64, amt i64) {
+    var h i64 = from_h
+    for h <= to_h {
+        _, _ = snap_test_block(mut app, h, snap_test_txs(h, amt))
+        h++
+    }
+}
+
+func snap_test_txs(h i64, amt i64) []Bytes {
+    var txs []Bytes = make([]Bytes, 0)
+    push(mut txs, snap_test_send("alice", 0, h - 1, "bob", amt + h))
+    if h >= 2 {
+        push(mut txs, snap_test_send("bob", 1, h - 2, "alice", 7))
+    }
+    return txs
+}
+
+func snap_test_query(mut app Ref[GnoLandApp], path str) str {
+    q := gnoland_query(mut app, RequestQuery{path: path, data: make([]u8, 0), height: 0, prove: false})
+    return i64_to_str(q.base.code) + ":" + bytes_to_str(q.value)
+}
+
+func snap_test_same_trees(a Ref[GnoLandApp], b Ref[GnoLandApp]) {
+    assert(len(a.base.rms.stores) == len(b.base.rms.stores), "store count")
+    var i i64 = 0
+    for i < len(a.base.rms.stores) {
+        ta := a.base.rms.stores[i].tree
+        tb := b.base.rms.stores[i].tree
+        assert(a.base.rms.stores[i].name == b.base.rms.stores[i].name, "store name")
+        assert(ta.version == tb.version, "tree version")
+        var v i64 = 0
+        for v <= ta.version {
+            ha, _ := iavl.tree_hash_versioned(ta, v)
+            hb, _ := iavl.tree_hash_versioned(tb, v)
+            assert(bytes_to_hex(ha) == bytes_to_hex(hb), "version hash of " + a.base.rms.stores[i].name + " v" + i64_to_str(v))
+            v++
+        }
+        assert(bytes_to_hex(iavl.tree_working_hash(ta)) == bytes_to_hex(iavl.tree_working_hash(tb)), "working hash")
+        ka, va := iavl.tree_range(ta, make([]u8, 0), make([]u8, 0), false)
+        kb, vb := iavl.tree_range(tb, make([]u8, 0), make([]u8, 0), false)
+        assert(len(ka) == len(kb) && len(va) == len(vb), "store sizes")
+        var k i64 = 0
+        for k < len(ka) {
+            assert(bytes_to_hex(ka[k].data) == bytes_to_hex(kb[k].data) && bytes_to_hex(va[k].data) == bytes_to_hex(vb[k].data), "store values")
+            k++
+        }
+        i++
+    }
+}
+
+// Chain state that EndBlock, governance or the keeper can change, set away from a new app's defaults.
+func snap_test_set_chain_state(mut a Ref[GnoLandApp]) {
+    a.min_gas_price_amt = 17
+    a.min_gas_price_gas = 2500
+    a.block_gas_used = 123456
+    gnoland_record_evidence_slash(mut a, 3)
+    gnoland_queue_validator_update(mut a, ValidatorUpdate{address: snap_test_addr("val"), pub_key: crypto.ed25519_privkey_pubkey(snap_test_key("val")), power: 42})
+    var vk Ref[VMKeeper] = a.vmk
+    var p VMParams = vk.params
+    p.storage_price = 77
+    p.chain_domain = "snap.land"
+    p.inert_mode_enabled = true
+    vk.params = p
+    var px []str = make([]str, 0)
+    push(mut px, "gno.land/r/snap/")
+    push(mut px, "gno.land/p/snap/")
+    vm.vm_set_allow_prefixes(mut vk, px)
+    vk.deposit_addr = snap_test_addr("deposit")
+}
+
+func snap_test_check_chain_state(b Ref[GnoLandApp]) {
+    assert(b.min_gas_price_amt == 17 && b.min_gas_price_gas == 2500 && b.block_gas_used == 123456, "gas price state restored")
+    assert(b.evidence_slashed == 3, "evidence_slashed restored")
+    assert(len(b.pending_val_updates) == 1 && b.pending_val_updates[0].power == 42 &&
+        bytes_to_hex(b.pending_val_updates[0].address.data) == bytes_to_hex(snap_test_addr("val").data) &&
+        bytes_to_hex(b.pending_val_updates[0].pub_key.data) == bytes_to_hex(crypto.ed25519_privkey_pubkey(snap_test_key("val")).data), "pending validator updates restored")
+    assert(b.vmk.params.storage_price == 77 && b.vmk.params.chain_domain == "snap.land" && b.vmk.params.inert_mode_enabled, "vm params restored")
+    assert(len(b.vmk.allow_prefixes) == 2 && b.vmk.allow_prefixes[0] == "gno.land/r/snap/" && b.vmk.allow_prefixes[1] == "gno.land/p/snap/", "allow prefixes restored")
+    assert(bytes_to_hex(b.vmk.deposit_addr.data) == bytes_to_hex(snap_test_addr("deposit").data), "deposit addr restored")
+}
+
+func test_snapshot_non_vm_round_trip() {
+    opts := snap_test_opts("snap-a", 0)
+    var a Ref[GnoLandApp] = snap_test_app(opts)
+    snap_test_history(mut a, 1, 3, 100)
+    snap_test_set_chain_state(mut a)
+    bz := encode_non_vm(a)
+    var b Ref[GnoLandApp] = new_gnoland_app(opts)
+    var bb Ref[BaseApp] = b.base
+    bb.deliver_cms = store.rms_cache_multi_store(bb.rms)
+    bb.check_cms = store.rms_cache_multi_store(bb.rms)
+    err := decode_non_vm(bz, opts, mut b)
+    assert(err == "", "decode: " + err)
+    snap_test_check_chain_state(b)
+    assert(is_nil(b.base.deliver_cms) && is_nil(b.base.check_cms), "uncommitted caches are cleared")
+
+    snap_test_same_trees(a, b)
+    assert(b.height == 3 && b.height == a.height, "height")
+    assert(bytes_to_hex(b.app_hash) == bytes_to_hex(a.app_hash), "app hash")
+    assert(b.base.rms.last_commit_id.version == a.base.rms.last_commit_id.version, "commit version")
+    assert(bytes_to_hex(b.base.rms.last_commit_id.hash) == bytes_to_hex(a.app_hash), "commit hash")
+    assert(b.block_gas_used == a.block_gas_used && b.min_gas_price_amt == a.min_gas_price_amt && b.min_gas_price_gas == a.min_gas_price_gas, "block gas state")
+    assert(b.rules_version == 1 && a.rules_version == 1, "rules_version")
+    assert(b.base.chain_id == "snap-1" && b.base.deliver_height == a.base.deliver_height && b.base.deliver_time == a.base.deliver_time, "base fields")
+    assert(bytes_to_hex(b.vmk.deposit_addr.data) == bytes_to_hex(a.vmk.deposit_addr.data), "deposit addr")
+    assert(b.vmk.params.chain_domain == a.vmk.params.chain_domain && b.vmk.params.storage_price == a.vmk.params.storage_price, "vm params")
+    assert(len(b.vmk.pkg_metas) == len(a.vmk.pkg_metas) && len(b.vmk.allow_prefixes) == len(a.vmk.allow_prefixes), "keeper lists")
+    assert(b.vmk.machine.store.global_stamp == a.vmk.machine.store.global_stamp, "gno store stamp")
+    var who []str = make([]str, 0)
+    push(mut who, "alice")
+    push(mut who, "bob")
+    var i i64 = 0
+    for i < len(who) {
+        b32 := crypto.address_to_bech32(snap_test_addr(who[i]))
+        assert(snap_test_query(mut a, "bank/balances/" + b32) == snap_test_query(mut b, "bank/balances/" + b32), "balance of " + who[i])
+        assert(snap_test_query(mut a, "auth/accounts/" + b32) == snap_test_query(mut b, "auth/accounts/" + b32), "account of " + who[i])
+        i++
+    }
+}
+
+func test_snapshot_bytes_identical() {
+    opts := snap_test_opts("snap-a", 0)
+    var a1 Ref[GnoLandApp] = snap_test_app(opts)
+    var a2 Ref[GnoLandApp] = snap_test_app(opts)
+    snap_test_history(mut a1, 1, 4, 100)
+    snap_test_history(mut a2, 1, 4, 100)
+    bz1 := encode_non_vm(a1)
+    bz2 := encode_non_vm(a2)
+    assert(len(bz1) > 0 && bytes_to_str(bz1) == bytes_to_str(bz2), "same history gives the same bytes")
+    var b Ref[GnoLandApp] = new_gnoland_app(opts)
+    err := decode_non_vm(bz1, opts, mut b)
+    assert(err == "", "decode: " + err)
+    assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(bz1), "re-encode after decode gives the same bytes")
+}
+
+func test_snapshot_keeps_operator_settings_out() {
+    var a Ref[GnoLandApp] = snap_test_app(snap_test_opts("op-a", 7))
+    var c Ref[GnoLandApp] = snap_test_app(snap_test_opts("op-c", 0))
+    snap_test_history(mut a, 1, 5, 100)
+    snap_test_history(mut c, 1, 5, 100)
+    bz := encode_non_vm(a)
+    assert(bytes_to_str(bz) == bytes_to_str(encode_non_vm(c)), "moniker and halt height are not in the snapshot")
+
+    bopts := snap_test_opts("op-b", 0)
+    var b Ref[GnoLandApp] = new_gnoland_app(bopts)
+    err := decode_non_vm(bz, bopts, mut b)
+    assert(err == "", "decode: " + err)
+    assert(b.opts.halt_height == 0 && b.upgrade_halt_height == 0 && b.base.name == "op-b", "settings come from opts")
+    snap_test_history(mut a, 6, 7, 100)
+    snap_test_history(mut b, 6, 7, 100)
+    assert(bytes_to_hex(a.app_hash) == bytes_to_hex(b.app_hash), "same hash at 7")
+    hdr := ABCIHeader{chain_id: "snap-1", height: 8, time_sec: 1700000040, num_txs: 0, total_txs: 0, app_hash: a.app_hash, proposer_address: crypto.zero_address()}
+    ra := gnoland_begin_block(mut a, RequestBeginBlock{hash: make([]u8, 0), header: hdr})
+    assert(ra.base.code == 99, "A halts after 7")
+    _, h8 := snap_test_block(mut b, 8, snap_test_txs(8, 100))
+    assert(len(h8) > 0 && b.height == 8, "B accepts block 8")
+}
+
+func snap_test_join(hdr str, body_of []u8) []u8 {
+    _, at := snap_split_header(body_of)
+    var out []u8 = str_to_bytes(hdr)
+    var i i64 = at
+    for i < len(body_of) {
+        push(mut out, body_of[i])
+        i++
+    }
+    return out
+}
+
+func snap_test_hdr(bz []u8) str {
+    _, at := snap_split_header(bz)
+    return bytes_to_str(bz[0:at])
+}
+
+func snap_test_sha(bz []u8) str {
+    _, at := snap_split_header(bz)
+    return sha256_hex(bytes_to_str(bz[at:len(bz)]))
+}
+
+func test_snapshot_refuses_unknown_version_and_tampering() {
+    opts := snap_test_opts("snap-a", 0)
+    var a Ref[GnoLandApp] = snap_test_app(opts)
+    var o Ref[GnoLandApp] = snap_test_app(opts)
+    snap_test_history(mut a, 1, 3, 100)
+    snap_test_history(mut o, 1, 3, 200)
+    bz := encode_non_vm(a)
+    other := encode_non_vm(o)
+    fv, rv, hh, hx := snapshot_header(bz)
+    assert(fv == 1 && rv == 1 && hh == 3 && hx == bytes_to_hex(a.app_hash), "header fields")
+    var b Ref[GnoLandApp] = new_gnoland_app(opts)
+
+    e1 := decode_non_vm(snap_test_join("AIONSNAP 2 1 3 " + hx + "\n", bz), opts, mut b)
+    assert(str_find(e1, "format_version 2") >= 0 && str_find(e1, "reads 1") >= 0, "unknown version names both: " + e1)
+    e2 := decode_non_vm(snap_test_join(snap_test_hdr(bz), other), opts, mut b)
+    assert(str_find(e2, "sha256") >= 0, "another body under this header: " + e2)
+    e2b := decode_non_vm(snap_test_join("AIONSNAP 1 1 3 " + hx + " " + snap_test_sha(other) + "\n", other), opts, mut b)
+    assert(str_find(e2b, "app hash mismatch") >= 0, "another body, its own sha, this app hash: " + e2b)
+    var bad_hx str = "00" + str_slice(hx, 2, len(hx))
+    if bad_hx == hx { bad_hx = "11" + str_slice(hx, 2, len(hx)) }
+    e3 := decode_non_vm(snap_test_join("AIONSNAP 1 1 3 " + bad_hx + " " + snap_test_sha(bz) + "\n", bz), opts, mut b)
+    assert(str_find(e3, "app hash mismatch") >= 0, "edited header hash: " + e3)
+    e6 := decode_non_vm(snap_test_join("AIONSNAP 1 2 3 " + hx + " " + snap_test_sha(bz) + "\n", bz), opts, mut b)
+    assert(str_find(e6, "rules_version 2") >= 0 && str_find(e6, "supports (1)") >= 0, "rules_version above this binary names both: " + e6)
+    e7 := decode_non_vm(snap_test_join("AIONSNAP 1 999 3 " + hx + " " + snap_test_sha(bz) + "\n", bz), opts, mut b)
+    assert(str_find(e7, "rules_version 999") >= 0, "rules_version 999: " + e7)
+    e8 := decode_non_vm(snap_test_join("AIONSNAP 01 01 03 " + hx + " " + snap_test_sha(bz) + "\n", bz), opts, mut b)
+    assert(e8 != "", "numbers must be in their one written form")
+    var cut []u8 = make([]u8, 0)
+    var i i64 = 0
+    for i < len(bz) - 3 {
+        push(mut cut, bz[i])
+        i++
+    }
+    e4 := decode_non_vm(cut, opts, mut b)
+    assert(e4 != "", "truncated body")
+    e5 := decode_non_vm(str_to_bytes("hello"), opts, mut b)
+    assert(e5 != "", "not a snapshot")
+    assert(b.height == 0 && len(b.app_hash) == 0, "a refused snapshot changes nothing")
+    assert(decode_non_vm(bz, opts, mut b) == "", "the original still decodes")
+}
+
+func snap_test_k(i i64) []u8 {
+    return str_to_bytes("key-" + i64_to_str(i))
+}
+
+func test_snapshot_iavl_keeps_versions() {
+    var t Ref[Tree] = iavl.new_tree()
+    var i i64 = 0
+    for i < 12 {
+        _ = iavl.tree_set(mut t, snap_test_k(i), str_to_bytes("v1-" + i64_to_str(i)))
+        i++
+    }
+    _, _, _ = iavl.tree_save_version(mut t)
+    _, _ = iavl.tree_remove(mut t, snap_test_k(3))
+    _, _ = iavl.tree_remove(mut t, snap_test_k(7))
+    _, _, _ = iavl.tree_save_version(mut t)
+    _ = iavl.tree_set(mut t, snap_test_k(5), str_to_bytes("v3-5"))
+    _ = iavl.tree_set(mut t, snap_test_k(20), str_to_bytes("v3-20"))
+    _, _, _ = iavl.tree_save_version(mut t)
+    _, _ = iavl.tree_remove(mut t, snap_test_k(0))
+    _, _ = iavl.tree_remove(mut t, snap_test_k(11))
+    _ = iavl.tree_set(mut t, snap_test_k(3), str_to_bytes("v4-3"))
+    _, _, _ = iavl.tree_save_version(mut t)
+
+    var bz []u8 = make([]u8, 0)
+    snap_encode_iavl(mut bz, t)
+    var r Ref[SnapRd] = new(SnapRd{bz: bz, pos: 0, err: ""})
+    var t2 Ref[Tree] = snap_decode_iavl(mut r)
+    assert(r.err == "" && r.pos == len(bz), "decode tree: " + r.err)
+    assert(t2.version == 4 && t.version == 4, "version")
+    var v i64 = 0
+    for v <= 4 {
+        ha, _ := iavl.tree_hash_versioned(t, v)
+        hb, _ := iavl.tree_hash_versioned(t2, v)
+        assert(bytes_to_hex(ha) == bytes_to_hex(hb), "hash of version " + i64_to_str(v))
+        var k i64 = 0
+        for k < 22 {
+            va, fa := iavl.tree_get_versioned(t, snap_test_k(k), v)
+            vb, fb := iavl.tree_get_versioned(t2, snap_test_k(k), v)
+            assert(fa == fb && bytes_to_str(va) == bytes_to_str(vb), "value of key " + i64_to_str(k) + " at version " + i64_to_str(v))
+            k++
+        }
+        v++
+    }
+    // Shared nodes are written once: v4 changed few nodes, so 4 versions cost far less than 4 trees.
+    var one []u8 = make([]u8, 0)
+    var t1 Ref[Tree] = iavl.new_tree()
+    i = 0
+    for i < 12 {
+        _ = iavl.tree_set(mut t1, snap_test_k(i), str_to_bytes("v1-" + i64_to_str(i)))
+        i++
+    }
+    _, _, _ = iavl.tree_save_version(mut t1)
+    snap_encode_iavl(mut one, t1)
+    assert(len(bz) < len(one) * 3, "nodes shared across versions are written once")
+    // Both trees keep going the same way.
+    _ = iavl.tree_set(mut t, snap_test_k(30), str_to_bytes("v5"))
+    _ = iavl.tree_set(mut t2, snap_test_k(30), str_to_bytes("v5"))
+    h5a, _, _ := iavl.tree_save_version(mut t)
+    h5b, _, _ := iavl.tree_save_version(mut t2)
+    assert(bytes_to_hex(h5a) == bytes_to_hex(h5b), "version 5 hash")
+}
+
+func test_snapshot_non_vm_continues() {
+    opts := snap_test_opts("snap-a", 0)
+    var a Ref[GnoLandApp] = snap_test_app(opts)
+    var b Ref[GnoLandApp] = snap_test_app(opts)
+    snap_test_history(mut a, 1, 3, 100)
+    snap_test_history(mut b, 1, 3, 100)
+    bz := encode_non_vm(a)
+    err := decode_non_vm(bz, opts, mut b)
+    assert(err == "", "decode: " + err)
+    var h i64 = 4
+    for h <= 6 {
+        ga, ha := snap_test_block(mut a, h, snap_test_txs(h, 100))
+        gb, hb := snap_test_block(mut b, h, snap_test_txs(h, 100))
+        assert(ha == hb, "app hash at " + i64_to_str(h))
+        assert(len(ga) == len(gb), "tx count")
+        var i i64 = 0
+        for i < len(ga) {
+            assert(ga[i] == gb[i], "gas used at " + i64_to_str(h))
+            i++
+        }
+        h++
+    }
+    assert(bytes_to_str(encode_non_vm(a)) == bytes_to_str(encode_non_vm(b)), "same snapshot after 3 more blocks")
+}
+
+func snap_test_honest() Ref[GnoLandApp] {
+    var a Ref[GnoLandApp] = snap_test_app(snap_test_opts("snap-a", 0))
+    snap_test_history(mut a, 1, 3, 100)
+    return a
+}
+
+func snap_test_refused(bz []u8, want str, what str) {
+    opts := snap_test_opts("snap-a", 0)
+    var b Ref[GnoLandApp] = snap_test_honest()
+    before := encode_non_vm(b)
+    err := decode_non_vm(bz, opts, mut b)
+    assert(err != "" && str_find(err, want) >= 0, what + " must be refused with '" + want + "', got: '" + err + "'")
+    assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(before), what + ": a refused snapshot changes nothing")
+}
+
+// Any body byte changed under the honest header is refused by the body sha256.
+func test_snapshot_refuses_body_edits() {
+    var a Ref[GnoLandApp] = snap_test_honest()
+    honest := encode_non_vm(a)
+    hdr := snap_test_hdr(honest)
+    var t Ref[GnoLandApp] = snap_test_honest()
+    t.min_gas_price_amt = 777
+    snap_test_refused(snap_test_join(hdr, encode_non_vm(t)), "sha256", "edited min_gas_price_amt")
+    t = snap_test_honest()
+    t.block_gas_used = 99000000
+    snap_test_refused(snap_test_join(hdr, encode_non_vm(t)), "sha256", "edited block_gas_used")
+    t = snap_test_honest()
+    var vk Ref[VMKeeper] = t.vmk
+    var p VMParams = vk.params
+    p.storage_price = 1
+    vk.params = p
+    snap_test_refused(snap_test_join(hdr, encode_non_vm(t)), "sha256", "edited vm params")
+    t = snap_test_honest()
+    var rms Ref[RootMultiStore] = t.base.rms
+    rms.last_commit_id = CommitID{version: rms.last_commit_id.version + 5, hash: rms.last_commit_id.hash}
+    var tbz []u8 = encode_non_vm(t)
+    snap_test_refused(snap_test_join(hdr, tbz), "sha256", "edited commit version")
+    snap_test_refused(tbz, "commit version is", "commit version not matching the trees")
+    t = snap_test_honest()
+    t.height = 300
+    tbz = encode_non_vm(t)
+    snap_test_refused(snap_test_join(hdr, tbz), "sha256", "edited height")
+    t = snap_test_honest()
+    t.app_hash = str_to_bytes("garbage")
+    snap_test_refused(encode_non_vm(t), "body app_hash", "body app_hash not the rebuilt one")
+    // One state has one byte form: a body number with a leading zero is refused.
+    _, at0 := snap_split_header(honest)
+    var padded []u8 = str_to_bytes("0")
+    var pi i64 = at0
+    for pi < len(honest) {
+        push(mut padded, honest[pi])
+        pi++
+    }
+    hx := bytes_to_hex(a.app_hash)
+    var whole []u8 = str_to_bytes("AIONSNAP 1 1 3 " + hx + " " + sha256_hex(bytes_to_str(padded)) + "\n")
+    pi = 0
+    for pi < len(padded) {
+        push(mut whole, padded[pi])
+        pi++
+    }
+    snap_test_refused(whole, "bad number", "body number with a leading zero")
+
+    _, at := snap_split_header(honest)
+    var fresh Ref[GnoLandApp] = new_gnoland_app(snap_test_opts("snap-a", 0))
+    var k i64 = 0
+    for k < 24 {
+        var flip []u8 = make([]u8, 0)
+        pos := at + (k * (len(honest) - at - 1)) / 23
+        var i i64 = 0
+        for i < len(honest) {
+            if i == pos { push(mut flip, u8((i64(honest[i]) + 1) % 256)) } else { push(mut flip, honest[i]) }
+            i++
+        }
+        ef := decode_non_vm(flip, snap_test_opts("snap-a", 0), mut fresh)
+        assert(str_find(ef, "sha256") >= 0, "byte " + i64_to_str(pos) + " changed must be refused, got: '" + ef + "'")
+        k++
+    }
+}
+
+func snap_test_big_tree(a Ref[GnoLandApp]) Ref[Tree] {
+    var best Ref[Tree] = nil
+    var i i64 = 0
+    for i < len(a.base.rms.stores) {
+        if is_nil(best) || iavl.tree_size(a.base.rms.stores[i].tree) > iavl.tree_size(best) { best = a.base.rms.stores[i].tree }
+        i++
+    }
+    return best
+}
+
+// Tree changes the app hash does not cover, each written with a matching sha256.
+func test_snapshot_refuses_bad_iavl_shape() {
+    var a Ref[GnoLandApp] = snap_test_honest()
+    var t Ref[Tree] = snap_test_big_tree(a)
+    assert(iavl.tree_size(t) >= 3 && t.root.height > 0, "a tree with inner nodes")
+    t.root = t.versions[1].root
+    snap_test_refused(encode_non_vm(a), "working root", "working root at an old version")
+
+    a = snap_test_honest()
+    t = snap_test_big_tree(a)
+    var vs []VersionRoot = t.versions
+    push(mut vs, VersionRoot{root: t.root})
+    t.versions = vs
+    t.version = t.version + 1
+    snap_test_refused(encode_non_vm(a), "commit version is", "extra copy of the last version")
+
+    a = snap_test_honest()
+    t = snap_test_big_tree(a)
+    var n Ref[Node] = t.root
+    n.key = make([]u8, 0)
+    snap_test_refused(encode_non_vm(a), "key out of order", "inner node key changed")
+
+    a = snap_test_honest()
+    t = snap_test_big_tree(a)
+    var vs2 []VersionRoot = t.versions
+    vs2[1] = VersionRoot{root: t.root}
+    t.versions = vs2
+    snap_test_refused(encode_non_vm(a), "newer than its version", "version 1 root replaced by the latest root")
+}
+
+func snap_test_round(a Ref[GnoLandApp], opts AppOptions, what str) {
+    bz := encode_non_vm(a)
+    var b Ref[GnoLandApp] = new_gnoland_app(opts)
+    err := decode_non_vm(bz, opts, mut b)
+    assert(err == "", what + " must decode: " + err)
+    assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(bz), what + ": same bytes after decode")
+}
+
+// Honest histories on every commit path still decode and re-encode to the same bytes.
+func test_snapshot_decodes_every_commit_path() {
+    opts := snap_test_opts("snap-a", 0)
+    snap_test_round(new_gnoland_app(opts), opts, "pre-genesis")
+    var g Ref[GnoLandApp] = snap_test_app(opts)
+    assert(g.base.rms.last_commit_id.version == 1, "genesis is one commit")
+    snap_test_round(g, opts, "genesis only")
+    var c Ref[GnoLandApp] = snap_test_app(opts)
+    sheet := crypto.address_to_bech32(snap_test_addr("carol")) + "=5000ugnot\n"
+    _, cerr := gnoland_credit_genesis_balances(mut c, sheet)
+    assert(cerr == "", "credit genesis balances: " + cerr)
+    snap_test_history(mut c, 1, 2, 100)
+    assert(c.base.rms.last_commit_id.version == 4, "commit version 4 at height 2")
+    snap_test_round(c, opts, "genesis with credited balances, then 2 blocks")
+    var e Ref[GnoLandApp] = snap_test_app(opts)
+    var no_txs []Bytes = make([]Bytes, 0)
+    _, _ = snap_test_block(mut e, 1, no_txs)
+    _, _ = snap_test_block(mut e, 2, no_txs)
+    snap_test_round(e, opts, "after empty blocks")
+    hopts := snap_test_opts("snap-h", 2)
+    var h Ref[GnoLandApp] = snap_test_app(hopts)
+    snap_test_history(mut h, 1, 2, 100)
+    hdr := ABCIHeader{chain_id: "snap-1", height: 3, time_sec: 1700000015, num_txs: 0, total_txs: 0, app_hash: h.app_hash, proposer_address: crypto.zero_address()}
+    rb := gnoland_begin_block(mut h, RequestBeginBlock{hash: make([]u8, 0), header: hdr})
+    assert(rb.base.code != 0, "begin block 3 refused at halt height 2")
+    snap_test_round(h, hopts, "after a refused begin block")
+    // apps/gnoland/main.ao ignores a refused begin block and still ends and commits.
+    _ = gnoland_end_block(mut h, RequestEndBlock{height: 3})
+    _ = gnoland_commit(mut h)
+    assert(h.base.rms.last_commit_id.version == 4 && h.height == 2, "halted node commits without a block")
+    snap_test_round(h, hopts, "end and commit after a refused begin block")
+
+    // Genesis txs replayed without a block, then committed (apps/gnoland/main.ao genesis path).
+    var r Ref[GnoLandApp] = snap_test_app(opts)
+    _ = gnoland_deliver_tx_ex(mut r, snap_test_send("alice", 0, 0, "bob", 55).data, true)
+    _ = gnoland_commit(mut r)
+    snap_test_history(mut r, 1, 2, 100)
+    snap_test_round(r, opts, "genesis txs replay then 2 blocks")
+
+    // Disk restore skips empty block 2: versions jump without new roots (cluster.ao).
+    var f Ref[GnoLandApp] = snap_test_app(opts)
+    _, _ = snap_test_block(mut f, 1, snap_test_txs(1, 100))
+    base_ver := f.base.rms.last_commit_id.version - 1
+    var frms Ref[RootMultiStore] = f.base.rms
+    fast_forward_rms_version(mut frms, base_ver + 2, f.app_hash)
+    _, _ = snap_test_block(mut f, 3, snap_test_txs(2, 100))
+    snap_test_round(f, opts, "fast-forwarded trees after a disk restore")
+    var g2 Ref[GnoLandApp] = new_gnoland_app(opts)
+    assert(decode_non_vm(encode_non_vm(f), opts, mut g2) == "", "decode the fast-forwarded app")
+    _, hf := snap_test_block(mut f, 4, snap_test_txs(3, 100))
+    _, hg := snap_test_block(mut g2, 4, snap_test_txs(3, 100))
+    assert(hf == hg, "restored node commits block 4 like the original")
+    // Restore tip after empty blocks: version and app height jump, deliver height does not.
+    tip_v := f.base.rms.last_commit_id.version + 2
+    tip_hash := f.app_hash
+    var frms2 Ref[RootMultiStore] = f.base.rms
+    fast_forward_rms_version(mut frms2, tip_v, tip_hash)
+    f.height = 6
+    snap_test_round(f, opts, "restore tip after 2 empty blocks")
+    var g3 Ref[GnoLandApp] = new_gnoland_app(opts)
+    assert(decode_non_vm(encode_non_vm(f), opts, mut g3) == "", "decode the restore tip")
+    _, hf7 := snap_test_block(mut f, 7, snap_test_txs(4, 100))
+    _, hg7 := snap_test_block(mut g3, 7, snap_test_txs(4, 100))
+    assert(hf7 == hg7, "restored tip commits block 7 like the original")
+}
