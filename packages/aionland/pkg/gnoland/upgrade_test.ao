@@ -162,3 +162,54 @@ func upg_acc(who str) i64 {
     if who == "upg-bob" { return 1 }
     return 0
 }
+
+// One block on a bare app with alice's SetMsg call at sequence seq; returns the call's gas.
+func upg_app_call_block(mut app Ref[GnoLandApp], chain str, h i64, seq i64) i64 {
+    pv_a := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("upg-alice"))
+    var cargs []str = make([]str, 0)
+    push(mut cargs, "same")
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, vm.make_msg_call_data(VMMsgCall{
+        caller: upg_addr("upg-alice"), send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/r/demo/hello", func_name: "SetMsg", args: cargs,
+    }))
+    tx := build_signed_tx(pv_a, chain, 0, seq, msgs, upg_fee(), "call")
+    hdr := ABCIHeader{chain_id: chain, height: h, time_sec: 1700000000 + h, num_txs: 1, total_txs: 0, app_hash: app.app_hash, proposer_address: crypto.zero_address()}
+    bb := gnoland_begin_block(mut app, RequestBeginBlock{hash: make([]u8, 0), header: hdr})
+    assert(bb.base.code == 0, "begin block: " + bb.base.log)
+    d := gnoland_deliver_tx(mut app, RequestDeliverTx{tx: tx})
+    assert(d.base.code == 0, "deliver call: " + d.base.err + d.base.log)
+    _ = gnoland_end_block(mut app, RequestEndBlock{height: h})
+    _ = gnoland_commit(mut app)
+    return d.gas_used
+}
+
+// A state taken after U, loaded by decode_non_vm into a fresh app, runs rules 2: the copy is
+// refilled from the store on load, and the call pays the v2 base gas.
+func test_rules_version_restored_from_snapshot() {
+    var nd Ref[GnoLandNode] = upg_chain("upg-4")
+    ra := upg_schedule_tx(mut nd, "upg-4", "upg-alice", 1, 4, 2, 1700000002)
+    assert(ra.deliver_tx.base.code == 0 && nd.app.height == 2, "schedule at block 2 for U=4")
+    before_u := encode_non_vm(nd.app)
+    _ = upg_call_gas(mut nd, "upg-4", 2, 1700000003)
+    _ = upg_call_gas(mut nd, "upg-4", 3, 1700000004)
+    _ = upg_call_gas(mut nd, "upg-4", 4, 1700000005)
+    assert(nd.app.height == 5 && nd.app.rules_version == 2, "past U")
+    after_u := encode_non_vm(nd.app)
+
+    opts := default_app_options("upg-4")
+    var a1 Ref[GnoLandApp] = new_gnoland_app(opts)
+    e1 := decode_non_vm(before_u, opts, mut a1)
+    assert(e1 == "" && a1.rules_version == 1, "state before U loads rules 1: " + e1)
+    var a2 Ref[GnoLandApp] = new_gnoland_app(opts)
+    a2.rules_version = 1
+    e2 := decode_non_vm(after_u, opts, mut a2)
+    assert(e2 == "" && a2.rules_version == 2, "state after U loads rules 2 into the app copy: " + e2)
+
+    _ = upg_app_call_block(mut a1, "upg-4", 3, 2)
+    g1 := upg_app_call_block(mut a1, "upg-4", 4, 3)
+    _ = upg_app_call_block(mut a2, "upg-4", 6, 5)
+    g2 := upg_app_call_block(mut a2, "upg-4", 7, 6)
+    assert(a2.rules_version == 2, "restored chain stays on rules 2")
+    assert(g2 - g1 == vm.VM_CALL_GAS_V2 - vm.VM_CALL_GAS_V1, "v1 " + i64_to_str(g1) + " v2 " + i64_to_str(g2))
+}
