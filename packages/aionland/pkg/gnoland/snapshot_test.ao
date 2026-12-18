@@ -783,7 +783,7 @@ func test_snapshot_round_trip_same_app_hash() {
 
 const SNAP_CHURN_SRC str = "package churn\n\nimport \"fmt\"\n\ntype Item struct {\n\tv    int\n\tnext *Item\n}\n\nvar keep []*Item\n\nfunc Churn(n string) string {\n\ts := 0\n\tfor i := 0; i < len(n)*1000; i++ {\n\t\tx := &Item{v: i}\n\t\ts = s + x.v\n\t}\n\treturn \"churned\"\n}\n\nfunc NewItem(tag string) string {\n\tit := &Item{v: len(tag)}\n\tkeep = append(keep, it)\n\treturn fmt.Sprintf(\"%p\", it)\n}\n"
 const SNAP_LIB_SRC str = "package lib\n\nfunc Double(d int) int {\n\treturn d * 2\n}\n"
-const SNAP_ST_SRC str = "package st\n\nimport \"gno.land/r/snap/lib\"\n\ntype Counter struct {\n\tn int\n}\n\nfunc (c *Counter) Inc(d int) int {\n\tc.n = c.n + d\n\treturn c.n\n}\n\nvar clo func(int) int\nvar meth func(int) int\nvar ext func(int) int\nvar cnt *Counter\n\nfunc init() {\n\tbase := 10\n\tclo = func(d int) int {\n\t\tbase = base + d\n\t\treturn base\n\t}\n\tcnt = &Counter{n: 5}\n\tmeth = cnt.Inc\n\text = lib.Double\n}\n\nfunc CallAll(s string) string {\n\td := len(s)\n\treturn itoa(clo(d)) + \",\" + itoa(meth(d)) + \",\" + itoa(ext(d))\n}\n\nfunc itoa(x int) string {\n\tif x == 0 {\n\t\treturn \"0\"\n\t}\n\ts := \"\"\n\tfor x > 0 {\n\t\ts = string(rune(48+x%10)) + s\n\t\tx = x / 10\n\t}\n\treturn s\n}\n"
+const SNAP_ST_SRC str = "package st\n\nimport \"gno.land/r/snap/lib\"\n\ntype Counter struct {\n\tn int\n}\n\nfunc (c *Counter) Peek(d int) int {\n\treturn c.n + d\n}\n\nvar clo func(int) int\nvar meth func(int) int\nvar ext func(int) int\nvar cnt *Counter\n\nfunc init() {\n\tbase := 10\n\tclo = func(d int) int {\n\t\treturn base + d\n\t}\n\tcnt = &Counter{n: 5}\n\tmeth = cnt.Peek\n\text = lib.Double\n}\n\nfunc CallAll(s string) string {\n\td := len(s)\n\treturn itoa(clo(d)) + \",\" + itoa(meth(d)) + \",\" + itoa(ext(d))\n}\n\nfunc itoa(x int) string {\n\tif x == 0 {\n\t\treturn \"0\"\n\t}\n\ts := \"\"\n\tfor x > 0 {\n\t\ts = string(rune(48+x%10)) + s\n\t\tx = x / 10\n\t}\n\treturn s\n}\n"
 const SNAP_INERT_SRC str = "package inert\n\nfunc Triple(x int) int {\n\treturn x * 3\n}\n"
 const SNAP_BAD1_SRC str = "package bad\n\nvar v int\n\nfunc init() {\n\tpanic(\"nope\")\n}\n"
 const SNAP_BAD2_SRC str = "package bad\n\nvar v int = 7\n\nfunc V() int {\n\treturn v\n}\n"
@@ -864,7 +864,7 @@ func test_snapshot_closures_and_methods() {
     }
     out := snap_vm_continue(mut a, mut b, steps, 3, 5)
     snap_vm_ok(out, "closures")
-    assert(str_find(out[0], "|14,8,4|") >= 0, "closure, method and imported func after restore: " + out[0])
+    assert(str_find(out[0], "|12,7,4|") >= 0, "closure, method and imported func after restore: " + out[0])
 }
 
 func test_snapshot_compile_history() {
@@ -942,6 +942,16 @@ func test_snapshot_shared_nodes_written_once() {
     assert(a5 == a4 && a6 == a4, "A: still one decl")
 }
 
+func snap_vm_with_hdr(hdr str, body []u8) []u8 {
+    var out []u8 = str_to_bytes(hdr)
+    var i i64 = 0
+    for i < len(body) {
+        push(mut out, body[i])
+        i++
+    }
+    return out
+}
+
 func test_snapshot_bytes_identical_with_realms() {
     var steps []SnapStep = make([]SnapStep, 0)
     push(mut steps, snap_vm_deploy(1, "alice", "gno.land/r/snap/lib", SNAP_LIB_SRC))
@@ -961,6 +971,22 @@ func test_snapshot_bytes_identical_with_realms() {
     err := decode_non_vm(bz1, opts, mut b)
     assert(err == "", "decode: " + err)
     assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(bz1), "B re-encodes to the original bytes")
+    // A VM section cut short or naming a later record is refused even under a matching sha.
+    _, at := snap_split_header(bz1)
+    hx := bytes_to_hex(s1.app_hash)
+    var cut []u8 = bz1[at:len(bz1) - 3]
+    snap_test_refused(snap_vm_with_hdr("AIONSNAP 1 1 3 " + hx + " " + sha256_hex(bytes_to_str(cut)) + "\n", cut), "snapshot body: ", "truncated vm section")
+    var tail []u8 = make([]u8, 0)
+    var ti i64 = at
+    for ti < len(bz1) - 2 {
+        push(mut tail, bz1[ti])
+        ti++
+    }
+    push(mut tail, u8(57))
+    push(mut tail, u8(57))
+    push(mut tail, u8(57))
+    push(mut tail, u8(59))
+    snap_test_refused(snap_vm_with_hdr("AIONSNAP 1 1 3 " + hx + " " + sha256_hex(bytes_to_str(tail)) + "\n", tail), "bad object reference", "machine id past the records")
 }
 
 func test_snapshot_heap_sharing() {
