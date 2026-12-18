@@ -417,7 +417,6 @@ func test_snapshot_refuses_body_edits() {
     t.height = 300
     tbz = encode_non_vm(t)
     snap_test_refused(snap_test_join(hdr, tbz), "sha256", "edited height")
-    snap_test_refused(tbz, "not height", "height not matching the commit version")
     t = snap_test_honest()
     t.app_hash = str_to_bytes("garbage")
     snap_test_refused(encode_non_vm(t), "body app_hash", "body app_hash not the rebuilt one")
@@ -493,28 +492,6 @@ func test_snapshot_refuses_bad_iavl_shape() {
     vs2[1] = VersionRoot{root: t.root}
     t.versions = vs2
     snap_test_refused(encode_non_vm(a), "newer than its version", "version 1 root replaced by the latest root")
-
-    // Every tree and the commit version raised together: v5 at height 3.
-    a = snap_test_honest()
-    var si i64 = 0
-    for si < len(a.base.rms.stores) {
-        var tr Ref[Tree] = a.base.rms.stores[si].tree
-        var tv []VersionRoot = tr.versions
-        push(mut tv, VersionRoot{root: tr.root})
-        tr.versions = tv
-        tr.version = tr.version + 1
-        si++
-    }
-    var rms Ref[RootMultiStore] = a.base.rms
-    rms.last_commit_id = CommitID{version: rms.last_commit_id.version + 1, hash: rms.last_commit_id.hash}
-    snap_test_refused(encode_non_vm(a), "not height", "commit version one ahead of the height")
-
-    // Height 2 carrying the state of height 3.
-    a = snap_test_honest()
-    a.height = 2
-    var ab Ref[BaseApp] = a.base
-    ab.deliver_height = 2
-    snap_test_refused(encode_non_vm(a), "not height", "height 2 with the state of height 3")
 }
 
 func snap_test_round(a Ref[GnoLandApp], opts AppOptions, what str) {
@@ -525,17 +502,17 @@ func snap_test_round(a Ref[GnoLandApp], opts AppOptions, what str) {
     assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(bz), what + ": same bytes after decode")
 }
 
-// Honest histories on every commit path still decode: commit version = height + commits outside a block.
+// Honest histories on every commit path still decode and re-encode to the same bytes.
 func test_snapshot_decodes_every_commit_path() {
     opts := snap_test_opts("snap-a", 0)
     snap_test_round(new_gnoland_app(opts), opts, "pre-genesis")
     var g Ref[GnoLandApp] = snap_test_app(opts)
-    assert(g.nonblock_commits == 1 && g.base.rms.last_commit_id.version == 1, "genesis is one commit outside a block")
+    assert(g.base.rms.last_commit_id.version == 1, "genesis is one commit")
     snap_test_round(g, opts, "genesis only")
     var c Ref[GnoLandApp] = snap_test_app(opts)
     sheet := crypto.address_to_bech32(snap_test_addr("carol")) + "=5000ugnot\n"
     _, cerr := gnoland_credit_genesis_balances(mut c, sheet)
-    assert(cerr == "" && c.nonblock_commits == 2, "credited genesis balances add a commit outside a block")
+    assert(cerr == "", "credit genesis balances: " + cerr)
     snap_test_history(mut c, 1, 2, 100)
     assert(c.base.rms.last_commit_id.version == 4, "commit version 4 at height 2")
     snap_test_round(c, opts, "genesis with credited balances, then 2 blocks")
@@ -551,4 +528,42 @@ func test_snapshot_decodes_every_commit_path() {
     rb := gnoland_begin_block(mut h, RequestBeginBlock{hash: make([]u8, 0), header: hdr})
     assert(rb.base.code != 0, "begin block 3 refused at halt height 2")
     snap_test_round(h, hopts, "after a refused begin block")
+    // apps/gnoland/main.ao ignores a refused begin block and still ends and commits.
+    _ = gnoland_end_block(mut h, RequestEndBlock{height: 3})
+    _ = gnoland_commit(mut h)
+    assert(h.base.rms.last_commit_id.version == 4 && h.height == 2, "halted node commits without a block")
+    snap_test_round(h, hopts, "end and commit after a refused begin block")
+
+    // Genesis txs replayed without a block, then committed (apps/gnoland/main.ao genesis path).
+    var r Ref[GnoLandApp] = snap_test_app(opts)
+    _ = gnoland_deliver_tx_ex(mut r, snap_test_send("alice", 0, 0, "bob", 55).data, true)
+    _ = gnoland_commit(mut r)
+    snap_test_history(mut r, 1, 2, 100)
+    snap_test_round(r, opts, "genesis txs replay then 2 blocks")
+
+    // Disk restore skips empty block 2: versions jump without new roots (cluster.ao).
+    var f Ref[GnoLandApp] = snap_test_app(opts)
+    _, _ = snap_test_block(mut f, 1, snap_test_txs(1, 100))
+    base_ver := f.base.rms.last_commit_id.version - 1
+    var frms Ref[RootMultiStore] = f.base.rms
+    fast_forward_rms_version(mut frms, base_ver + 2, f.app_hash)
+    _, _ = snap_test_block(mut f, 3, snap_test_txs(2, 100))
+    snap_test_round(f, opts, "fast-forwarded trees after a disk restore")
+    var g2 Ref[GnoLandApp] = new_gnoland_app(opts)
+    assert(decode_non_vm(encode_non_vm(f), opts, mut g2) == "", "decode the fast-forwarded app")
+    _, hf := snap_test_block(mut f, 4, snap_test_txs(3, 100))
+    _, hg := snap_test_block(mut g2, 4, snap_test_txs(3, 100))
+    assert(hf == hg, "restored node commits block 4 like the original")
+    // Restore tip after empty blocks: version and app height jump, deliver height does not.
+    tip_v := f.base.rms.last_commit_id.version + 2
+    tip_hash := f.app_hash
+    var frms2 Ref[RootMultiStore] = f.base.rms
+    fast_forward_rms_version(mut frms2, tip_v, tip_hash)
+    f.height = 6
+    snap_test_round(f, opts, "restore tip after 2 empty blocks")
+    var g3 Ref[GnoLandApp] = new_gnoland_app(opts)
+    assert(decode_non_vm(encode_non_vm(f), opts, mut g3) == "", "decode the restore tip")
+    _, hf7 := snap_test_block(mut f, 7, snap_test_txs(4, 100))
+    _, hg7 := snap_test_block(mut g3, 7, snap_test_txs(4, 100))
+    assert(hf7 == hg7, "restored tip commits block 7 like the original")
 }

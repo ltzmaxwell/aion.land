@@ -41,7 +41,6 @@ type GnoLandApp struct {
     upgrade_halt_height i64
     evidence_slashed    i64
     rules_version       i64 // chain state (D5); selects gas/VM rules
-    nonblock_commits    i64 // commits made outside a block (genesis); commit version = height + this
 }
 
 func default_app_options(moniker str) AppOptions {
@@ -78,7 +77,6 @@ func new_gnoland_app(opts AppOptions) Ref[GnoLandApp] {
         upgrade_halt_height: opts.halt_height,
         evidence_slashed: 0,
         rules_version: 1,
-        nonblock_commits: 0,
     })
 }
 
@@ -146,7 +144,6 @@ func gnoland_init_chain(mut app Ref[GnoLandApp], gs GnoGenesisState) (ReplayRepo
     _ = sdk.baseapp_commit(mut app.base)
     cid := sdk.baseapp_last_commit_id(app.base)
     app.app_hash = cid.hash
-    app.nonblock_commits = cid.version - app.height
 
     rep := ReplayReport{txs_total: total, txs_ok: ok_cnt, txs_failed: fail_cnt, first_err: first_err}
     var fields []LogField = make([]LogField, 0)
@@ -181,7 +178,6 @@ func gnoland_credit_genesis_balances(mut app Ref[GnoLandApp], sheet str) (i64, s
     _ = sdk.baseapp_commit(mut app.base)
     cid := sdk.baseapp_last_commit_id(app.base)
     app.app_hash = cid.hash
-    app.nonblock_commits = cid.version - app.height
     return len(bals), ""
 }
 
@@ -678,7 +674,6 @@ func gnoland_apply_genesis_params(mut app Ref[GnoLandApp], toml_raw str) (i64, s
     _ = sdk.baseapp_commit(mut app.base)
     cid := sdk.baseapp_last_commit_id(app.base)
     app.app_hash = cid.hash
-    app.nonblock_commits = cid.version - app.height
     return applied, ""
 }
 
