@@ -2108,6 +2108,7 @@ func eval_call_fnval_ex(
             var dm Ref[GnoVal] = args[0]
             dk := val_map_key(m, args[1], 0)
             map_del(mut dm.map_entries, dk)
+            if map_has(dm.map_key_cells, dk) == 1 { map_del(mut dm.map_key_cells, dk) }
             return val_nil()
         }
         if bfn == "copy" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 {
@@ -8186,6 +8187,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                     var mv Ref[GnoVal] = args[0]
                     k := val_format(m, args[1])
                     map_del(mut mv.map_entries, k)
+                    if map_has(mv.map_key_cells, k) == 1 { map_del(mut mv.map_key_cells, k) }
                 }
                 return val_nil()
             case "panic":
