@@ -1,0 +1,46 @@
+# Upgrades
+
+## Operator steps: schedule, halt, restart
+
+1. **Schedule** (the genesis `upgrade_authority` only). Genesis params set it:
+
+   ```toml
+   [upgrade]
+   authority = "g1..."
+   ```
+
+   Then sign and broadcast `MsgScheduleUpgrade` for height `U` and rules version `v`:
+
+   ```sh
+   gnokey maketx schedule-upgrade --remote <host:rpc_port> --broadcast <secret> <chain_id> <U> <v>
+   ```
+
+   Any other signer is refused with `signer <addr> is not the upgrade_authority`. At the end of
+   block `U` every binary writes `rules_version = v` into chain state.
+
+2. **Halt**. Restart the node with `--halt-height H` (an operator setting, never stored in a
+   snapshot). At height `H` the node writes `snapshots/H.snap`, logs
+   `[halt] reached halt height H`, and exits 0. Halt heights are listed in `snapshots/halts`;
+   retention never deletes those snapshots.
+
+3. **Restart** with the new binary on the same `--data-dir`. It loads the newest snapshot,
+   migrates its format if older (log: `migrated ... from format 2 to 3`), and checks the state's
+   `rules_version` (the params-store value, not the snapshot header) against its supported
+   range. Outside it, it exits non-zero with
+   `state rules_version r is outside this binary's supported range MIN..MAX`.
+
+A binary that reaches an upgrade whose `rules_version` is above its `MAX_RULES` commits block
+`U`, writes no snapshot at `U`, logs
+`upgrade to rules_version v at height U needs a newer binary (this one supports up to MAX)`,
+and exits 1 before block `U+1`. Start the newer binary on the same home; state is identical.
+
+## Snapshot format
+
+Node snapshot format 3 adds the rules_version range of the binary that wrote it. Format 2 files
+load through a migration that fills it with `1..1` (every format-2 writer ran rules 1 only).
+A snapshot whose header `rules_version` differs from its state is refused naming both.
+
+## Check
+
+`scripts/verify_upgrade_schedule.sh` runs all of the above on one validator, starting from a
+format-2 snapshot written by the real `01e6352` build.

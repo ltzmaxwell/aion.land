@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Upgrade schedule on 1 validator: a format-2 snapshot from the real old build (01e6352) loads through
+# the 2->3 migration; gnokey schedules (15, 2); halt heights keep their snapshots; builds patched to
+# MIN_RULES=3 / MAX_RULES=1 refuse or stop. Nodes stop on their own or by SIGTERM only.
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+AION_ROOT="${AION_ROOT:-../aion}"
+AIONC="${AIONC:-$AION_ROOT/bin/aionc}"
+AION_ABS="$(cd "$AION_ROOT" && pwd)"
+GNOLAND="${AION_GNOLAND:-$ROOT/bin/gnoland}"
+GNOKEY="${AION_GNOKEY:-$ROOT/bin/gnokey}"
+OLD_REV=01e6352
+BASE="${UPG_PORT_BASE:-42300}"   # p2p = BASE, rpc = BASE+1 (range 42300-42349)
+CHAIN=upg-sched
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/upg_sched.XXXXXX")"
+PID=""
+LOG="$TMP/none.log"
+
+cleanup() {
+    if [[ -n "$PID" ]]; then kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+fail() {
+    echo "FAIL: $1" >&2
+    echo "--- $(basename "$LOG") ---" >&2
+    tail -n 25 "$LOG" 2>/dev/null | cut -c1-300 >&2 || true
+    exit 1
+}
+
+[[ -x "$GNOLAND" && -x "$GNOKEY" ]] || fail "build bin/gnoland and bin/gnokey first (scripts/verify_aionland.sh)"
+[[ -x "$AIONC" ]] || fail "no aionc at $AIONC"
+
+# Copies a source tree into $1 (old revision or this tree), points aion/llm at AION_ROOT and builds it.
+prepare_tree() {
+    local dir="$1" src="$2"
+    mkdir -p "$dir"
+    if [[ "$src" == "old" ]]; then
+        git -C "$ROOT" archive "$OLD_REV" | tar -x -C "$dir"
+    else
+        tar -cf - aion.mod apps packages | tar -x -C "$dir"
+    fi
+    sed "s#^replace aion/llm => .*#replace aion/llm => $AION_ABS/packages/llm#" "$dir/aion.mod" >"$dir/aion.mod.new"
+    mv "$dir/aion.mod.new" "$dir/aion.mod"
+}
+patch_const() {  # dir, name, value
+    local f="$1/packages/aionland/pkg/gnoland/upgrade.ao"
+    sed "s/^const $2 i64 = [0-9]*/const $2 i64 = $3/" "$f" >"$f.new"
+    mv "$f.new" "$f"
+    grep -q "^const $2 i64 = $3\$" "$f" || fail "patching $2=$3 in $f"
+}
+build_tree() {
+    (cd "$1" && "$AIONC" build --c-src apps/gnoland/net_sigpipe.c -o "$1/gnoland" apps/gnoland/main.ao) >"$1.build.log" 2>&1
+}
+
+AUTH="$("$GNOKEY" addr alice aion-dev-alice | sed -n 's/.*g1=\([^ ]*\).*/\1/p')"
+OTHER="$("$GNOKEY" addr bob aion-dev-bob | sed -n 's/.*g1=\([^ ]*\).*/\1/p')"
+[[ -n "$AUTH" && -n "$OTHER" ]] || fail "no dev addresses"
+printf '[upgrade]\nauthority = "%s"\n' "$AUTH" >"$TMP/params.toml"
+
+start_node() {  # binary, home, log, block_ms, extra args...
+    local bin="$1" home="$2" ms="$4"
+    LOG="$3"
+    shift 4
+    "$bin" start --chain-id "$CHAIN" --val-count 1 --val-index 0 --snapshot-interval 5 \
+        --rpc-port $((BASE + 1)) --p2p-port "$BASE" --data-dir "$home" \
+        --genesis-params "$TMP/params.toml" --block-ms "$ms" "$@" >>"$LOG" 2>&1 &
+    PID=$!
+}
+stop_node() {
+    kill -TERM "$PID" 2>/dev/null || true
+    wait "$PID" 2>/dev/null || true
+    PID=""
+}
+wait_exit() {  # seconds; sets RC to the node's exit code
+    local i
+    for i in $(seq 1 $(($1 * 4))); do
+        if ! kill -0 "$PID" 2>/dev/null; then
+            RC=0
+            wait "$PID" || RC=$?
+            PID=""
+            return 0
+        fi
+        sleep 0.25
+    done
+    fail "node did not stop within $1s"
+}
+height() {
+    curl -sf --max-time 3 "http://127.0.0.1:$((BASE + 1))/status" 2>/dev/null |
+        python3 -c 'import json,sys; print(int(json.load(sys.stdin)["result"]["sync_info"]["latest_block_height"]))' 2>/dev/null || echo 0
+}
+wait_height() {  # height, what
+    local i
+    for i in $(seq 1 480); do
+        [[ "$(height)" -ge "$1" ]] && return 0
+        kill -0 "$PID" 2>/dev/null || fail "node exited while waiting for $2"
+        sleep 0.25
+    done
+    fail "node did not reach height $1 ($2), at $(height)"
+}
+tip() { echo $(($(wc -c <"$1/blockstore.db.idx") / 24)); }
+snap_fmt() { head -c 40 "$1" | sed -n 's/^AIONNODESNAP \([0-9]*\) .*/\1/p'; }
+
+echo "[0/6] build $OLD_REV and two patched builds of this tree (MIN_RULES=3, MAX_RULES=1)"
+prepare_tree "$TMP/old" old
+prepare_tree "$TMP/min3" new
+patch_const "$TMP/min3" MIN_RULES 3
+prepare_tree "$TMP/max1" new
+patch_const "$TMP/max1" MAX_RULES 1
+build_tree "$TMP/old" & B1=$!
+build_tree "$TMP/min3" & B2=$!
+build_tree "$TMP/max1" & B3=$!
+wait "$B1" || { LOG="$TMP/old.build.log"; fail "old build"; }
+wait "$B2" || { LOG="$TMP/min3.build.log"; fail "MIN_RULES=3 build"; }
+wait "$B3" || { LOG="$TMP/max1.build.log"; fail "MAX_RULES=1 build"; }
+for b in old min3 max1; do [[ -x "$TMP/$b/gnoland" ]] || fail "build $b produced no binary"; done
+HOME_A="$TMP/home"
+
+echo "[1/6] $OLD_REV runs to height 10 (format-2 snapshot) and stops"
+start_node "$TMP/old/gnoland" "$HOME_A" "$TMP/old.log" 3000
+wait_height 10 "old build height 10"
+stop_node
+[[ "$(tip "$HOME_A")" -eq 10 ]] || fail "old build stopped at $(tip "$HOME_A"), want 10"
+[[ "$(snap_fmt "$HOME_A/snapshots/10.snap")" == 2 ]] || fail "10.snap is not format 2"
+
+echo "[2/6] this tree, halt 12: loads 10 through 2->3, schedules (15, 2) from the authority only"
+start_node "$GNOLAND" "$HOME_A" "$TMP/run12.log" 3000 --halt-height 12
+wait_height 10 "restart on the old home"
+grep -q "migrated $HOME_A/snapshots/10.snap from format 2 to 3" "$LOG" || fail "log shows no 2->3 migration of 10.snap"
+grep -q "loaded snapshot at height 10" "$LOG" || fail "did not load snapshot 10"
+OUT_A="$("$GNOKEY" maketx schedule-upgrade --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-alice "$CHAIN" 15 2 2>&1)" ||
+    fail "authority schedule refused: $OUT_A"
+RC=0
+OUT_B="$("$GNOKEY" maketx schedule-upgrade --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-bob "$CHAIN" 15 2 2>&1)" || RC=$?
+[[ "$RC" -ne 0 ]] || fail "schedule from another key accepted: $OUT_B"
+echo "$OUT_B" | grep -q "signer $OTHER is not the upgrade_authority" || fail "refusal does not name why: $OUT_B"
+wait_exit 120
+[[ "$RC" -eq 0 ]] || fail "halt at 12 exited $RC"
+grep -q "reached halt height 12" "$LOG" || fail "no halt line"
+[[ "$(tip "$HOME_A")" -eq 12 && -f "$HOME_A/snapshots/12.snap" ]] || fail "want tip 12 and 12.snap, got $(tip "$HOME_A")"
+[[ "$(snap_fmt "$HOME_A/snapshots/12.snap")" == 3 ]] || fail "12.snap is not format 3"
+cp -R "$HOME_A" "$TMP/home12"
+
+echo "[3/6] restart, halt 22: loads 12, passes 15 (rules_version 2), 12.snap survives retention"
+start_node "$GNOLAND" "$HOME_A" "$TMP/run22.log" 500 --halt-height 22
+wait_exit 120
+[[ "$RC" -eq 0 ]] || fail "halt at 22 exited $RC"
+grep -q "loaded snapshot at height 12" "$LOG" || fail "did not load snapshot 12"
+[[ "$(tip "$HOME_A")" -eq 22 && -f "$HOME_A/snapshots/22.snap" ]] || fail "want tip 22 and 22.snap"
+[[ -f "$HOME_A/snapshots/12.snap" ]] || fail "retention deleted the halt snapshot 12.snap: $(ls "$HOME_A/snapshots" | tr '\n' ' ')"
+grep -a -q "AIONSNAP 1 2 22 " "$HOME_A/snapshots/22.snap" || fail "22.snap state is not at rules_version 2"
+
+echo "[4/6] MIN_RULES=3 build refuses that home"
+start_node "$TMP/min3/gnoland" "$HOME_A" "$TMP/min3.log" 500
+wait_exit 120
+[[ "$RC" -ne 0 ]] || fail "MIN_RULES=3 build exited 0"
+grep -q "state rules_version 2 is outside this binary's supported range 3\.\.2" "$LOG" || fail "no range sentence (r=2, MIN=3)"
+
+echo "[5/6] MAX_RULES=1 build on a copy of the halt-12 home halts at 15"
+start_node "$TMP/max1/gnoland" "$TMP/home12" "$TMP/max1.log" 500
+wait_exit 120
+[[ "$RC" -ne 0 ]] || fail "MAX_RULES=1 build exited 0"
+grep -q "upgrade to rules_version 2 at height 15 needs a newer binary (this one supports up to 1)" "$LOG" ||
+    fail "no needs-newer-binary sentence"
+[[ "$(tip "$TMP/home12")" -eq 15 ]] || fail "MAX_RULES=1 build stopped at $(tip "$TMP/home12"), want 15"
+[[ ! -f "$TMP/home12/snapshots/15.snap" ]] || fail "MAX_RULES=1 build wrote a snapshot at 15"
+
+echo "[6/6] this tree continues past 15 on that home"
+start_node "$GNOLAND" "$TMP/home12" "$TMP/after.log" 500
+wait_height 17 "past the upgrade"
+stop_node
+grep -q "loaded snapshot at height 12" "$LOG" || fail "did not load snapshot 12 after the MAX_RULES=1 stop"
+! grep -q "needs a newer binary" "$LOG" || fail "this tree stopped for a newer binary"
+
+echo "UPGRADE_SCHEDULE_PASS"
