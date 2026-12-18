@@ -1061,6 +1061,7 @@ type BftRestoreState struct {
     tip_d_res   []ResponseDeliverTx
     tx_replayed i64
     restored_h  i64
+    halted      str
 }
 
 func gnoland_bft_restore_init(nd Ref[GnoLandNode]) Ref[BftRestoreState] {
@@ -1077,6 +1078,7 @@ func gnoland_bft_restore_init(nd Ref[GnoLandNode]) Ref[BftRestoreState] {
         tip_d_res: make([]ResponseDeliverTx, 0),
         tx_replayed: 0,
         restored_h: 0,
+        halted: "",
     })
 }
 
@@ -1084,9 +1086,18 @@ func gnoland_bft_restore_apply(mut nd Ref[GnoLandNode], mut rs Ref[BftRestoreSta
     if is_nil(nd) || is_nil(rs) {
         return "nil node or restore state"
     }
+    if rs.halted != "" {
+        return ""
+    }
     h := rs.restored_h + 1
     if blk.header.height != h {
         return "disk restore height mismatch at height " + i64_to_str(h)
+    }
+    // A block BeginBlock would refuse ends the restore at h-1, where a never-stopped node stops too.
+    refusal := gnoland_block_refusal(nd.app, h)
+    if refusal != "" {
+        rs.halted = refusal
+        return ""
     }
     if blk.header.chain_id != nd.cs.state.chain_id {
         return "disk restore chain_id mismatch at height " + i64_to_str(h)
@@ -1134,6 +1145,11 @@ func gnoland_bft_restore_apply(mut nd Ref[GnoLandNode], mut rs Ref[BftRestoreSta
         if app_r.min_gas_price_amt > 1 {
             app_r.min_gas_price_amt = app_r.min_gas_price_amt - 1
         }
+        e_base := sdk.baseapp_end_block(mut app_r.base, RequestEndBlock{height: h})
+        e_resp := gnoland_end_block_tail(mut app_r, h, e_base)
+        var env_e Ref[Environment] = nd.rpc_env
+        rpc.env_index_block_results(mut env_e, h, blk.txs, cur_d_res, e_resp)
+        val_updates = e_resp.validator_updates
     }
     var next_vals Ref[ValidatorSet] = types.valset_copy(rs.cur_next)
     if len(val_updates) > 0 {

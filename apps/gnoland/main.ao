@@ -5763,6 +5763,9 @@ func main() i64 {
             }
             disk_bs_restored = rest_h
             tx_blocks_replayed = tx_rep
+            if rs.halted != "" {
+                print_str("[disk_bs] restore stopped at height " + i64_to_str(rest_h) + ": " + rs.halted + "\n")
+            }
         } else {
             replayed = replay_disk_wal(mut nd, wal_file, mut dbs)
             if block_save_failed(dbs) {
