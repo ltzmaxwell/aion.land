@@ -64,6 +64,18 @@ func main() {
 		}
 	}
 	println("reset", s, len(m), keys(m), m["b"])
+
+	m = mk()
+	n := 0
+	for k := range m {
+		n++
+		delete(m, k)
+		m[k] = 5
+		if n >= 100 {
+			break
+		}
+	}
+	println("spin", n < 100, len(m), keys(m))
 }
 
 // Output:
@@ -72,3 +84,4 @@ func main() {
 // earlier abcd 3 [bcd]
 // all a 0 []
 // reset abcd 4 [acdb] 9
+// spin true 4 [abcd]
