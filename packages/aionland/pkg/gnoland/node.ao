@@ -75,7 +75,6 @@ type GnoLandNode struct {
     evidence_pool    []GnoEvidenceRecord
     snap_dir         str
     snap_interval    i64
-    snap_owed        bool
 }
 
 // Constructs and initializes a complete GnoLandNode from GenesisDoc + GnoGenesisState.
@@ -134,7 +133,6 @@ func new_gnoland_node(
         evidence_pool: make([]GnoEvidenceRecord, 0),
         snap_dir: "",
         snap_interval: 0,
-        snap_owed: false,
     }), rep, ""
 }
 

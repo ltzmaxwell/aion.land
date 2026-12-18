@@ -67,8 +67,15 @@ wait_height() {  # node, height, what
     fail "node$1 did not reach height $2 ($3), at $(height "$1")"
 }
 
-send() { "$GNOKEY" maketx send --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-alice "$CHAIN" "$BOB" "$1ugnot" >/dev/null || fail "bank send $1"; }
-incr() { "$GNOKEY" maketx call --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-charlie "$CHAIN" gno.land/r/charlie/snapcounter Incr >/dev/null || fail "call Incr"; }
+# Each tx waits two blocks, so the next one from the same account reads the new sequence.
+tx() {
+    local what="$1" out h0; shift
+    h0="$(height 0)"
+    out="$("$GNOKEY" maketx "$@" 2>&1)" || fail "$what: $out"
+    wait_height 0 $((h0 + 2)) "$what"
+}
+send() { tx "bank send $1" send --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-alice "$CHAIN" "$BOB" "$1ugnot"; }
+incr() { tx "call Incr" call --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-charlie "$CHAIN" gno.land/r/charlie/snapcounter Incr; }
 
 # app hash per height from one node's own records: "h app_hash" lines
 app_hashes() {
@@ -96,7 +103,7 @@ func Incr() int {
 func Render(path string) string { return "count" }
 GNO
 send 1001
-"$GNOKEY" maketx addpkg --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-charlie "$CHAIN" gno.land/r/charlie/snapcounter "$TMP/snapcounter.gno" >/dev/null || fail "addpkg"
+tx "addpkg" addpkg --remote "127.0.0.1:$((BASE + 1))" --broadcast aion-dev-charlie "$CHAIN" gno.land/r/charlie/snapcounter "$TMP/snapcounter.gno"
 incr
 send 1002
 incr
@@ -125,16 +132,22 @@ REEXEC="$(sed -n 's/.*re-executed \([0-9]*\) blocks.*/\1/p' "$TMP/node2.log" | h
 echo "  loaded snapshot at height $LOADED, re-executed $REEXEC blocks, fast-synced to $(height 2)"
 
 echo "[5/6] validator 2 signs the next 3 commits and matches the full node"
-V2ADDR="$(rpc 2 /status | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["validator_info"]["address"])')"
+signers() {  # validator addresses (hex) in the commit for height $1, from validator 0's block log
+    python3 -c 'import sys
+line = open(sys.argv[1]).read().split("\n")[int(sys.argv[2]) - 1]
+for v in line.split("@@", 1)[1].split(";"):
+    f = v.split("|")
+    if len(f) == 10: print(f[4])' "$TMP/node0/blocks.wal" "$1" | sort
+}
 R=$(height 2)
 send 1004
 incr
 wait_height 2 $((R + 4)) "3 commits after restart"
+# Validator 2's address: the signer of a later commit that was missing while it was down.
+V2ADDR="$(comm -13 <(signers $((TIP + 2))) <(signers $((R + 1))) | head -n 1)"
+[[ -n "$V2ADDR" ]] || fail "no new signer for height $((R + 1)) compared with height $((TIP + 2)) (validator 2 down)"
 for h in $((R + 1)) $((R + 2)) $((R + 3)); do
-    rpc 0 "/block?height=$((h + 1))" | python3 -c 'import json,sys
-pcs = json.load(sys.stdin)["result"]["block"]["last_commit"]["precommits"] or []
-sys.exit(0 if any(p and p.get("validator_address") == sys.argv[1] for p in pcs) else 1)' "$V2ADDR" ||
-        fail "validator 2 ($V2ADDR) did not sign the commit for height $h"
+    signers "$h" | grep -qx "$V2ADDR" || fail "validator 2 ($V2ADDR) did not sign the commit for height $h"
 done
 wait_height 4 "$(height 2)" "full node catch-up"
 END_H="$(height 2)"
