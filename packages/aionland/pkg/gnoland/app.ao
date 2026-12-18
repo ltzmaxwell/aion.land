@@ -181,15 +181,27 @@ func gnoland_credit_genesis_balances(mut app Ref[GnoLandApp], sheet str) (i64, s
     return len(bals), ""
 }
 
+// Why BeginBlock refuses height h ("" when it runs); the disk restore stops at the same height.
+func gnoland_block_refusal(app Ref[GnoLandApp], h i64) str {
+    if is_nil(app) {
+        return "nil GnoLandApp"
+    }
+    if app.opts.halt_height > 0 && h > app.opts.halt_height {
+        return "node reached halt_height"
+    }
+    if app.upgrade_halt_height > 0 && h >= 1 && !upgrades.upgrades_height_in_range(h, 1, app.upgrade_halt_height) {
+        return "upgrade halt_height reached"
+    }
+    return ""
+}
+
 func gnoland_begin_block(mut app Ref[GnoLandApp], req RequestBeginBlock) ResponseBeginBlock {
     if is_nil(app) {
         return ResponseBeginBlock{base: abci.response_err(1, "nil GnoLandApp")}
     }
-    if app.opts.halt_height > 0 && req.header.height > app.opts.halt_height {
-        return ResponseBeginBlock{base: abci.response_err(99, "node reached halt_height")}
-    }
-    if app.upgrade_halt_height > 0 && req.header.height >= 1 && !upgrades.upgrades_height_in_range(req.header.height, 1, app.upgrade_halt_height) {
-        return ResponseBeginBlock{base: abci.response_err(99, "upgrade halt_height reached")}
+    refusal := gnoland_block_refusal(app, req.header.height)
+    if refusal != "" {
+        return ResponseBeginBlock{base: abci.response_err(99, refusal)}
     }
     app.height = req.header.height
     app.block_gas_used = 0
@@ -1154,6 +1166,28 @@ func gnoland_record_evidence_slash(mut app Ref[GnoLandApp], count i64) {
     }
 }
 
+// EndBlock output that does not depend on the block's txs; the disk restore runs it for empty blocks.
+func gnoland_end_block_tail(mut app Ref[GnoLandApp], h i64, resp ResponseEndBlock) ResponseEndBlock {
+    var r ResponseEndBlock = resp
+    if is_nil(app) {
+        return r
+    }
+    if len(app.pending_val_updates) > 0 {
+        var vi i64 = 0
+        for vi < len(app.pending_val_updates) {
+            push(mut r.validator_updates, app.pending_val_updates[vi])
+            vi++
+        }
+        app.pending_val_updates = make([]ValidatorUpdate, 0)
+    }
+    if app.upgrade_halt_height > 0 && h >= app.upgrade_halt_height {
+        var attrs []EventAttribute = make([]EventAttribute, 0)
+        push(mut attrs, EventAttribute{key: "halt_height", value: i64_to_str(app.upgrade_halt_height)})
+        push(mut r.base.events, Event{kind: "upgrade_halt", attrs: attrs})
+    }
+    return r
+}
+
 // EndBlocker: runs GasPriceKeeper dynamic fee floor update, governance ValidatorUpdates,
 // pkg/upgrades scheduled halt check, and structured pkg/log block summary.
 func gnoland_end_block(mut app Ref[GnoLandApp], req RequestEndBlock) ResponseEndBlock {
@@ -1167,21 +1201,8 @@ func gnoland_end_block(mut app Ref[GnoLandApp], req RequestEndBlock) ResponseEnd
     } else if app.block_gas_used == 0 && app.min_gas_price_amt > 1 {
         app.min_gas_price_amt = app.min_gas_price_amt - 1
     }
-    // 2. Governance ValidatorUpdates
-    if len(app.pending_val_updates) > 0 {
-        var vi i64 = 0
-        for vi < len(app.pending_val_updates) {
-            push(mut resp.validator_updates, app.pending_val_updates[vi])
-            vi++
-        }
-        app.pending_val_updates = make([]ValidatorUpdate, 0)
-    }
-    // 3. Upgrade ledger halt check (pkg/upgrades)
-    if app.upgrade_halt_height > 0 && req.height >= app.upgrade_halt_height {
-        var attrs []EventAttribute = make([]EventAttribute, 0)
-        push(mut attrs, EventAttribute{key: "halt_height", value: i64_to_str(app.upgrade_halt_height)})
-        push(mut resp.base.events, Event{kind: "upgrade_halt", attrs: attrs})
-    }
+    // 2-3. Governance ValidatorUpdates and upgrade ledger halt check (pkg/upgrades)
+    resp = gnoland_end_block_tail(mut app, req.height, resp)
     // 4. Structured pkg/log EndBlock entry
     var fields []LogField = make([]LogField, 0)
     push(mut fields, LogField{key: "height", val: i64_to_str(req.height)})
