@@ -157,4 +157,8 @@ func test_snapshot_retain_keeps_unreadable_files() {
     assert(r1 == "keep 30,35,40,45, drop ", "unreadable 35 kept and not counted: " + r1)
     r2 := ns_retain("20,25,30,35,40", "0,0,0,2,0", 45, 0)
     assert(r2 == "keep 30,35,40,45, drop 25,20,", "unreadable kept, two good kept: " + r2)
+    r3 := ns_retain("5,10,15", "1,2,0", 20, 0)
+    assert(r3 == "keep 10,15,20, drop 5,", "live case: unreadable 10 kept, bad 5 deleted: " + r3)
+    r4 := ns_retain("5,10,15", "3,0,0", 20, 0)
+    assert(r4 == "keep 10,15,20, drop ", "missing 5 leaves the list, nothing deleted: " + r4)
 }

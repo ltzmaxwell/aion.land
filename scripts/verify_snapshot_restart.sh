@@ -15,6 +15,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/snap_restart.XXXXXX")"
 PIDS=("" "" "" "" "")
 
 cleanup() {
+    chmod 644 "$TMP/node3/snapshots/5.snap" 2>/dev/null || true
     for p in "${PIDS[@]}"; do
         if [[ -n "$p" ]]; then kill -TERM "$p" 2>/dev/null || true; fi
     done
@@ -111,6 +112,9 @@ wait_height 1 6 "validator 1's first snapshot"
 # A bad line in validator 1's snapshot list must not stop its later snapshots.
 printf '999999\njunk\n' >>"$TMP/node1/snapshots/heights"
 wait_height 2 12 "height 12"
+# An intact snapshot the node cannot read must survive later writes, with a warning.
+[[ -f "$TMP/node3/snapshots/5.snap" ]] || fail "validator 3 has no snapshot at height 5"
+chmod 000 "$TMP/node3/snapshots/5.snap"
 ls "$TMP/node2/snapshots/" | grep -q '^10\.snap$' || fail "validator 2 wrote no snapshot at height 10: $(ls "$TMP/node2/snapshots/" 2>&1 | tr '\n' ' ')"
 [[ ! -d "$TMP/node4/snapshots" ]] || [[ -z "$(ls "$TMP/node4/snapshots")" ]] || fail "full node wrote snapshots with --snapshot-interval 0"
 
@@ -182,6 +186,12 @@ V1_NEWEST="$(sed -n 's/.*\[snapshot\] wrote height \([0-9]*\).*/\1/p' "$TMP/node
 [[ "$(grep -c 'ignoring .* line(s) in' "$TMP/node1.log")" -eq 1 ]] || fail "want exactly one warning about the bad list lines"
 grep -qx 999999 "$TMP/node1/snapshots/heights" && fail "bad list line was kept"
 echo "  validator 1 ignored bad list lines once and kept writing (newest $V1_NEWEST)"
+
+ls "$TMP/node3/snapshots/" | grep -qx 5.snap || fail "validator 3 deleted its unreadable 5.snap"
+grep -qx 5 "$TMP/node3/snapshots/heights" || fail "validator 3 dropped 5 from its snapshot list"
+grep -q "cannot read .*node3/snapshots/5.snap; kept" "$TMP/node3.log" || fail "validator 3 gave no warning for the unreadable 5.snap"
+grep -q "deleting .*5.snap" "$TMP/node3.log" && fail "validator 3 logged deleting 5.snap"
+echo "  validator 3 kept its unreadable 5.snap with a warning (list: $(tr '\n' ' ' <"$TMP/node3/snapshots/heights"))"
 
 echo "[6/6] a bad format version in the newest snapshot stops the node"
 stop_node 2

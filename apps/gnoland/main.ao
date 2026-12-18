@@ -724,13 +724,21 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
     }
     var status []i64 = make([]i64, 0)
     var why_bad Map[i64, str] = make(Map[i64, str])
+    // The directory listing tells an absent file from one present but unreadable.
+    var present Map[str, bool] = make(Map[str, bool])
+    names := dir_list(nd.snap_dir)
+    var ni i64 = 0
+    for ni < len(names) {
+        map_set(mut present, names[ni], true)
+        ni++
+    }
     var gi i64 = 0
     for gi < len(old) {
-        gp := nd.snap_dir + "/" + i64_to_str(old[gi]) + ".snap"
+        gn := i64_to_str(old[gi]) + ".snap"
+        gp := nd.snap_dir + "/" + gn
         var st i64 = gnoland.SNAP_FILE_GOOD
-        if !file_exists(gp) {
-            st = gnoland.SNAP_FILE_BAD
-            map_set(mut why_bad, old[gi], "missing")
+        if !map_has(present, gn) {
+            st = gnoland.SNAP_FILE_MISSING
         } else {
             fd := file_open(gp, 0)
             if fd < 0 {
@@ -781,7 +789,11 @@ func load_newest_snapshot(mut nd Ref[GnoLandNode], dir str, dbs Ref[DiskBlockSto
         h := hs[i]
         i = i - 1
         path := dir + "/" + i64_to_str(h) + ".snap"
-        if h < 1 || h > dbs.indexed_height || !file_exists(path) { continue }
+        if h < 1 || h > dbs.indexed_height { continue }
+        if !file_exists(path) {
+            print_str("[snapshot] skip " + path + ": missing or cannot be read\n")
+            continue
+        }
         ns, derr, fatal := gnoland.node_snapshot_decode(str_to_bytes(file_read_text(path)))
         if fatal { return 0, nil, "snapshot " + path + ": " + derr }
         if derr != "" {
