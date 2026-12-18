@@ -6,11 +6,12 @@ import "../../../tm2/pkg/store"
 import "../sdk/vm"
 
 // Snapshot of the committed non-VM app state (D4, D7, D8). Header line
-// `AIONSNAP <format_version> <rules_version> <height> <app_hash_hex>`, then a body of
+// `AIONSNAP <format_version> <rules_version> <height> <app_hash_hex> <body_sha256_hex>`, then a body of
 // `<decimal>;` numbers and `<len>;<bytes>` strings. VM heap state is added by T5.
 
 const SNAP_MAGIC str = "AIONSNAP"
 const SNAP_FORMAT_VERSION i64 = 1
+const SNAP_MAX_RULES_VERSION i64 = 1
 const SNAP_MAX_I64 i64 = 9223372036854775807
 
 type SnapRd struct {
@@ -196,10 +197,27 @@ func snap_node_at(mut r Ref[SnapRd], nodes []Ref[Node], idx i64) Ref[Node] {
     return nodes[idx]
 }
 
-// Rebuilds every node hash from its contents, so a changed byte changes the app hash.
+func snap_bytes_lt(a []u8, b []u8) bool {
+    var i i64 = 0
+    for i < len(a) && i < len(b) {
+        if i64(a[i]) != i64(b[i]) { return i64(a[i]) < i64(b[i]) }
+        i++
+    }
+    return len(a) < len(b)
+}
+
+func snap_bytes_eq(a []u8, b []u8) bool {
+    return len(a) == len(b) && !snap_bytes_lt(a, b) && !snap_bytes_lt(b, a)
+}
+
+// Rebuilds every node hash and checks what the hash does not cover: inner key = smallest
+// key of the right subtree, ordered keys, size/height sums, child versions <= parent version,
+// root of version v made at or before v, working root = latest version root.
 func snap_decode_iavl(mut r Ref[SnapRd]) Ref[Tree] {
     cnt := snap_r_count(mut r)
     var nodes []Ref[Node] = make([]Ref[Node], 0)
+    var mins []Bytes = make([]Bytes, 0)
+    var maxs []Bytes = make([]Bytes, 0)
     var i i64 = 0
     for i < cnt && r.err == "" {
         key := snap_r_bytes(mut r)
@@ -218,13 +236,27 @@ func snap_decode_iavl(mut r Ref[SnapRd]) Ref[Tree] {
         right := snap_node_at(mut r, nodes, ri)
         var h []u8 = make([]u8, 0)
         if li == -1 && ri == -1 {
-            if sz != 1 || ht != 0 {
+            if sz != 1 || ht != 0 || ver < 1 {
                 snap_fail(mut r, "bad leaf node in snapshot body")
                 return nil
             }
             h = iavl.leaf_node_hash(key, val, ver)
+            push(mut mins, Bytes{data: key})
+            push(mut maxs, Bytes{data: key})
         } else if li >= 0 && ri >= 0 {
+            var mh i64 = left.height
+            if right.height > mh { mh = right.height }
+            if len(val) != 0 || sz != left.size + right.size || ht != mh + 1 || ver < left.version || ver < right.version {
+                snap_fail(mut r, "bad inner node in snapshot body")
+                return nil
+            }
+            if !snap_bytes_eq(key, mins[ri].data) || !snap_bytes_lt(maxs[li].data, mins[ri].data) {
+                snap_fail(mut r, "inner node key out of order in snapshot body")
+                return nil
+            }
             h = iavl.inner_node_hash(ht, sz, ver, left.hash, right.hash)
+            push(mut mins, Bytes{data: mins[li].data})
+            push(mut maxs, Bytes{data: maxs[ri].data})
         } else {
             snap_fail(mut r, "inner node with one child in snapshot body")
             return nil
@@ -242,10 +274,16 @@ func snap_decode_iavl(mut r Ref[SnapRd]) Ref[Tree] {
     }
     var vers []VersionRoot = make([]VersionRoot, 0)
     var hashes []HashBytes = make([]HashBytes, 0)
+    var last_idx i64 = -1
     i = 0
     for i < nv && r.err == "" {
         ridx := snap_r_i64(mut r)
         vr := snap_node_at(mut r, nodes, ridx)
+        if !is_nil(vr) && (i == 0 || vr.version > i) {
+            snap_fail(mut r, "version root newer than its version in snapshot body")
+            return nil
+        }
+        last_idx = ridx
         push(mut vers, VersionRoot{root: vr})
         if is_nil(vr) {
             push(mut hashes, HashBytes{data: make([]u8, 0)})
@@ -253,6 +291,9 @@ func snap_decode_iavl(mut r Ref[SnapRd]) Ref[Tree] {
             push(mut hashes, HashBytes{data: vr.hash})
         }
         i++
+    }
+    if r.err == "" && work != last_idx {
+        snap_fail(mut r, "working root is not the latest version root in snapshot body")
     }
     wroot := snap_node_at(mut r, nodes, work)
     if r.err != "" { return nil }
@@ -412,8 +453,6 @@ func snap_r_gno_store(mut r Ref[SnapRd]) SnapGnoStore {
 func encode_non_vm(app Ref[GnoLandApp]) []u8 {
     var b []u8 = make([]u8, 0)
     rms := app.base.rms
-    snap_w_raw(mut b, SNAP_MAGIC + " " + i64_to_str(SNAP_FORMAT_VERSION) + " " + i64_to_str(app.rules_version) + " " +
-        i64_to_str(app.height) + " " + bytes_to_hex(rms.last_commit_id.hash) + "\n")
     snap_w_i64(mut b, app.height)
     snap_w_bytes(mut b, app.app_hash)
     snap_w_i64(mut b, app.block_gas_used)
@@ -469,7 +508,15 @@ func encode_non_vm(app Ref[GnoLandApp]) []u8 {
     }
     snap_w_gno_store(mut b, vmk.machine.store)
     snap_w_gno_store(mut b, app.base.vm.store)
-    return b
+    var out []u8 = make([]u8, 0)
+    snap_w_raw(mut out, SNAP_MAGIC + " " + i64_to_str(SNAP_FORMAT_VERSION) + " " + i64_to_str(app.rules_version) + " " +
+        i64_to_str(app.height) + " " + bytes_to_hex(rms.last_commit_id.hash) + " " + sha256_hex(bytes_to_str(b)) + "\n")
+    var i2 i64 = 0
+    for i2 < len(b) {
+        push(mut out, b[i2])
+        i2++
+    }
+    return out
 }
 
 func snap_split_header(bz []u8) ([]str, i64) {
@@ -496,7 +543,7 @@ func snap_split_header(bz []u8) ([]str, i64) {
 func snap_hdr_i64(s str) (i64, bool) {
     var r Ref[SnapRd] = new(SnapRd{bz: str_to_bytes(s + ";"), pos: 0, err: ""})
     v := snap_r_i64(mut r)
-    return v, r.err == "" && r.pos == len(s) + 1
+    return v, r.err == "" && r.pos == len(s) + 1 && i64_to_str(v) == s
 }
 
 // Restores the non-VM state into `app` (all or nothing) and applies `opts` as the
@@ -504,17 +551,24 @@ func snap_hdr_i64(s str) (i64, bool) {
 func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
     if is_nil(app) { return "nil GnoLandApp" }
     hdr, body_at := snap_split_header(bz)
-    if body_at < 0 || len(hdr) != 5 || hdr[0] != SNAP_MAGIC {
+    if body_at < 0 || len(hdr) < 2 || hdr[0] != SNAP_MAGIC {
         return "not an AIONSNAP snapshot"
     }
     fv, ok1 := snap_hdr_i64(hdr[1])
     if !ok1 || fv != SNAP_FORMAT_VERSION {
         return "unknown snapshot format_version " + hdr[1] + " (this binary reads " + i64_to_str(SNAP_FORMAT_VERSION) + ")"
     }
+    if len(hdr) != 6 { return "bad snapshot header" }
+    if sha256_hex(bytes_to_str(bz[body_at:len(bz)])) != hdr[5] {
+        return "snapshot body sha256 differs from the header"
+    }
     rv, ok2 := snap_hdr_i64(hdr[2])
     hh, ok3 := snap_hdr_i64(hdr[3])
     if !ok2 || !ok3 || rv < 1 || hh < 0 {
         return "bad snapshot header"
+    }
+    if rv > SNAP_MAX_RULES_VERSION {
+        return "snapshot rules_version " + hdr[2] + " is above the highest this binary supports (" + i64_to_str(SNAP_MAX_RULES_VERSION) + ")"
     }
     var r Ref[SnapRd] = new(SnapRd{bz: bz, pos: body_at, err: ""})
     height := snap_r_i64(mut r)
@@ -551,6 +605,9 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
         tr := snap_decode_iavl(mut r)
         if r.err != "" { break }
         push(mut stores, NamedStore{name: name, kind: kind, tree: tr, bp_tree: nil, plain_db: nil})
+        if tr.version != cver {
+            return "snapshot store " + name + " is at version " + i64_to_str(tr.version) + ", commit version is " + i64_to_str(cver)
+        }
         push(mut infos, StoreInfo{name: name, commit_id: CommitID{version: tr.version, hash: tr.version_hashes[tr.version].data}})
         i++
     }
@@ -590,6 +647,8 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
     if bytes_to_hex(rebuilt) != hdr[4] {
         return "snapshot app hash mismatch: header " + hdr[4] + ", rebuilt " + bytes_to_hex(rebuilt)
     }
+    if bytes_to_hex(app_hash) != hdr[4] { return "snapshot body app_hash differs from the rebuilt app hash" }
+    if dh != height { return "snapshot deliver height " + i64_to_str(dh) + " differs from height " + i64_to_str(height) }
 
     var rms Ref[RootMultiStore] = app.base.rms
     rms.stores = stores
@@ -637,7 +696,7 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
 // Header fields without decoding the body: (format_version, rules_version, height, app_hash_hex).
 func snapshot_header(bz []u8) (i64, i64, i64, str) {
     hdr, at := snap_split_header(bz)
-    if at < 0 || len(hdr) != 5 { return 0, 0, 0, "" }
+    if at < 0 || len(hdr) != 6 { return 0, 0, 0, "" }
     fv, _ := snap_hdr_i64(hdr[1])
     rv, _ := snap_hdr_i64(hdr[2])
     hh, _ := snap_hdr_i64(hdr[3])
