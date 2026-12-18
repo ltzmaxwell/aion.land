@@ -668,7 +668,150 @@ func persist_committed_block_all(wal_file str, mut dbs Ref[DiskBlockStore], mut 
         dbs.save_err = err
         print_str("CRITICAL STOP: block " + i64_to_str(gnoland.gnoland_node_height(nd)) + " was not saved: " + err + "\n")
         _ = flush_stdout()
+        return
     }
+    write_snapshot_if_due(nd)
+}
+
+func snapshot_heights(dir str) []i64 {
+    var out []i64 = make([]i64, 0)
+    if !file_exists(dir + "/heights") { return out }
+    lines := gnoland.split_char(file_read_text(dir + "/heights"), 10)
+    var i i64 = 0
+    for i < len(lines) {
+        if len(lines[i]) > 0 { push(mut out, str_to_i64(lines[i])) }
+        i++
+    }
+    return out
+}
+
+func node_halt_height(nd Ref[GnoLandNode]) i64 {
+    if nd.app.opts.halt_height > 0 { return nd.app.opts.halt_height }
+    return nd.app.upgrade_halt_height
+}
+
+// Every snap_interval blocks (or the first height after, if a validator change is in flight) and at
+// the halt height; keeps the newest 3 plus any halt-height snapshot. A failed write only warns.
+func write_snapshot_if_due(nd Ref[GnoLandNode]) {
+    if is_nil(nd) || nd.snap_dir == "" || nd.snap_interval <= 0 { return }
+    h := gnoland.gnoland_node_height(nd)
+    halt := node_halt_height(nd)
+    var n2 Ref[GnoLandNode] = nd
+    if h % nd.snap_interval == 0 || h == halt { n2.snap_owed = true }
+    if !nd.snap_owed || h < 1 { return }
+    if gnoland.gnoland_snapshot_blocked(nd) {
+        print_str("[snapshot] skip height " + i64_to_str(h) + ": validator updates pending\n")
+        return
+    }
+    n2.snap_owed = false
+    _ = dir_mkdir_all(nd.snap_dir)
+    path := nd.snap_dir + "/" + i64_to_str(h) + ".snap"
+    werr := storage.write_file_atomic(path, gnoland.node_snapshot_encode(nd))
+    if werr != "" {
+        print_str("[snapshot] warn: cannot write " + path + ": " + werr + "\n")
+        return
+    }
+    old := snapshot_heights(nd.snap_dir)
+    var keep []i64 = make([]i64, 0)
+    var drop []i64 = make([]i64, 0)
+    var regular i64 = 1
+    var i i64 = len(old) - 1
+    for i >= 0 {
+        oh := old[i]
+        if oh != h {
+            if (halt > 0 && oh == halt) || regular < 3 {
+                push(mut keep, oh)
+                if !(halt > 0 && oh == halt) { regular++ }
+            } else {
+                push(mut drop, oh)
+            }
+        }
+        i = i - 1
+    }
+    var list str = ""
+    i = len(keep) - 1
+    for i >= 0 {
+        list = list + i64_to_str(keep[i]) + "\n"
+        i = i - 1
+    }
+    list = list + i64_to_str(h) + "\n"
+    lerr := storage.write_file_atomic(nd.snap_dir + "/heights", str_to_bytes(list))
+    if lerr != "" {
+        print_str("[snapshot] warn: cannot write the snapshot list: " + lerr + "\n")
+        return
+    }
+    i = 0
+    for i < len(drop) {
+        _ = file_remove(nd.snap_dir + "/" + i64_to_str(drop[i]) + ".snap")
+        i++
+    }
+    print_str("[snapshot] wrote height " + i64_to_str(h) + " to " + path + "\n")
+}
+
+// Newest snapshot at or below the block store tip whose app hash the chain confirms (block H+1's
+// header, or state.db's latest_app_hash at the tip). Returns (height or 0, restore state, fatal error).
+func load_newest_snapshot(mut nd Ref[GnoLandNode], dir str, dbs Ref[DiskBlockStore], dkv Ref[DiskKV], wal_lines []str) (i64, Ref[BftRestoreState], str) {
+    hs := snapshot_heights(dir)
+    var i i64 = len(hs) - 1
+    for i >= 0 {
+        h := hs[i]
+        i = i - 1
+        path := dir + "/" + i64_to_str(h) + ".snap"
+        if h < 1 || h > dbs.indexed_height || !file_exists(path) { continue }
+        ns, derr, fatal := gnoland.node_snapshot_decode(str_to_bytes(file_read_text(path)))
+        if fatal { return 0, nil, "snapshot " + path + ": " + derr }
+        if derr != "" {
+            print_str("[snapshot] skip " + path + ": " + derr + "\n")
+            continue
+        }
+        var want []u8 = make([]u8, 0)
+        if h < dbs.indexed_height {
+            nb, _, nerr := storage.disk_bs_load_block_indexed(dbs, h + 1)
+            if nerr == "" { want = nb.header.app_hash }
+        } else if !is_nil(dkv) {
+            kh, kok := storage.disk_kv_get(dkv, str_to_bytes("latest_height"))
+            ka, aok := storage.disk_kv_get(dkv, str_to_bytes("latest_app_hash"))
+            if kok && aok && str_to_i64(bytes_to_str(kh)) == h { want = ka }
+        }
+        if len(want) == 0 || gnoland.bytes_to_hex(want) != gnoland.bytes_to_hex(ns.app_hash) {
+            print_str("[snapshot] skip " + path + ": app hash not confirmed by the chain\n")
+            continue
+        }
+        blk_h, cm_h, lerr := storage.disk_bs_load_block_indexed(dbs, h)
+        if lerr != "" {
+            print_str("[snapshot] skip " + path + ": " + lerr + "\n")
+            continue
+        }
+        rs, rerr := gnoland.gnoland_bft_restore_from_snapshot(mut nd, ns, blk_h, cm_h)
+        if rerr != "" {
+            print_str("[snapshot] skip " + path + ": " + rerr + "\n")
+            continue
+        }
+        var k i64 = 1
+        var cur Block = blk_h
+        if h > 1 {
+            b1, _, e1 := storage.disk_bs_load_block_indexed(dbs, 1)
+            if e1 != "" { return 0, nil, "snapshot " + path + ": block 1: " + e1 }
+            cur = b1
+        }
+        for k <= h {
+            var after []u8 = ns.app_hash
+            var next Block = cur
+            if k < h {
+                bn, _, en := storage.disk_bs_load_block_indexed(dbs, k + 1)
+                if en != "" { return 0, nil, "snapshot " + path + ": block " + i64_to_str(k + 1) + ": " + en }
+                after = bn.header.app_hash
+                next = bn
+            }
+            var sl str = ""
+            if k - 1 < len(wal_lines) { sl = wal_lines[k - 1] }
+            gnoland.gnoland_bft_restore_record(mut nd, cur, sl, after, len(ns.vals.validators))
+            cur = next
+            k++
+        }
+        return h, rs, ""
+    }
+    return 0, nil, ""
 }
 
 func block_save_failed(dbs Ref[DiskBlockStore]) bool {
@@ -1248,6 +1391,9 @@ func handle_p2p_route(
             return 200, "dup_or_err:" + err, false, false, false
         }
         return 200, "ok", false, false, false
+    }
+    if (path == "/p2p/propose" || path == "/p2p/precommit") && !gnoland.gnoland_bft_is_validator(nd) {
+        return 409, "not a validator", false, false, false
     }
     if path == "/p2p/propose" {
         pv_wire, is_fresh, err := gnoland.gnoland_bft_handle_propose_ex(mut nd, body)
@@ -5456,6 +5602,8 @@ func main() i64 {
         var smoke bool = false
         var minimal_genesis bool = false
         var allow_shutdown bool = false
+        var snap_interval i64 = 100
+        var full_node bool = false
         var ai i64 = 2
         for ai < args_len() {
             a := args_get(ai)
@@ -5515,6 +5663,12 @@ func main() i64 {
             } else if a == "--allow-shutdown" {
                 allow_shutdown = true
                 ai = ai + 1
+            } else if a == "--snapshot-interval" && ai + 1 < args_len() {
+                snap_interval = str_to_i64(args_get(ai + 1))
+                ai = ai + 2
+            } else if a == "--full-node" {
+                full_node = true
+                ai = ai + 1
             } else {
                 ai = ai + 1
             }
@@ -5546,7 +5700,12 @@ func main() i64 {
         var nd Ref[GnoLandNode] = nil
         var rep ReplayReport = ReplayReport{txs_total: 0, txs_ok: 0, txs_failed: 0, first_err: ""}
         var err str = ""
-        if minimal_genesis {
+        if full_node {
+            nd_f, rep_f, err_f := gnoland.new_testchain_full_node(chain_id, val_cnt, p2p_port)
+            nd = nd_f
+            rep = rep_f
+            err = err_f
+        } else if minimal_genesis {
             nd_m, rep_m, err_m := gnoland.new_minimal_node(chain_id, val_idx, val_cnt, p2p_port)
             nd = nd_m
             rep = rep_m
@@ -5708,6 +5867,11 @@ func main() i64 {
             }
             dkv = dkv0
             storage.disk_kv_set_auto_compact(mut dkv, 512, 4)
+            if snap_interval > 0 {
+                var nd_s Ref[GnoLandNode] = nd
+                nd_s.snap_dir = data_dir + "/snapshots"
+                nd_s.snap_interval = snap_interval
+            }
         }
         peers := parse_peer_endpoints(peers_csv)
 
@@ -5741,6 +5905,15 @@ func main() i64 {
             }
             var rs Ref[BftRestoreState] = gnoland.gnoland_bft_restore_init(nd)
             var rh i64 = 1
+            snap_h, snap_rs, snap_err := load_newest_snapshot(mut nd, data_dir + "/snapshots", dbs, dkv, wal_lines)
+            if snap_err != "" {
+                print_str("CRITICAL: " + snap_err + "\n")
+                return 1
+            }
+            if snap_h > 0 {
+                rs = snap_rs
+                rh = snap_h + 1
+            }
             for rh <= dbs.indexed_height {
                 blk_i, cm_i, lerr := storage.disk_bs_load_block_indexed(dbs, rh)
                 if lerr != "" {
@@ -5763,6 +5936,9 @@ func main() i64 {
             }
             disk_bs_restored = rest_h
             tx_blocks_replayed = tx_rep
+            if snap_h > 0 {
+                print_str("[snapshot] loaded snapshot at height " + i64_to_str(snap_h) + ", re-executed " + i64_to_str(rest_h - snap_h) + " blocks\n")
+            }
             if rs.halted != "" {
                 print_str("[disk_bs] restore stopped at height " + i64_to_str(rest_h) + ": " + rs.halted + "\n")
             }

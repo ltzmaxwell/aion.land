@@ -1,0 +1,193 @@
+package gnoland
+
+import "../../../tm2/pkg/bft/types"
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/store"
+
+// Node snapshot (D9, D12): header `AIONNODESNAP <format_version> <height> <body_sha256_hex>`, then
+// the consensus state the next block needs and the app snapshot (snapshot.ao) as one string.
+
+const NODE_SNAP_MAGIC str = "AIONNODESNAP"
+const NODE_SNAP_FORMAT_VERSION i64 = 1
+
+type NodeSnapshot struct {
+    height        i64
+    last_bid      BlockID
+    time_sec      i64
+    total_txs     i64
+    vals_changed  i64
+    results_hash  []u8
+    app_hash      []u8
+    last_vals     Ref[ValidatorSet]
+    vals          Ref[ValidatorSet]
+    next_vals     Ref[ValidatorSet]
+    app_bz        []u8
+}
+
+func empty_node_snapshot() NodeSnapshot {
+    return NodeSnapshot{height: 0, last_bid: types.zero_block_id(), time_sec: 0, total_txs: 0, vals_changed: 0,
+        results_hash: make([]u8, 0), app_hash: make([]u8, 0), last_vals: nil, vals: nil, next_vals: nil, app_bz: make([]u8, 0)}
+}
+
+func snap_w_valset(mut b []u8, vs Ref[ValidatorSet]) {
+    snap_w_bool(mut b, !is_nil(vs))
+    if is_nil(vs) { return }
+    snap_w_i64(mut b, len(vs.validators))
+    var i i64 = 0
+    for i < len(vs.validators) {
+        v := vs.validators[i]
+        snap_w_bytes(mut b, v.address.data)
+        snap_w_bytes(mut b, v.pub_key.data)
+        snap_w_i64(mut b, v.voting_power)
+        snap_w_i64(mut b, v.proposer_priority)
+        i++
+    }
+    snap_w_i64(mut b, vs.proposer_idx)
+    snap_w_i64(mut b, vs.total_voting_power)
+}
+
+func snap_r_valset(mut r Ref[SnapRd]) Ref[ValidatorSet] {
+    if !snap_r_bool(mut r) { return nil }
+    var vs []Validator = make([]Validator, 0)
+    n := snap_r_count(mut r)
+    var i i64 = 0
+    for i < n && r.err == "" {
+        a := snap_r_bytes(mut r)
+        pk := snap_r_bytes(mut r)
+        pw := snap_r_i64(mut r)
+        pp := snap_r_i64(mut r)
+        push(mut vs, Validator{address: Address{data: a}, pub_key: PubKeyEd25519{data: pk}, voting_power: pw, proposer_priority: pp})
+        i++
+    }
+    pidx := snap_r_i64(mut r)
+    tot := snap_r_i64(mut r)
+    return new(ValidatorSet{validators: vs, proposer_idx: pidx, total_voting_power: tot})
+}
+
+// True while a validator change is in flight; no snapshot is written then (D9).
+func gnoland_snapshot_blocked(nd Ref[GnoLandNode]) bool {
+    if is_nil(nd) || is_nil(nd.app) || is_nil(nd.cs) { return true }
+    if len(nd.app.pending_val_updates) > 0 { return true }
+    st := nd.cs.state
+    return bytes_to_hex(types.valset_hash(st.next_validators)) != bytes_to_hex(types.valset_hash(st.validators))
+}
+
+func node_snapshot_encode(nd Ref[GnoLandNode]) []u8 {
+    st := nd.cs.state
+    var b []u8 = make([]u8, 0)
+    snap_w_i64(mut b, st.last_block_height)
+    snap_w_bytes(mut b, st.last_block_id.hash)
+    snap_w_i64(mut b, st.last_block_id.parts_header.total)
+    snap_w_bytes(mut b, st.last_block_id.parts_header.hash)
+    snap_w_i64(mut b, st.last_block_time_sec)
+    snap_w_i64(mut b, st.last_block_total_txs)
+    snap_w_i64(mut b, st.last_height_validators_changed)
+    snap_w_bytes(mut b, st.last_results_hash)
+    snap_w_bytes(mut b, st.app_hash)
+    snap_w_valset(mut b, st.last_validators)
+    snap_w_valset(mut b, st.validators)
+    snap_w_valset(mut b, st.next_validators)
+    snap_w_bytes(mut b, encode_non_vm(nd.app))
+    var out []u8 = make([]u8, 0)
+    snap_w_raw(mut out, NODE_SNAP_MAGIC + " " + i64_to_str(NODE_SNAP_FORMAT_VERSION) + " " +
+        i64_to_str(st.last_block_height) + " " + sha256_hex(bytes_to_str(b)) + "\n")
+    var i i64 = 0
+    for i < len(b) {
+        push(mut out, b[i])
+        i++
+    }
+    return out
+}
+
+// Returns (snapshot, err, fatal); fatal means a format version this binary cannot read.
+func node_snapshot_decode(bz []u8) (NodeSnapshot, str, bool) {
+    var ns NodeSnapshot = empty_node_snapshot()
+    hdr, at := snap_split_header(bz)
+    if at < 0 || len(hdr) < 2 || hdr[0] != NODE_SNAP_MAGIC {
+        return ns, "not an AIONNODESNAP snapshot", false
+    }
+    fv, ok := snap_hdr_i64(hdr[1])
+    if !ok || fv != NODE_SNAP_FORMAT_VERSION {
+        return ns, "format version " + hdr[1] + ", this binary reads " + i64_to_str(NODE_SNAP_FORMAT_VERSION), true
+    }
+    if len(hdr) != 4 { return ns, "bad snapshot header", false }
+    if sha256_hex(bytes_to_str(bz[at:len(bz)])) != hdr[3] {
+        return ns, "body sha256 differs from the header", false
+    }
+    hh, ok2 := snap_hdr_i64(hdr[2])
+    var r Ref[SnapRd] = new(SnapRd{bz: bz, pos: at, err: ""})
+    ns.height = snap_r_i64(mut r)
+    bh := snap_r_bytes(mut r)
+    pt := snap_r_i64(mut r)
+    ph := snap_r_bytes(mut r)
+    ns.last_bid = BlockID{hash: bh, parts_header: PartSetHeader{total: pt, hash: ph}}
+    ns.time_sec = snap_r_i64(mut r)
+    ns.total_txs = snap_r_i64(mut r)
+    ns.vals_changed = snap_r_i64(mut r)
+    ns.results_hash = snap_r_bytes(mut r)
+    ns.app_hash = snap_r_bytes(mut r)
+    ns.last_vals = snap_r_valset(mut r)
+    ns.vals = snap_r_valset(mut r)
+    ns.next_vals = snap_r_valset(mut r)
+    ns.app_bz = snap_r_bytes(mut r)
+    if r.err != "" { return ns, "snapshot body: " + r.err, false }
+    if r.pos != len(bz) { return ns, "snapshot body has trailing bytes", false }
+    if !ok2 || hh != ns.height { return ns, "header height differs from body height", false }
+    if is_nil(ns.vals) || is_nil(ns.next_vals) { return ns, "snapshot has no validator set", false }
+    _, _, ah, ahex := snapshot_header(ns.app_bz)
+    if ah != ns.height || ahex != bytes_to_hex(ns.app_hash) {
+        return ns, "app snapshot height or app hash differs from the node section", false
+    }
+    return ns, "", false
+}
+
+// Loads ns into the app and returns a restore state at ns.height; blk/cm are the stored block ns.height.
+func gnoland_bft_restore_from_snapshot(mut nd Ref[GnoLandNode], ns NodeSnapshot, blk Block, cm Commit) (Ref[BftRestoreState], str) {
+    if is_nil(nd) { return nil, "nil node" }
+    if blk.header.height != ns.height { return nil, "stored block height differs from the snapshot" }
+    if !crypto.bytes_eq_ct(types.block_hash(blk), ns.last_bid.hash) {
+        return nil, "snapshot last_block_id differs from the stored block " + i64_to_str(ns.height)
+    }
+    var app Ref[GnoLandApp] = nd.app
+    opts := app.opts
+    derr := decode_non_vm(ns.app_bz, opts, mut app)
+    if derr != "" { return nil, derr }
+    cver := store.rms_last_commit_id(app.base.rms).version
+    return new(BftRestoreState{
+        base_ver: cver - ns.height,
+        cur_last: ns.last_vals,
+        cur_vals: ns.vals,
+        cur_next: ns.next_vals,
+        prev_bid: ns.last_bid,
+        tip_blk: blk,
+        tip_cm: cm,
+        tip_d_res: make([]ResponseDeliverTx, 0),
+        tx_replayed: 0,
+        restored_h: ns.height,
+        halted: "",
+        snap_results: ns.results_hash,
+        use_snap_results: true,
+    }), ""
+}
+
+// Records block h at or below the snapshot without executing it (RPC block list, peer sync).
+func gnoland_bft_restore_record(mut nd Ref[GnoLandNode], blk Block, sync_line str, app_hash_after []u8, quorum i64) {
+    var pw str = ""
+    var pcw str = ""
+    sep := str_find(sync_line, "@@")
+    if sep > 0 {
+        pw = unescape_wire_nl(str_slice(sync_line, 0, sep))
+        pcw = unescape_wire_nl(str_slice(sync_line, sep + 2, len(sync_line)))
+    }
+    push(mut nd.committed_blocks, CommittedBlockRecord{
+        height: blk.header.height,
+        round: 0,
+        ts_sec: blk.header.time_sec,
+        tx_count: len(blk.txs),
+        quorum_cnt: quorum,
+        app_hash_hex: bytes_to_hex(app_hash_after),
+        block_hash_hex: bytes_to_hex(types.block_hash(blk)),
+        prop_wire: pw,
+        precommits_wire: pcw,
+    })
+}
