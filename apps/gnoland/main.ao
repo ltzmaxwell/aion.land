@@ -673,16 +673,24 @@ func persist_committed_block_all(wal_file str, mut dbs Ref[DiskBlockStore], mut 
     write_snapshot_if_due(nd)
 }
 
-func snapshot_heights(dir str) []i64 {
-    var out []i64 = make([]i64, 0)
-    if !file_exists(dir + "/heights") { return out }
-    lines := gnoland.split_char(file_read_text(dir + "/heights"), 10)
-    var i i64 = 0
-    for i < len(lines) {
-        if len(lines[i]) > 0 { push(mut out, str_to_i64(lines[i])) }
-        i++
+// Valid heights from snapshots/heights (at or below tip); with `fix`, one warning and a rewrite
+// without the bad lines, so they never block later writes.
+func snapshot_heights(dir str, tip i64, fix bool) []i64 {
+    if !file_exists(dir + "/heights") { return make([]i64, 0) }
+    hs, bad := gnoland.parse_snapshot_heights(file_read_text(dir + "/heights"), tip)
+    if bad > 0 {
+        print_str("[snapshot] warn: ignoring " + i64_to_str(bad) + " unparsable or above-tip line(s) in " + dir + "/heights\n")
+        if fix {
+            var list str = ""
+            var i i64 = 0
+            for i < len(hs) {
+                list = list + i64_to_str(hs[i]) + "\n"
+                i++
+            }
+            _ = storage.write_file_atomic(dir + "/heights", str_to_bytes(list))
+        }
     }
-    return out
+    return hs
 }
 
 func node_halt_height(nd Ref[GnoLandNode]) i64 {
@@ -697,15 +705,16 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
     h := gnoland.gnoland_node_height(nd)
     halt := node_halt_height(nd)
     if h < 1 { return }
-    old := snapshot_heights(nd.snap_dir)
+    old := snapshot_heights(nd.snap_dir, h, true)
     var newest i64 = 0
-    if len(old) > 0 { newest = old[len(old) - 1] }
-    last_mult := h - h % nd.snap_interval
-    if h != halt && !(last_mult >= nd.snap_interval && newest < last_mult) { return }
-    if gnoland.gnoland_snapshot_blocked(nd) {
-        print_str("[snapshot] skip height " + i64_to_str(h) + ": validator updates pending\n")
-        return
+    var oi i64 = 0
+    for oi < len(old) {
+        if old[oi] > newest { newest = old[oi] }
+        oi++
     }
+    due, why := gnoland.gnoland_snapshot_due(nd, h, newest, nd.snap_interval, halt)
+    if why != "" { print_str("[snapshot] skip height " + i64_to_str(h) + ": " + why + "\n") }
+    if !due { return }
     _ = dir_mkdir_all(nd.snap_dir)
     path := nd.snap_dir + "/" + i64_to_str(h) + ".snap"
     werr := storage.write_file_atomic(path, gnoland.node_snapshot_encode(nd))
@@ -752,7 +761,7 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
 // Newest snapshot at or below the block store tip whose app hash the chain confirms (block H+1's
 // header, or state.db's latest_app_hash at the tip). Returns (height or 0, restore state, fatal error).
 func load_newest_snapshot(mut nd Ref[GnoLandNode], dir str, dbs Ref[DiskBlockStore], dkv Ref[DiskKV], wal_lines []str) (i64, Ref[BftRestoreState], str) {
-    hs := snapshot_heights(dir)
+    hs := snapshot_heights(dir, dbs.indexed_height, false)
     var i i64 = len(hs) - 1
     for i >= 0 {
         h := hs[i]

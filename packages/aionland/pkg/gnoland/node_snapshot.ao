@@ -22,11 +22,15 @@ type NodeSnapshot struct {
     vals          Ref[ValidatorSet]
     next_vals     Ref[ValidatorSet]
     app_bz        []u8
+    tx_res        []GnoTxResultEntry
+    blk_results   []BlockResultsEntry
+    tx_index      []TxResultEntry
 }
 
 func empty_node_snapshot() NodeSnapshot {
     return NodeSnapshot{height: 0, last_bid: types.zero_block_id(), time_sec: 0, total_txs: 0, vals_changed: 0,
-        results_hash: make([]u8, 0), app_hash: make([]u8, 0), last_vals: nil, vals: nil, next_vals: nil, app_bz: make([]u8, 0)}
+        results_hash: make([]u8, 0), app_hash: make([]u8, 0), last_vals: nil, vals: nil, next_vals: nil, app_bz: make([]u8, 0),
+        tx_res: make([]GnoTxResultEntry, 0), blk_results: make([]BlockResultsEntry, 0), tx_index: make([]TxResultEntry, 0)}
 }
 
 func snap_w_valset(mut b []u8, vs Ref[ValidatorSet]) {
@@ -88,6 +92,7 @@ func node_snapshot_encode(nd Ref[GnoLandNode]) []u8 {
     snap_w_valset(mut b, st.validators)
     snap_w_valset(mut b, st.next_validators)
     snap_w_bytes(mut b, encode_non_vm(nd.app))
+    snap_w_indexes(mut b, nd)
     var out []u8 = make([]u8, 0)
     snap_w_raw(mut out, NODE_SNAP_MAGIC + " " + i64_to_str(NODE_SNAP_FORMAT_VERSION) + " " +
         i64_to_str(st.last_block_height) + " " + sha256_hex(bytes_to_str(b)) + "\n")
@@ -130,6 +135,7 @@ func node_snapshot_decode(bz []u8) (NodeSnapshot, str, bool) {
     ns.vals = snap_r_valset(mut r)
     ns.next_vals = snap_r_valset(mut r)
     ns.app_bz = snap_r_bytes(mut r)
+    snap_r_indexes(mut r, mut ns)
     if r.err != "" { return ns, "snapshot body: " + r.err, false }
     if r.pos != len(bz) { return ns, "snapshot body has trailing bytes", false }
     if !ok2 || hh != ns.height { return ns, "header height differs from body height", false }
@@ -158,6 +164,17 @@ func gnoland_bft_restore_from_snapshot(mut nd Ref[GnoLandNode], ns NodeSnapshot,
     opts := app.opts
     derr := decode_non_vm(ns.app_bz, opts, mut app)
     if derr != "" { return nil, derr }
+    var idx Map[str, i64] = make(Map[str, i64])
+    var t i64 = 0
+    for t < len(ns.tx_res) {
+        map_set(mut idx, ns.tx_res[t].hash_hex, t)
+        t++
+    }
+    nd.tx_res_list = ns.tx_res
+    nd.tx_res_idx = idx
+    var env Ref[Environment] = nd.rpc_env
+    env.block_results = ns.blk_results
+    env.tx_index = ns.tx_index
     cver := store.rms_last_commit_id(app.base.rms).version
     return new(BftRestoreState{
         base_ver: cver - ns.height,
@@ -196,4 +213,204 @@ func gnoland_bft_restore_record(mut nd Ref[GnoLandNode], blk Block, sync_line st
         prop_wire: pw,
         precommits_wire: pcw,
     })
+}
+
+func snap_w_rbase(mut b []u8, rb ResponseBase) {
+    snap_w_i64(mut b, rb.code)
+    snap_w_str(mut b, rb.err)
+    snap_w_bytes(mut b, rb.data)
+    snap_w_i64(mut b, len(rb.events))
+    var i i64 = 0
+    for i < len(rb.events) {
+        ev := rb.events[i]
+        snap_w_str(mut b, ev.kind)
+        snap_w_i64(mut b, len(ev.attrs))
+        var j i64 = 0
+        for j < len(ev.attrs) {
+            snap_w_str(mut b, ev.attrs[j].key)
+            snap_w_str(mut b, ev.attrs[j].value)
+            j++
+        }
+        i++
+    }
+    snap_w_str(mut b, rb.log)
+}
+
+func snap_r_rbase(mut r Ref[SnapRd]) ResponseBase {
+    code := snap_r_i64(mut r)
+    e := snap_r_str(mut r)
+    data := snap_r_bytes(mut r)
+    var evs []Event = make([]Event, 0)
+    n := snap_r_count(mut r)
+    var i i64 = 0
+    for i < n && r.err == "" {
+        kind := snap_r_str(mut r)
+        var attrs []EventAttribute = make([]EventAttribute, 0)
+        na := snap_r_count(mut r)
+        var j i64 = 0
+        for j < na && r.err == "" {
+            k := snap_r_str(mut r)
+            push(mut attrs, EventAttribute{key: k, value: snap_r_str(mut r)})
+            j++
+        }
+        push(mut evs, Event{kind: kind, attrs: attrs})
+        i++
+    }
+    return ResponseBase{code: code, err: e, data: data, events: evs, log: snap_r_str(mut r)}
+}
+
+func snap_w_deliver(mut b []u8, d ResponseDeliverTx) {
+    snap_w_rbase(mut b, d.base)
+    snap_w_i64(mut b, d.gas_wanted)
+    snap_w_i64(mut b, d.gas_used)
+}
+
+func snap_r_deliver(mut r Ref[SnapRd]) ResponseDeliverTx {
+    rb := snap_r_rbase(mut r)
+    gw := snap_r_i64(mut r)
+    return ResponseDeliverTx{base: rb, gas_wanted: gw, gas_used: snap_r_i64(mut r)}
+}
+
+// The RPC tx and block-result indexes: execution results that stored blocks cannot rebuild.
+func snap_w_indexes(mut b []u8, nd Ref[GnoLandNode]) {
+    snap_w_i64(mut b, len(nd.tx_res_list))
+    var i i64 = 0
+    for i < len(nd.tx_res_list) {
+        e := nd.tx_res_list[i]
+        snap_w_str(mut b, e.hash_hex)
+        snap_w_i64(mut b, e.height)
+        snap_w_i64(mut b, e.index)
+        snap_w_i64(mut b, e.code)
+        snap_w_str(mut b, e.log)
+        snap_w_str(mut b, e.data)
+        i++
+    }
+    env := nd.rpc_env
+    snap_w_i64(mut b, len(env.block_results))
+    i = 0
+    for i < len(env.block_results) {
+        br := env.block_results[i]
+        snap_w_i64(mut b, br.height)
+        snap_w_i64(mut b, len(br.deliver_txs))
+        var j i64 = 0
+        for j < len(br.deliver_txs) {
+            snap_w_deliver(mut b, br.deliver_txs[j])
+            j++
+        }
+        snap_w_rbase(mut b, br.end_block.base)
+        snap_w_i64(mut b, len(br.end_block.validator_updates))
+        j = 0
+        for j < len(br.end_block.validator_updates) {
+            vu := br.end_block.validator_updates[j]
+            snap_w_bytes(mut b, vu.address.data)
+            snap_w_bytes(mut b, vu.pub_key.data)
+            snap_w_i64(mut b, vu.power)
+            j++
+        }
+        i++
+    }
+    snap_w_i64(mut b, len(env.tx_index))
+    i = 0
+    for i < len(env.tx_index) {
+        te := env.tx_index[i]
+        snap_w_str(mut b, te.tx_hash_hex)
+        snap_w_i64(mut b, te.height)
+        snap_w_i64(mut b, te.index)
+        snap_w_bytes(mut b, te.tx)
+        snap_w_deliver(mut b, te.result)
+        i++
+    }
+}
+
+func snap_r_indexes(mut r Ref[SnapRd], mut ns NodeSnapshot) {
+    var txr []GnoTxResultEntry = make([]GnoTxResultEntry, 0)
+    var n i64 = snap_r_count(mut r)
+    var i i64 = 0
+    for i < n && r.err == "" {
+        hh := snap_r_str(mut r)
+        h := snap_r_i64(mut r)
+        ix := snap_r_i64(mut r)
+        c := snap_r_i64(mut r)
+        lg := snap_r_str(mut r)
+        push(mut txr, GnoTxResultEntry{hash_hex: hh, height: h, index: ix, code: c, log: lg, data: snap_r_str(mut r)})
+        i++
+    }
+    var brs []BlockResultsEntry = make([]BlockResultsEntry, 0)
+    n = snap_r_count(mut r)
+    i = 0
+    for i < n && r.err == "" {
+        h := snap_r_i64(mut r)
+        var ds []ResponseDeliverTx = make([]ResponseDeliverTx, 0)
+        nd := snap_r_count(mut r)
+        var j i64 = 0
+        for j < nd && r.err == "" {
+            push(mut ds, snap_r_deliver(mut r))
+            j++
+        }
+        eb := snap_r_rbase(mut r)
+        var vus []ValidatorUpdate = make([]ValidatorUpdate, 0)
+        nv := snap_r_count(mut r)
+        j = 0
+        for j < nv && r.err == "" {
+            a := snap_r_bytes(mut r)
+            pk := snap_r_bytes(mut r)
+            push(mut vus, ValidatorUpdate{address: Address{data: a}, pub_key: PubKeyEd25519{data: pk}, power: snap_r_i64(mut r)})
+            j++
+        }
+        push(mut brs, BlockResultsEntry{height: h, deliver_txs: ds, end_block: ResponseEndBlock{base: eb, validator_updates: vus}})
+        i++
+    }
+    var tix []TxResultEntry = make([]TxResultEntry, 0)
+    n = snap_r_count(mut r)
+    i = 0
+    for i < n && r.err == "" {
+        hh := snap_r_str(mut r)
+        h := snap_r_i64(mut r)
+        ix := snap_r_i64(mut r)
+        tx := snap_r_bytes(mut r)
+        push(mut tix, TxResultEntry{tx_hash_hex: hh, height: h, index: ix, tx: tx, result: snap_r_deliver(mut r)})
+        i++
+    }
+    ns.tx_res = txr
+    ns.blk_results = brs
+    ns.tx_index = tix
+}
+
+// Heights in a snapshots/heights file at or below tip, and how many lines were dropped
+// (not a plain decimal, or above tip).
+func parse_snapshot_heights(text str, tip i64) ([]i64, i64) {
+    var out []i64 = make([]i64, 0)
+    var bad i64 = 0
+    lines := split_char(text, 10)
+    var i i64 = 0
+    for i < len(lines) {
+        ln := lines[i]
+        i++
+        if len(ln) == 0 { continue }
+        var ok bool = len(ln) <= 18
+        var k i64 = 0
+        for k < len(ln) && ok {
+            c := str_byte(ln, k)
+            if c < 48 || c > 57 { ok = false }
+            k++
+        }
+        var h i64 = 0
+        if ok { h = str_to_i64(ln) }
+        if !ok || h < 1 || h > tip {
+            bad++
+        } else {
+            push(mut out, h)
+        }
+    }
+    return out, bad
+}
+
+// Whether to write a snapshot at height h, given the newest written one: at each multiple of
+// interval (or the first later height with no validator change in flight) and at the halt height.
+func gnoland_snapshot_due(nd Ref[GnoLandNode], h i64, newest i64, interval i64, halt i64) (bool, str) {
+    if interval <= 0 || h < 1 { return false, "" }
+    last_mult := h - h % interval
+    if h != halt && !(last_mult >= interval && newest < last_mult) { return false, "" }
+    if gnoland_snapshot_blocked(nd) { return false, "validator updates pending" }
+    return true, ""
 }
