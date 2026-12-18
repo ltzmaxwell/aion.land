@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Compiler commit this tree is tested with; bump it on purpose, with a green run.
-  AION_PIN: a0243e75453829f18852cef96b15fada47bc2c3b
+  AION_PIN: 39f556ec66f44f7dc86fd843dd85b57d0bcaa106
 
 jobs:
   core-verify:
