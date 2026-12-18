@@ -161,3 +161,10 @@ func gnoland_apply_due_upgrade(mut app Ref[GnoLandApp], h i64) (i64, str) {
     app.rules_version = sdk.cms_rules_version(ba.deliver_cms)
     return ver, gnoland_upgrade_supported(ver, h)
 }
+
+// True when the committed state schedules an upgrade at block h.
+func gnoland_upgrade_due_at(app Ref[GnoLandApp], h i64) bool {
+    if is_nil(app) { return false }
+    at_h, _ := gnoland_cms_upgrade_at(store.rms_cache_multi_store(app.base.rms))
+    return at_h > 0 && at_h == h
+}

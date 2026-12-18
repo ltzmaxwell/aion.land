@@ -213,3 +213,37 @@ func test_rules_version_restored_from_snapshot() {
     assert(a2.rules_version == 2, "restored chain stays on rules 2")
     assert(g2 - g1 == vm.VM_CALL_GAS_V2 - vm.VM_CALL_GAS_V1, "v1 " + i64_to_str(g1) + " v2 " + i64_to_str(g2))
 }
+
+func upg_store_rv(app Ref[GnoLandApp]) i64 {
+    return sdk.cms_rules_version(store.rms_cache_multi_store(app.base.rms))
+}
+
+// upgrade_at=(u, 2) at genesis; a live node runs `shape`, a second node restores it from the
+// block store through gnoland_bft_restore_apply; state, hashes and the next block must match.
+func upg_restore_case(u i64, in_mem bool) {
+    what := "U=" + i64_to_str(u) + " in_mem=" + bool_to_str(in_mem)
+    var a Ref[GnoLandNode] = twin_node()
+    var b Ref[GnoLandNode] = twin_node()
+    upg_write_param(a.app, UPG_KEY_AT_HEIGHT, i64_to_str(u))
+    upg_write_param(a.app, UPG_KEY_AT_VERSION, "2")
+    upg_write_param(b.app, UPG_KEY_AT_HEIGHT, i64_to_str(u))
+    upg_write_param(b.app, UPG_KEY_AT_VERSION, "2")
+    twin_run(mut a, "tetee")
+    assert(upg_store_rv(a.app) == 2, what + ": live node stores rules 2")
+    tip, _, rerr := twin_restore(mut b, a, in_mem)
+    assert(rerr == "" && tip == 5, what + ": restore: " + rerr)
+    assert(upg_store_rv(b.app) == 2 && b.app.rules_version == 2, what + ": restored store rules " + i64_to_str(upg_store_rv(b.app)))
+    assert(bytes_to_hex(b.app.app_hash) == bytes_to_hex(a.app.app_hash), what + ": app hash")
+    twin_same_node(b, a, what)
+    twin_produce(mut a, 6, Bytes{data: make([]u8, 0)}, false)
+    twin_produce(mut b, 6, Bytes{data: make([]u8, 0)}, false)
+    assert(bytes_to_hex(b.cs.state.last_block_id.hash) == bytes_to_hex(a.cs.state.last_block_id.hash), what + ": block 6 hash")
+    twin_same_node(b, a, what + ", one block later")
+}
+
+func test_upgrade_restored_from_block_store() {
+    upg_restore_case(2, false)
+    upg_restore_case(2, true)
+    upg_restore_case(3, false)
+    upg_restore_case(3, true)
+}
