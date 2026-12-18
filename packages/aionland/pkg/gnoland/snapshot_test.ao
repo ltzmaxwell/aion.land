@@ -417,10 +417,27 @@ func test_snapshot_refuses_body_edits() {
     t.height = 300
     tbz = encode_non_vm(t)
     snap_test_refused(snap_test_join(hdr, tbz), "sha256", "edited height")
-    snap_test_refused(tbz, "deliver height", "height not matching the last block")
+    snap_test_refused(tbz, "not height", "height not matching the commit version")
     t = snap_test_honest()
     t.app_hash = str_to_bytes("garbage")
     snap_test_refused(encode_non_vm(t), "body app_hash", "body app_hash not the rebuilt one")
+    // One state has one byte form: a body number with a leading zero is refused.
+    _, at0 := snap_split_header(honest)
+    var padded []u8 = str_to_bytes("0")
+    var pi i64 = at0
+    for pi < len(honest) {
+        push(mut padded, honest[pi])
+        pi++
+    }
+    hx := bytes_to_hex(a.app_hash)
+    var whole []u8 = str_to_bytes("AIONSNAP 1 1 3 " + hx + " " + sha256_hex(bytes_to_str(padded)) + "\n")
+    pi = 0
+    for pi < len(padded) {
+        push(mut whole, padded[pi])
+        pi++
+    }
+    snap_test_refused(whole, "bad number", "body number with a leading zero")
+
     _, at := snap_split_header(honest)
     var fresh Ref[GnoLandApp] = new_gnoland_app(snap_test_opts("snap-a", 0))
     var k i64 = 0
@@ -476,4 +493,62 @@ func test_snapshot_refuses_bad_iavl_shape() {
     vs2[1] = VersionRoot{root: t.root}
     t.versions = vs2
     snap_test_refused(encode_non_vm(a), "newer than its version", "version 1 root replaced by the latest root")
+
+    // Every tree and the commit version raised together: v5 at height 3.
+    a = snap_test_honest()
+    var si i64 = 0
+    for si < len(a.base.rms.stores) {
+        var tr Ref[Tree] = a.base.rms.stores[si].tree
+        var tv []VersionRoot = tr.versions
+        push(mut tv, VersionRoot{root: tr.root})
+        tr.versions = tv
+        tr.version = tr.version + 1
+        si++
+    }
+    var rms Ref[RootMultiStore] = a.base.rms
+    rms.last_commit_id = CommitID{version: rms.last_commit_id.version + 1, hash: rms.last_commit_id.hash}
+    snap_test_refused(encode_non_vm(a), "not height", "commit version one ahead of the height")
+
+    // Height 2 carrying the state of height 3.
+    a = snap_test_honest()
+    a.height = 2
+    var ab Ref[BaseApp] = a.base
+    ab.deliver_height = 2
+    snap_test_refused(encode_non_vm(a), "not height", "height 2 with the state of height 3")
+}
+
+func snap_test_round(a Ref[GnoLandApp], opts AppOptions, what str) {
+    bz := encode_non_vm(a)
+    var b Ref[GnoLandApp] = new_gnoland_app(opts)
+    err := decode_non_vm(bz, opts, mut b)
+    assert(err == "", what + " must decode: " + err)
+    assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(bz), what + ": same bytes after decode")
+}
+
+// Honest histories on every commit path still decode: commit version = height + commits outside a block.
+func test_snapshot_decodes_every_commit_path() {
+    opts := snap_test_opts("snap-a", 0)
+    snap_test_round(new_gnoland_app(opts), opts, "pre-genesis")
+    var g Ref[GnoLandApp] = snap_test_app(opts)
+    assert(g.nonblock_commits == 1 && g.base.rms.last_commit_id.version == 1, "genesis is one commit outside a block")
+    snap_test_round(g, opts, "genesis only")
+    var c Ref[GnoLandApp] = snap_test_app(opts)
+    sheet := crypto.address_to_bech32(snap_test_addr("carol")) + "=5000ugnot\n"
+    _, cerr := gnoland_credit_genesis_balances(mut c, sheet)
+    assert(cerr == "" && c.nonblock_commits == 2, "credited genesis balances add a commit outside a block")
+    snap_test_history(mut c, 1, 2, 100)
+    assert(c.base.rms.last_commit_id.version == 4, "commit version 4 at height 2")
+    snap_test_round(c, opts, "genesis with credited balances, then 2 blocks")
+    var e Ref[GnoLandApp] = snap_test_app(opts)
+    var no_txs []Bytes = make([]Bytes, 0)
+    _, _ = snap_test_block(mut e, 1, no_txs)
+    _, _ = snap_test_block(mut e, 2, no_txs)
+    snap_test_round(e, opts, "after empty blocks")
+    hopts := snap_test_opts("snap-h", 2)
+    var h Ref[GnoLandApp] = snap_test_app(hopts)
+    snap_test_history(mut h, 1, 2, 100)
+    hdr := ABCIHeader{chain_id: "snap-1", height: 3, time_sec: 1700000015, num_txs: 0, total_txs: 0, app_hash: h.app_hash, proposer_address: crypto.zero_address()}
+    rb := gnoland_begin_block(mut h, RequestBeginBlock{hash: make([]u8, 0), header: hdr})
+    assert(rb.base.code != 0, "begin block 3 refused at halt height 2")
+    snap_test_round(h, hopts, "after a refused begin block")
 }

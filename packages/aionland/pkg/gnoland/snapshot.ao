@@ -79,7 +79,7 @@ func snap_r_i64(mut r Ref[SnapRd]) i64 {
     var digits i64 = 0
     for r.pos < n && i64(r.bz[r.pos]) != 59 {
         d := i64(r.bz[r.pos]) - 48
-        if d < 0 || d > 9 {
+        if d < 0 || d > 9 || (digits == 1 && v == 0) {
             snap_fail(mut r, "bad number in snapshot body")
             return 0
         }
@@ -96,6 +96,10 @@ func snap_r_i64(mut r Ref[SnapRd]) i64 {
         return 0
     }
     r.pos = r.pos + 1
+    if neg && v == 0 {
+        snap_fail(mut r, "bad number in snapshot body")
+        return 0
+    }
     if neg { return 0 - v }
     return v
 }
@@ -459,6 +463,7 @@ func encode_non_vm(app Ref[GnoLandApp]) []u8 {
     snap_w_i64(mut b, app.min_gas_price_amt)
     snap_w_i64(mut b, app.min_gas_price_gas)
     snap_w_i64(mut b, app.evidence_slashed)
+    snap_w_i64(mut b, app.nonblock_commits)
     snap_w_i64(mut b, len(app.pending_val_updates))
     var i i64 = 0
     for i < len(app.pending_val_updates) {
@@ -577,6 +582,7 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
     mgp_amt := snap_r_i64(mut r)
     mgp_gas := snap_r_i64(mut r)
     ev := snap_r_i64(mut r)
+    nbc := snap_r_i64(mut r)
     var vus []ValidatorUpdate = make([]ValidatorUpdate, 0)
     nvu := snap_r_count(mut r)
     var i i64 = 0
@@ -648,6 +654,9 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
         return "snapshot app hash mismatch: header " + hdr[4] + ", rebuilt " + bytes_to_hex(rebuilt)
     }
     if bytes_to_hex(app_hash) != hdr[4] { return "snapshot body app_hash differs from the rebuilt app hash" }
+    if nbc < 0 || cver != height + nbc {
+        return "snapshot commit version " + i64_to_str(cver) + " is not height " + i64_to_str(height) + " plus " + i64_to_str(nbc) + " commits made outside a block"
+    }
     if dh != height { return "snapshot deliver height " + i64_to_str(dh) + " differs from height " + i64_to_str(height) }
 
     var rms Ref[RootMultiStore] = app.base.rms
@@ -688,6 +697,7 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
     app.min_gas_price_amt = mgp_amt
     app.min_gas_price_gas = mgp_gas
     app.evidence_slashed = ev
+    app.nonblock_commits = nbc
     app.pending_val_updates = vus
     app.genesis = default_genesis_state(chain_id)
     return ""
