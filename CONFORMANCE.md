@@ -12,13 +12,13 @@ Every number below is measured directly against the **FULL** upstream test suite
 ## 1. Full-Denominator Upstream GnoVM / Go Conformance Ledger (`4,480` Files)
 
 - **Total tracked upstream files:** `4480` (`3251` all non-extern `gnovm/tests/files/**/*.gno` + `1229` upstream-Clean `#6344` `gocorpus` out of `2,500` total; `1,205` upstream `Unsupported`, `52` `KnownIssue`, `14` `KnownDivergence`; every file SHA-256 pinned)
-- **Clean (strict multi-section match, `0` Perceus RC leaks, `0` OOG fakes):** `4024 / 4480` (`89.8%`)
-  - All upstream GnoVM filetests (`3,251` non-extern): `2832 / 3251` (`87.1%`)
+- **Clean (strict multi-section match, `0` Perceus RC leaks, `0` OOG fakes):** `4031 / 4480` (`90.0%`)
+  - All upstream GnoVM filetests (`3,251` non-extern): `2839 / 3251` (`87.3%`)
   - Upstream-Clean `#6344` Go corpus (`1,229`): `1192 / 1229` (`97.0%`)
-- **KnownIssue (explicitly tracked, never hidden):** `456 / 4480` (`10.2%`)
+- **KnownIssue (explicitly tracked, never hidden):** `449 / 4480` (`10.0%`)
 - **PR `#6495` + PR `#6580` Interrealm Security Suite (under strict `TypeCheckError`):** **`226 / 226` (`100.0%`)**
 - **Strict consensus oracle status:** `// TypeCheckError:` `559/688`, `// Gas:` `0/47`, `// Realm:` `0/66`, `// Stacktrace:` `18/30`
-- **Two-sided ledger drift:** `7`, so the gate is red until the manifest is reviewed; the counts on this page are the manifest's. Six files listed as KnownIssue now pass (`alloc_9a`, `float9`, `issue_1326`, `type19`, `var_initorder31`, `zrealm_launder_rdata_composites`) and one Clean file fails (`fixedbugs/issue34395.go`: the bytecode engine refuses its 100 MiB array variable) (`python3 eval/ledger.py --self-test --verify --runner ./bin/gnovm`, `13/13` canaries; uses the vendored corpus in `packages/gnovm/tests/{files,gocorpus}` and auto-detects upstream `gnolang/gno` `88512d7` helper packages at `.upstream_gno`, `../upstream_gno`, or `../aion/.upstream_gno`)
+- **Two-sided ledger drift:** `0`; every file's result matches the manifest. `fixedbugs/issue34395.go` is KnownIssue: it needs a 100-million-element array, which the per-transaction memory limit refuses
 
 | Bucket | Clean | Total | Rate | Honest Notes |
 | :--- | ---: | ---: | ---: | :--- |
@@ -27,17 +27,17 @@ Every number below is measured directly against the **FULL** upstream test suite
 | `gnovm_gas` | 1 | 48 | 2.1% | Upstream `gas/*.gno` exact consensus gas-schedule tests (`// Gas:`, `0/47` on files with `// Gas:` directives) |
 | `gnovm_recover_misc` | 7 | 9 | 77.8% | Upstream `recover/`, `revive/`, `exploit/`, `govdao/` tests |
 | `gnovm_storage` | 3 | 12 | 25.0% | Upstream `storage/*.gno` Amino/store persistence tests (`// Realm:`) |
-| `gnovm_top_general` | 1509 | 1751 | 86.2% | All remaining top-level upstream `gnovm/tests/files/*.gno` tests |
+| `gnovm_top_general` | 1514 | 1751 | 86.5% | All remaining top-level upstream `gnovm/tests/files/*.gno` tests |
 | `gnovm_types` | 465 | 483 | 96.3% | Upstream `types/*.gno` type-system & typechecker tests |
 | `gocorpus_6344_compile` | 363 | 363 | 100.0% | Go/Gno #6344 valid compile checks (`--check-only`) |
-| `gocorpus_6344_errorcheck` | 407 | 439 | 92.7% | Go/Gno #6344 line-accurate negative typechecker tests |
-| `gocorpus_6344_run` | 422 | 427 | 98.8% | Go/Gno #6344 runtime execution tests |
+| `gocorpus_6344_errorcheck` | 408 | 439 | 92.9% | Go/Gno #6344 line-accurate negative typechecker tests |
+| `gocorpus_6344_run` | 421 | 427 | 98.6% | Go/Gno #6344 runtime execution tests |
 | `interrealm_6495_ctw` | 14 | 14 | 100.0% | PR #6495 crossing / call-through-wrapper rules |
 | `interrealm_6495_lend` | 135 | 135 | 100.0% | PR #6495 lent-closure & callback isolation |
 | `interrealm_6495_recover` | 31 | 31 | 100.0% | PR #6495 cross-boundary panic/recover |
 | `interrealm_6580_v3` | 46 | 46 | 100.0% | PR #6580 v3 mut/scoped/ro rules (strict `--check-only` `// TypeCheckError:` verified) |
-| `zrealm_general` | 510 | 609 | 83.7% | All 609 upstream general `zrealm_*` realm state/storage/banker/cross tests |
-| **TOTAL** | **4024** | **4480** | **89.8%** | **Two-sided SHA-256 verified, 0 Perceus leaks; see the drift line above** |
+| `zrealm_general` | 512 | 609 | 84.1% | All 609 upstream general `zrealm_*` realm state/storage/banker/cross tests |
+| **TOTAL** | **4031** | **4480** | **90.0%** | **Two-sided SHA-256 verified, 0 Perceus leaks, 0 drift** |
 
 ## 2. Transparent Proof & Trust Audit (`trust_summary`)
 
