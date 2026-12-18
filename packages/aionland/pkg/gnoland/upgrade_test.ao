@@ -1,0 +1,96 @@
+package gnoland
+
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/sdk"
+import "../../../tm2/pkg/store"
+import "../sdk/vm"
+import "./ugnot"
+
+func upg_ctx_at(app Ref[GnoLandApp], h i64) Ref[Context] {
+    return new(Context{
+        chain_id: app.base.chain_id,
+        block_height: h,
+        block_time_sec: 0,
+        cms: store.rms_cache_multi_store(app.base.rms),
+        gas_meter: store.new_infinite_gas_meter(),
+        is_check_tx: false,
+        events: make([]Event, 0),
+    })
+}
+
+func upg_call_gas(mut nd Ref[GnoLandNode], pv PrivKeyEd25519, caller Address, seq i64, ts i64) i64 {
+    var cargs []str = make([]str, 0)
+    push(mut cargs, "same")
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, vm.make_msg_call_data(VMMsgCall{
+        caller: caller, send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: "gno.land/r/demo/hello", func_name: "SetMsg", args: cargs,
+    }))
+    fee := Fee{gas_wanted: 2000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    bc := gnoland_broadcast_tx_commit(mut nd, build_signed_tx(pv, "upg-1", 0, seq, msgs, fee, "call"), ts)
+    assert(bc.err == "" && bc.deliver_tx.base.code == 0, "call SetMsg: " + bc.err)
+    return bc.deliver_tx.gas_used
+}
+
+func test_rules_supported_names_both_versions() {
+    assert(gnoland_rules_supported(1) == "" && gnoland_rules_supported(2) == "")
+    assert(gnoland_rules_supported(3) == "rules_version 3 is above the newest this binary supports (2)")
+    assert(gnoland_rules_supported(0) == "rules_version 0 is below the oldest this binary supports (1)")
+    assert(gnoland_rules_vm_msg_gas(1) == 0 && gnoland_rules_vm_msg_gas(2) == GAS_VM_MSG_BASE_V2)
+}
+
+// Block U runs the old rules, U+1 the new; only the authority may schedule.
+func test_upgrade_at_height_switches_rules_once() {
+    pv_a := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("upg-alice"))
+    pv_b := crypto.ed25519_gen_privkey_from_secret(str_to_bytes("upg-bob"))
+    alice := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_a))
+    bob := crypto.ed25519_pubkey_address(crypto.ed25519_privkey_pubkey(pv_b))
+    var gs GnoGenesisState = default_genesis_state("upg-1")
+    push(mut gs.balances, GenesisBalance{address: alice, amount: vm.ugnot_coins(50000000), lock_until_height: 0})
+    nd0, _, err := new_inmemory_node("upg-1", gs, default_app_options("upg-1"))
+    assert(err == "", "node")
+    var nd Ref[GnoLandNode] = nd0
+    var app Ref[GnoLandApp] = nd.app
+
+    var files []MemFile = make([]MemFile, 0)
+    push(mut files, MemFile{name: "hello.gno", body: "package hello\nvar msg string = \"x\"\nfunc SetMsg(s string) string {\n\tmsg = s\n\treturn msg\n}\n"})
+    var msgs1 []MsgData = make([]MsgData, 0)
+    push(mut msgs1, vm.make_msg_add_package_data(VMMsgAddPackage{
+        creator: alice, pkg: MemPackage{name: "hello", path: "gno.land/r/demo/hello", files: files},
+        send: make([]Coin, 0), max_deposit: vm.ugnot_coins(5000000),
+    }))
+    fee := Fee{gas_wanted: 2000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    bc1 := gnoland_broadcast_tx_commit(mut nd, build_signed_tx(pv_a, "upg-1", 0, 0, msgs1, fee, "deploy"), 1700000001)
+    assert(bc1.err == "" && bc1.height == 1 && bc1.deliver_tx.base.code == 0, "deploy")
+
+    // No authority in genesis: refused.
+    var c0 Ref[Context] = upg_ctx_at(app, 1)
+    assert(str_find(gnoland_schedule_upgrade(mut c0, alice, 4, 2), "genesis sets no upgrade_authority") >= 0)
+
+    var ctx Ref[Context] = upg_ctx_at(app, 1)
+    sdk.params_set(mut ctx, UPG_KEY_AUTHORITY, crypto.address_to_bech32(alice))
+    assert(gnoland_schedule_upgrade(mut ctx, bob, 4, 2) ==
+        "schedule upgrade refused: signer " + crypto.address_to_bech32(bob) + " is not the upgrade_authority")
+    assert(str_find(gnoland_schedule_upgrade(mut ctx, alice, 1, 2), "not above the current height") >= 0)
+    assert(str_find(gnoland_schedule_upgrade(mut ctx, alice, 4, 3), "not the next after 1") >= 0)
+    assert(gnoland_schedule_upgrade(mut ctx, alice, 4, 2) == "")
+    assert(str_find(gnoland_schedule_upgrade(mut ctx, alice, 5, 2), "already set at height 4") >= 0)
+    var cms Ref[CacheMultiStore] = ctx.cms
+    store.cms_write(mut cms)
+
+    g2 := upg_call_gas(mut nd, pv_a, alice, 1, 1700000002)
+    g3 := upg_call_gas(mut nd, pv_a, alice, 2, 1700000003)
+    assert(app.rules_version == 1 && g3 == g2, "blocks before U: rules 1")
+    g4 := upg_call_gas(mut nd, pv_a, alice, 3, 1700000004)
+    assert(g4 == g2, "block U still runs rules 1")
+    assert(app.rules_version == 2, "EndBlock of U sets rules_version 2")
+    g5 := upg_call_gas(mut nd, pv_a, alice, 4, 1700000005)
+    assert(g5 == g2 + GAS_VM_MSG_BASE_V2, "block U+1 runs rules 2")
+
+    var cq Ref[Context] = upg_ctx_at(app, 5)
+    assert(gnoland_cms_rules_version(cq.cms) == 2, "rules_version in state")
+    ah, av := gnoland_cms_upgrade_at(cq.cms)
+    assert(ah == 0 && av == 0, "upgrade_at cleared")
+    g6 := upg_call_gas(mut nd, pv_a, alice, 5, 1700000006)
+    assert(g6 == g5 && app.rules_version == 2, "migration ran once")
+}

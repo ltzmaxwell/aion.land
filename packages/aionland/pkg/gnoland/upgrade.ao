@@ -1,0 +1,116 @@
+package gnoland
+
+import "../../../tm2/pkg/crypto"
+import "../../../tm2/pkg/sdk"
+import "../../../tm2/pkg/store"
+
+// Upgrade at a set height (D5): upgrade_authority (genesis param), upgrade_at and rules_version
+// live in the params store, so they are in the app hash and in every snapshot (D8).
+
+const UPG_KEY_AUTHORITY  str = "upgrade/authority"
+const UPG_KEY_AT_HEIGHT  str = "upgrade/at_height"
+const UPG_KEY_AT_VERSION str = "upgrade/at_version"
+const UPG_KEY_RULES      str = "upgrade/rules_version"
+
+// Rules versions this binary can run; a snapshot outside [MIN, MAX] is refused.
+const RULES_MIN_SUPPORTED i64 = 1
+const RULES_MAX_SUPPORTED i64 = 2
+
+// The one gas constant v2 changes: a base charge per VM message (v1 had none).
+const GAS_VM_MSG_BASE_V2 i64 = 500
+
+func upg_parse_pos(s str) (i64, bool) {
+    v, ok := snap_hdr_i64(s)
+    return v, ok && v >= 1
+}
+
+// "" when rules_version rv can run on this binary, else the reason naming both bounds.
+func gnoland_rules_supported(rv i64) str {
+    if rv < RULES_MIN_SUPPORTED {
+        return "rules_version " + i64_to_str(rv) + " is below the oldest this binary supports (" +
+            i64_to_str(RULES_MIN_SUPPORTED) + ")"
+    }
+    if rv > RULES_MAX_SUPPORTED {
+        return "rules_version " + i64_to_str(rv) + " is above the newest this binary supports (" +
+            i64_to_str(RULES_MAX_SUPPORTED) + ")"
+    }
+    return ""
+}
+
+// Gas charged before a VM message runs, chosen by the chain's rules_version.
+func gnoland_rules_vm_msg_gas(rv i64) i64 {
+    if rv >= 2 { return GAS_VM_MSG_BASE_V2 }
+    return 0
+}
+
+func gnoland_cms_rules_version(cms Ref[CacheMultiStore]) i64 {
+    s, ok := sdk.cms_params_get(cms, UPG_KEY_RULES)
+    if !ok { return 1 }
+    v, vok := upg_parse_pos(s)
+    if !vok { return 1 }
+    return v
+}
+
+// Pending upgrade_at as (height, version); (0, 0) when none is scheduled.
+func gnoland_cms_upgrade_at(cms Ref[CacheMultiStore]) (i64, i64) {
+    hs, hok := sdk.cms_params_get(cms, UPG_KEY_AT_HEIGHT)
+    vs, vok := sdk.cms_params_get(cms, UPG_KEY_AT_VERSION)
+    if !hok || !vok { return 0, 0 }
+    h, ok1 := upg_parse_pos(hs)
+    v, ok2 := upg_parse_pos(vs)
+    if !ok1 || !ok2 { return 0, 0 }
+    return h, v
+}
+
+// MsgScheduleUpgrade handler: sets upgrade_at = (at_h, ver). Returns "" or why it is refused.
+func gnoland_schedule_upgrade(mut ctx Ref[Context], signer Address, at_h i64, ver i64) str {
+    auth, ok := sdk.params_get(ctx, UPG_KEY_AUTHORITY)
+    if !ok || auth == "" {
+        return "schedule upgrade refused: genesis sets no upgrade_authority"
+    }
+    who := crypto.address_to_bech32(signer)
+    if who != auth {
+        return "schedule upgrade refused: signer " + who + " is not the upgrade_authority"
+    }
+    if at_h <= ctx.block_height {
+        return "schedule upgrade refused: height " + i64_to_str(at_h) + " is not above the current height " +
+            i64_to_str(ctx.block_height)
+    }
+    cur := gnoland_cms_rules_version(ctx.cms)
+    if ver != cur + 1 {
+        return "schedule upgrade refused: rules_version " + i64_to_str(ver) + " is not the next after " + i64_to_str(cur)
+    }
+    ph, pv := gnoland_cms_upgrade_at(ctx.cms)
+    if ph > 0 {
+        return "schedule upgrade refused: an upgrade to rules_version " + i64_to_str(pv) + " is already set at height " +
+            i64_to_str(ph)
+    }
+    sdk.params_set(mut ctx, UPG_KEY_AT_HEIGHT, i64_to_str(at_h))
+    sdk.params_set(mut ctx, UPG_KEY_AT_VERSION, i64_to_str(ver))
+    return ""
+}
+
+// EndBlock of the upgrade height: sets rules_version = v once and clears upgrade_at.
+// Returns the new version, or 0 when no upgrade is due at h.
+func gnoland_apply_due_upgrade(mut app Ref[GnoLandApp], h i64) i64 {
+    var ba Ref[BaseApp] = app.base
+    if is_nil(ba.deliver_cms) {
+        ba.deliver_cms = store.rms_cache_multi_store(ba.rms)
+    }
+    at_h, ver := gnoland_cms_upgrade_at(ba.deliver_cms)
+    if at_h == 0 || at_h != h { return 0 }
+    var ctx Ref[Context] = new(Context{
+        chain_id: ba.chain_id,
+        block_height: h,
+        block_time_sec: ba.deliver_time,
+        cms: ba.deliver_cms,
+        gas_meter: store.new_infinite_gas_meter(),
+        is_check_tx: false,
+        events: make([]Event, 0),
+    })
+    sdk.params_set(mut ctx, UPG_KEY_RULES, i64_to_str(ver))
+    sdk.params_set(mut ctx, UPG_KEY_AT_HEIGHT, "")
+    sdk.params_set(mut ctx, UPG_KEY_AT_VERSION, "")
+    app.rules_version = ver
+    return ver
+}

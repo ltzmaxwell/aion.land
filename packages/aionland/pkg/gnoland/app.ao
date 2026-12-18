@@ -91,6 +91,10 @@ func gnoland_init_chain(mut app Ref[GnoLandApp], gs GnoGenesisState) (ReplayRepo
     if verr != "" {
         return empty_rep, verr
     }
+    rerr := gnoland_rules_supported(1)
+    if rerr != "" {
+        return empty_rep, "cannot start from genesis (rules_version 1): " + rerr
+    }
     app.genesis = gs
     var base_app Ref[BaseApp] = app.base
     base_app.chain_id = gs.chain_id
@@ -192,7 +196,7 @@ func gnoland_block_refusal(app Ref[GnoLandApp], h i64) str {
     if app.upgrade_halt_height > 0 && h >= 1 && !upgrades.upgrades_height_in_range(h, 1, app.upgrade_halt_height) {
         return "upgrade halt_height reached"
     }
-    return ""
+    return gnoland_rules_supported(app.rules_version)
 }
 
 func gnoland_begin_block(mut app Ref[GnoLandApp], req RequestBeginBlock) ResponseBeginBlock {
@@ -238,6 +242,14 @@ func gnoland_run_msgs(mut app Ref[GnoLandApp], mut ctx Ref[Context], msgs []MsgD
                   m.type_url == vm.TYPE_URL_MSG_RUN ||
                   m.type_url == vm.TYPE_URL_MSG_ENABLEPKG ||
                   m.type_url == vm.TYPE_URL_MSG_REJECTPKG {
+            base_gas := gnoland_rules_vm_msg_gas(app.rules_version)
+            if base_gas > 0 {
+                var vgm Ref[GasMeter] = ctx.gas_meter
+                vgerr := store.gas_consume(mut vgm, base_gas, "vmMsgBase")
+                if vgerr != "" {
+                    return "", vgerr
+                }
+            }
             var vmk Ref[VMKeeper] = app.vmk
             out, verr := vm.vm_process_msg(mut vmk, mut ctx, m)
             if verr != "" {
@@ -1179,6 +1191,12 @@ func gnoland_end_block_tail(mut app Ref[GnoLandApp], h i64, resp ResponseEndBloc
             vi++
         }
         app.pending_val_updates = make([]ValidatorUpdate, 0)
+    }
+    nv := gnoland_apply_due_upgrade(mut app, h)
+    if nv > 0 {
+        var uattrs []EventAttribute = make([]EventAttribute, 0)
+        push(mut uattrs, EventAttribute{key: "rules_version", value: i64_to_str(nv)})
+        push(mut r.base.events, Event{kind: "upgrade_applied", attrs: uattrs})
     }
     if app.upgrade_halt_height > 0 && h >= app.upgrade_halt_height {
         var attrs []EventAttribute = make([]EventAttribute, 0)
