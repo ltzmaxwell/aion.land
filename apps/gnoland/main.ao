@@ -722,14 +722,33 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
         print_str("[snapshot] warn: cannot write " + path + ": " + werr + "\n")
         return
     }
-    var good []bool = make([]bool, 0)
+    var status []i64 = make([]i64, 0)
+    var why_bad Map[i64, str] = make(Map[i64, str])
     var gi i64 = 0
     for gi < len(old) {
         gp := nd.snap_dir + "/" + i64_to_str(old[gi]) + ".snap"
-        push(mut good, file_exists(gp) && gnoland.node_snapshot_check(str_to_bytes(file_read_text(gp))) == "")
+        var st i64 = gnoland.SNAP_FILE_GOOD
+        if !file_exists(gp) {
+            st = gnoland.SNAP_FILE_BAD
+            map_set(mut why_bad, old[gi], "missing")
+        } else {
+            fd := file_open(gp, 0)
+            if fd < 0 {
+                st = gnoland.SNAP_FILE_UNREADABLE
+                print_str("[snapshot] warn: cannot read " + gp + "; kept, not counted among the newest 3\n")
+            } else {
+                _ = file_close(fd)
+                cerr := gnoland.node_snapshot_check(str_to_bytes(file_read_text(gp)))
+                if cerr != "" {
+                    st = gnoland.SNAP_FILE_BAD
+                    map_set(mut why_bad, old[gi], cerr)
+                }
+            }
+        }
+        push(mut status, st)
         gi++
     }
-    keep, drop := gnoland.gnoland_snapshot_retain(old, good, h, halt)
+    keep, drop := gnoland.gnoland_snapshot_retain(old, status, h, halt)
     var list str = ""
     var i i64 = 0
     for i < len(keep) {
@@ -743,7 +762,11 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
     }
     i = 0
     for i < len(drop) {
-        _ = file_remove(nd.snap_dir + "/" + i64_to_str(drop[i]) + ".snap")
+        dp := nd.snap_dir + "/" + i64_to_str(drop[i]) + ".snap"
+        if map_has(why_bad, drop[i]) {
+            print_str("[snapshot] deleting " + dp + ": " + map_get(why_bad, drop[i]) + "\n")
+        }
+        _ = file_remove(dp)
         i++
     }
     print_str("[snapshot] wrote height " + i64_to_str(h) + " to " + path + "\n")

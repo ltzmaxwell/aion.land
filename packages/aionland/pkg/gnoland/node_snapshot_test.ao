@@ -127,21 +127,34 @@ func ns_ints(xs []i64) str {
     return out
 }
 
+func ns_retain(hs str, st str, new_h i64, halt i64) str {
+    hl := split_char(hs, 44)
+    sl := split_char(st, 44)
+    var h []i64 = make([]i64, 0)
+    var s []i64 = make([]i64, 0)
+    var i i64 = 0
+    for i < len(hl) && i < len(sl) {
+        push(mut h, str_to_i64(hl[i]))
+        push(mut s, str_to_i64(sl[i]))
+        i++
+    }
+    keep, drop := gnoland_snapshot_retain(h, s, new_h, halt)
+    return "keep " + ns_ints(keep) + " drop " + ns_ints(drop)
+}
+
 func test_snapshot_retain_skips_bad_files() {
-    var hs []i64 = make([]i64, 0)
-    var good []bool = make([]bool, 0)
-    push(mut hs, 25)
-    push(mut good, true)
-    push(mut hs, 30)
-    push(mut good, false)
-    push(mut hs, 35)
-    push(mut good, true)
-    keep, drop := gnoland_snapshot_retain(hs, good, 40, 0)
-    assert(ns_ints(keep) == "25,35,40," && ns_ints(drop) == "30,", "bad 30 not counted: keep " + ns_ints(keep) + " drop " + ns_ints(drop))
-    push(mut hs, 40)
-    push(mut good, true)
-    k2, d2 := gnoland_snapshot_retain(hs, good, 45, 25)
-    assert(ns_ints(k2) == "25,35,40,45," && ns_ints(d2) == "30,", "halt 25 kept: keep " + ns_ints(k2) + " drop " + ns_ints(d2))
-    k3, d3 := gnoland_snapshot_retain(hs, good, 45, 0)
-    assert(ns_ints(k3) == "35,40,45," && ns_ints(d3) == "30,25,", "oldest good dropped: keep " + ns_ints(k3) + " drop " + ns_ints(d3))
+    // status: 0 good, 1 bad (readable, fails header/sha256), 2 unreadable
+    r1 := ns_retain("25,30,35", "0,1,0", 40, 0)
+    assert(r1 == "keep 25,35,40, drop 30,", "bad 30 not counted: " + r1)
+    r2 := ns_retain("25,30,35,40", "0,1,0,0", 45, 25)
+    assert(r2 == "keep 25,35,40,45, drop 30,", "halt 25 kept: " + r2)
+    r3 := ns_retain("25,30,35,40", "0,1,0,0", 45, 0)
+    assert(r3 == "keep 35,40,45, drop 30,25,", "oldest good dropped: " + r3)
+}
+
+func test_snapshot_retain_keeps_unreadable_files() {
+    r1 := ns_retain("30,35,40", "0,2,0", 45, 0)
+    assert(r1 == "keep 30,35,40,45, drop ", "unreadable 35 kept and not counted: " + r1)
+    r2 := ns_retain("20,25,30,35,40", "0,0,0,2,0", 45, 0)
+    assert(r2 == "keep 30,35,40,45, drop 25,20,", "unreadable kept, two good kept: " + r2)
 }

@@ -426,20 +426,25 @@ func node_snapshot_check(bz []u8) str {
     return ""
 }
 
-// Splits listed heights (ascending) into kept and deleted after writing new_h: keeps new_h, the
-// halt-height one and the 2 newest good older ones; bad ones never count toward the 3.
-func gnoland_snapshot_retain(hs []i64, good []bool, new_h i64, halt i64) ([]i64, []i64) {
+const SNAP_FILE_GOOD i64 = 0
+const SNAP_FILE_BAD i64 = 1
+const SNAP_FILE_UNREADABLE i64 = 2
+
+// Splits listed heights (ascending) into kept and deleted after writing new_h: keeps new_h, a good
+// halt-height one, the 2 newest good older ones and every unreadable one (never counted); deletes bad ones.
+func gnoland_snapshot_retain(hs []i64, status []i64, new_h i64, halt i64) ([]i64, []i64) {
     var rev []i64 = make([]i64, 0)
     var drop []i64 = make([]i64, 0)
     var regular i64 = 1
     var i i64 = len(hs) - 1
     for i >= 0 {
         oh := hs[i]
-        ok := i < len(good) && good[i]
+        var st i64 = SNAP_FILE_BAD
+        if i < len(status) { st = status[i] }
         if oh != new_h {
-            if halt > 0 && oh == halt && ok {
+            if st == SNAP_FILE_UNREADABLE || (st == SNAP_FILE_GOOD && halt > 0 && oh == halt) {
                 push(mut rev, oh)
-            } else if ok && regular < 3 {
+            } else if st == SNAP_FILE_GOOD && regular < 3 {
                 push(mut rev, oh)
                 regular++
             } else {
