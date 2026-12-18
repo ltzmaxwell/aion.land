@@ -1,5 +1,6 @@
 package gnoland
 
+import "../../../gnovm"
 import "../../../tm2/pkg/iavl"
 import "../../../tm2/pkg/sdk"
 import "../../../tm2/pkg/store"
@@ -7,7 +8,8 @@ import "../sdk/vm"
 
 // Snapshot of the committed non-VM app state (D4, D7, D8). Header line
 // `AIONSNAP <format_version> <rules_version> <height> <app_hash_hex> <body_sha256_hex>`, then a body of
-// `<decimal>;` numbers and `<len>;<bytes>` strings. VM heap state is added by T5.
+// `<decimal>;` numbers and `<len>;<bytes>` strings, ending with the VM section (both machines
+// as one object graph, gnovm/vm_snapshot.ao).
 
 const SNAP_MAGIC str = "AIONSNAP"
 const SNAP_FORMAT_VERSION i64 = 1
@@ -456,6 +458,14 @@ func snap_r_gno_store(mut r Ref[SnapRd]) SnapGnoStore {
 // 4. encode_non_vm / decode_non_vm
 // =========================================================================
 
+// The keeper's machine, then the base app's.
+func snap_machines(app Ref[GnoLandApp]) []Ref[GnoMachine] {
+    var ms []Ref[GnoMachine] = make([]Ref[GnoMachine], 0)
+    push(mut ms, app.vmk.machine)
+    push(mut ms, app.base.vm)
+    return ms
+}
+
 // Writes the committed state; operator settings (app.opts, upgrade_halt_height,
 // base name and min gas price) are left out (D8).
 func encode_non_vm(app Ref[GnoLandApp]) []u8 {
@@ -516,6 +526,7 @@ func encode_non_vm(app Ref[GnoLandApp]) []u8 {
     }
     snap_w_gno_store(mut b, vmk.machine.store)
     snap_w_gno_store(mut b, app.base.vm.store)
+    gnovm.vm_snapshot_encode(mut b, snap_machines(app))
     var out []u8 = make([]u8, 0)
     snap_w_raw(mut out, SNAP_MAGIC + " " + i64_to_str(SNAP_FORMAT_VERSION) + " " + i64_to_str(app.rules_version) + " " +
         i64_to_str(app.height) + " " + bytes_to_hex(rms.last_commit_id.hash) + " " + sha256_hex(bytes_to_str(b)) + "\n")
@@ -645,7 +656,15 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
     }
     kst := snap_r_gno_store(mut r)
     bst := snap_r_gno_store(mut r)
+    var ms []Ref[GnoMachine] = make([]Ref[GnoMachine], 0)
+    if r.err == "" {
+        var vr Ref[VsRd] = new(VsRd{bz: bz, pos: r.pos, err: ""})
+        ms = gnovm.vm_snapshot_decode(mut vr)
+        r.pos = vr.pos
+        if vr.err != "" { r.err = vr.err }
+    }
     if r.err != "" { return "snapshot body: " + r.err }
+    if len(ms) != 2 { return "snapshot vm section holds " + i64_to_str(len(ms)) + " machines, want 2" }
     if r.pos != len(bz) { return "snapshot body has trailing bytes" }
     if height != hh { return "snapshot header height " + hdr[3] + " differs from body height " + i64_to_str(height) }
     var rebuilt []u8 = make([]u8, 0)
@@ -673,6 +692,8 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
         sdk.baseapp_set_min_gas_price(mut base, opts.min_gas_price)
     }
     var vmk Ref[VMKeeper] = app.vmk
+    vmk.machine = ms[0]
+    base.vm = ms[1]
     vmk.params = params
     vmk.allow_prefixes = prefixes
     vmk.deposit_addr = dep_addr

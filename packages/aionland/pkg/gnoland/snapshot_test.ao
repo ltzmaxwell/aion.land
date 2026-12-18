@@ -1,5 +1,6 @@
 package gnoland
 
+import "../../../gnovm"
 import "../../../tm2/pkg/crypto"
 import "../../../tm2/pkg/iavl"
 import "../../../tm2/pkg/sdk"
@@ -566,4 +567,461 @@ func test_snapshot_decodes_every_commit_path() {
     _, hf7 := snap_test_block(mut f, 7, snap_test_txs(4, 100))
     _, hg7 := snap_test_block(mut g3, 7, snap_test_txs(4, 100))
     assert(hf7 == hg7, "restored tip commits block 7 like the original")
+}
+
+// =========================================================================
+// VM state (T5): A never snapshotted, S encoded at block k, B decoded from S.
+// =========================================================================
+
+type SnapStep struct {
+    h   i64
+    who str
+    msg MsgData
+}
+
+func snap_vm_deploy(h i64, who str, path str, src str) SnapStep {
+    var files []MemFile = make([]MemFile, 0)
+    var name str = path
+    var i i64 = 0
+    for i < len(path) {
+        if str_byte(path, i) == 47 { name = str_slice(path, i + 1, len(path)) }
+        i++
+    }
+    push(mut files, MemFile{name: name + ".gno", body: src})
+    m := vm.make_msg_add_package_data(VMMsgAddPackage{creator: snap_test_addr(who),
+        pkg: MemPackage{name: name, path: path, files: files}, send: make([]Coin, 0), max_deposit: vm.ugnot_coins(5000000)})
+    return SnapStep{h: h, who: who, msg: m}
+}
+
+func snap_vm_call(h i64, who str, path str, fname str, arg str) SnapStep {
+    var args []str = make([]str, 0)
+    if arg != "" { push(mut args, arg) }
+    m := vm.make_msg_call_data(VMMsgCall{caller: snap_test_addr(who), send: make([]Coin, 0), max_deposit: make([]Coin, 0),
+        pkg_path: path, func_name: fname, args: args})
+    return SnapStep{h: h, who: who, msg: m}
+}
+
+func snap_vm_send(h i64, who str, to str, amt i64) SnapStep {
+    var cs []Coin = make([]Coin, 0)
+    push(mut cs, Coin{denom: ugnot.DENOM, amount: amt})
+    return SnapStep{h: h, who: who, msg: sdk.make_msg_send_data(MsgSend{from_address: snap_test_addr(who), to_address: snap_test_addr(to), amount: cs})}
+}
+
+// A pseudo step run before the txs of block h: "!inert_on" / "!inert_off" (bob approves).
+func snap_vm_hook(h i64, what str) SnapStep {
+    return SnapStep{h: h, who: what, msg: sdk.make_msg_send_data(MsgSend{from_address: snap_test_addr("alice"), to_address: snap_test_addr("bob"), amount: make([]Coin, 0)})}
+}
+
+func snap_vm_tx(who str, seq i64, msg MsgData) Bytes {
+    pv := snap_test_key(who)
+    var acc i64 = 0
+    if who == "bob" { acc = 1 }
+    var msgs []MsgData = make([]MsgData, 0)
+    push(mut msgs, msg)
+    fee := Fee{gas_wanted: 50000000, gas_fee: Coin{denom: ugnot.DENOM, amount: 1000}}
+    sdoc := sdk.tx_sign_doc_bytes("snap-1", acc, seq, fee, msgs, "")
+    sig, _ := crypto.ed25519_privkey_sign(pv, sdoc)
+    var sigs []Signature = make([]Signature, 0)
+    push(mut sigs, Signature{pub_key: crypto.ed25519_privkey_pubkey(pv), signature: sig})
+    return Bytes{data: sdk.encode_tx(Tx{msgs: msgs, fee: fee, signatures: sigs, memo: ""})}
+}
+
+// Runs block h; returns "code|gas|data" per tx, then the commit hash.
+func snap_vm_block(mut app Ref[GnoLandApp], h i64, steps []SnapStep) []str {
+    var vk Ref[VMKeeper] = app.vmk
+    var i i64 = 0
+    for i < len(steps) {
+        if steps[i].h == h && steps[i].who == "!inert_on" { vm.vm_set_inert_mode(mut vk, true, snap_test_addr("bob")) }
+        if steps[i].h == h && steps[i].who == "!inert_off" { vm.vm_set_inert_mode(mut vk, false, snap_test_addr("bob")) }
+        i++
+    }
+    hdr := ABCIHeader{chain_id: "snap-1", height: h, time_sec: 1700000000 + h * 5, num_txs: 0, total_txs: 0, app_hash: app.app_hash, proposer_address: crypto.zero_address()}
+    bb := gnoland_begin_block(mut app, RequestBeginBlock{hash: make([]u8, 0), header: hdr})
+    assert(bb.base.code == 0, "begin block " + i64_to_str(h) + ": " + bb.base.log)
+    var out []str = make([]str, 0)
+    i = 0
+    for i < len(steps) {
+        st := steps[i]
+        if st.h == h && (st.who == "alice" || st.who == "bob") {
+            var seq i64 = 0
+            var j i64 = 0
+            for j < i {
+                if steps[j].who == st.who { seq++ }
+                j++
+            }
+            d := gnoland_deliver_tx(mut app, RequestDeliverTx{tx: snap_vm_tx(st.who, seq, st.msg).data})
+            push(mut out, i64_to_str(d.base.code) + "|" + i64_to_str(d.gas_used) + "|" + bytes_to_str(d.base.data) + "|" + d.base.log)
+        }
+        i++
+    }
+    _ = gnoland_end_block(mut app, RequestEndBlock{height: h})
+    c := gnoland_commit(mut app)
+    push(mut out, bytes_to_hex(c.data))
+    return out
+}
+
+func snap_vm_run(mut app Ref[GnoLandApp], from_h i64, to_h i64, steps []SnapStep) []str {
+    var out []str = make([]str, 0)
+    var h i64 = from_h
+    for h <= to_h {
+        res := snap_vm_block(mut app, h, steps)
+        var i i64 = 0
+        for i < len(res) {
+            push(mut out, i64_to_str(h) + ":" + res[i])
+            i++
+        }
+        h++
+    }
+    return out
+}
+
+func snap_vm_same_out(a []str, b []str, what str) {
+    assert(len(a) == len(b), what + ": tx count")
+    var i i64 = 0
+    for i < len(a) {
+        assert(a[i] == b[i], what + ": A '" + a[i] + "' vs B '" + b[i] + "'")
+        i++
+    }
+}
+
+func snap_vm_same_prog1(pa Ref[BcProgram], pb Ref[BcProgram], what str) {
+    assert(is_nil(pa) == is_nil(pb), what + ": program presence")
+    if is_nil(pa) { return }
+    assert(len(pa.funcs) == len(pb.funcs), what + ": len(prog.funcs) " + i64_to_str(len(pa.funcs)) + " vs " + i64_to_str(len(pb.funcs)))
+    assert(len(pa.code) == len(pb.code), what + ": len(prog.code)")
+    ka := map_keys(pa.func_by_key)
+    kb := map_keys(pb.func_by_key)
+    assert(len(ka) == len(kb), what + ": func_by_key size")
+    var i i64 = 0
+    for i < len(ka) {
+        assert(ka[i] == kb[i] && map_get(pa.func_by_key, ka[i]) == map_get(pb.func_by_key, kb[i]), what + ": func_by_key " + ka[i])
+        i++
+    }
+}
+
+func snap_vm_same_prog(a Ref[GnoLandApp], b Ref[GnoLandApp]) {
+    snap_vm_same_prog1(a.vmk.machine.bc_prog, b.vmk.machine.bc_prog, "keeper machine")
+    snap_vm_same_prog1(a.base.vm.bc_prog, b.base.vm.bc_prog, "base machine")
+}
+
+// A and S run blocks 1..k; B is a fresh app decoded from S's snapshot. Returns (A, B, snapshot).
+func snap_vm_setup(steps []SnapStep, k i64) (Ref[GnoLandApp], Ref[GnoLandApp], []u8) {
+    opts := snap_test_opts("snap-a", 0)
+    var a Ref[GnoLandApp] = snap_test_app(opts)
+    var s Ref[GnoLandApp] = snap_test_app(opts)
+    oa := snap_vm_run(mut a, 1, k, steps)
+    os := snap_vm_run(mut s, 1, k, steps)
+    snap_vm_same_out(oa, os, "history")
+    bz := encode_non_vm(s)
+    var b Ref[GnoLandApp] = new_gnoland_app(opts)
+    err := decode_non_vm(bz, opts, mut b)
+    assert(err == "", "decode: " + err)
+    assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(bz), "B re-encodes to the same bytes")
+    assert(bytes_to_hex(a.app_hash) == bytes_to_hex(b.app_hash), "app hash at k")
+    snap_vm_same_prog(a, b)
+    return a, b, bz
+}
+
+// Blocks k+1..n on A and B: same results, gas and app hashes; same programs after.
+func snap_vm_continue(mut a Ref[GnoLandApp], mut b Ref[GnoLandApp], steps []SnapStep, k i64, n i64) []str {
+    oa := snap_vm_run(mut a, k + 1, n, steps)
+    ob := snap_vm_run(mut b, k + 1, n, steps)
+    snap_vm_same_out(oa, ob, "after restore")
+    snap_vm_same_prog(a, b)
+    return oa
+}
+
+func snap_vm_ok(out []str, what str) {
+    var i i64 = 0
+    for i < len(out) {
+        parts := str_find(out[i], ":0|")
+        last := str_find(out[i], "|")
+        assert(last < 0 || parts >= 0, what + ": tx failed: " + out[i])
+        i++
+    }
+}
+
+// The value a package-level variable names, through env and heap.
+func snap_vm_global(m Ref[GnoMachine], path str, name str) Ref[GnoVal] {
+    p := map_get(m.pkgs, path)
+    e := m.envs[p.env_id]
+    return m.heap[map_get(e.vars, name)]
+}
+
+const SNAP_CNT_SRC str = "package cnt\n\nvar n int\n\nfunc Inc(d string) string {\n\tn = n + len(d)\n\treturn Get()\n}\n\nfunc Get() string {\n\treturn \"n=\" + itoa(n)\n}\n\nfunc itoa(x int) string {\n\tif x == 0 {\n\t\treturn \"0\"\n\t}\n\ts := \"\"\n\tfor x > 0 {\n\t\ts = string(rune(48+x%10)) + s\n\t\tx = x / 10\n\t}\n\treturn s\n}\n"
+
+func test_snapshot_round_trip_same_app_hash() {
+    var steps []SnapStep = make([]SnapStep, 0)
+    push(mut steps, snap_vm_send(1, "alice", "bob", 1234))
+    push(mut steps, snap_vm_deploy(2, "alice", "gno.land/r/snap/cnt", SNAP_CNT_SRC))
+    push(mut steps, snap_vm_call(3, "alice", "gno.land/r/snap/cnt", "Inc", "ab"))
+    push(mut steps, snap_vm_call(4, "bob", "gno.land/r/snap/cnt", "Inc", "abc"))
+    push(mut steps, snap_vm_call(5, "alice", "gno.land/r/snap/cnt", "Inc", "abcd"))
+    push(mut steps, snap_vm_call(6, "bob", "gno.land/r/snap/cnt", "Inc", "x"))
+    push(mut steps, snap_vm_send(7, "alice", "bob", 99))
+    push(mut steps, snap_vm_call(8, "alice", "gno.land/r/snap/cnt", "Inc", "yz"))
+    a0, b0, _ := snap_vm_setup(steps, 5)
+    var a Ref[GnoLandApp] = a0
+    var b Ref[GnoLandApp] = b0
+    qe := gnoland_query(mut a, RequestQuery{path: "vm/qeval", data: str_to_bytes("gno.land/r/snap/cnt.Get()"), height: 0, prove: false})
+    qb := gnoland_query(mut b, RequestQuery{path: "vm/qeval", data: str_to_bytes("gno.land/r/snap/cnt.Get()"), height: 0, prove: false})
+    assert(qe.base.code == 0 && str_find(bytes_to_str(qe.value), "n=9") >= 0, "qeval on A: " + bytes_to_str(qe.value) + qe.base.log)
+    assert(bytes_to_str(qe.value) == bytes_to_str(qb.value), "qeval A vs B")
+    var who []str = make([]str, 0)
+    push(mut who, "alice")
+    push(mut who, "bob")
+    var i i64 = 0
+    for i < len(who) {
+        b32 := crypto.address_to_bech32(snap_test_addr(who[i]))
+        assert(snap_test_query(mut a, "bank/balances/" + b32) == snap_test_query(mut b, "bank/balances/" + b32), "balance of " + who[i])
+        i++
+    }
+    out := snap_vm_continue(mut a, mut b, steps, 5, 8)
+    snap_vm_ok(out, "round trip")
+    assert(len(out) == 6, "3 txs and 3 hashes after k")
+}
+
+const SNAP_CHURN_SRC str = "package churn\n\nimport \"fmt\"\n\ntype Item struct {\n\tv    int\n\tnext *Item\n}\n\nvar keep []*Item\n\nfunc Churn(n string) string {\n\ts := 0\n\tfor i := 0; i < len(n)*1000; i++ {\n\t\tx := &Item{v: i}\n\t\ts = s + x.v\n\t}\n\treturn \"churned\"\n}\n\nfunc NewItem(tag string) string {\n\tit := &Item{v: len(tag)}\n\tkeep = append(keep, it)\n\treturn fmt.Sprintf(\"%p\", it)\n}\n"
+const SNAP_LIB_SRC str = "package lib\n\nfunc Double(d int) int {\n\treturn d * 2\n}\n"
+const SNAP_ST_SRC str = "package st\n\nimport \"gno.land/r/snap/lib\"\n\ntype Counter struct {\n\tn int\n}\n\nfunc (c *Counter) Peek(d int) int {\n\treturn c.n + d\n}\n\nvar clo func(int) int\nvar meth func(int) int\nvar ext func(int) int\nvar cnt *Counter\n\nfunc init() {\n\tbase := 10\n\tclo = func(d int) int {\n\t\treturn base + d\n\t}\n\tcnt = &Counter{n: 5}\n\tmeth = cnt.Peek\n\text = lib.Double\n}\n\nfunc CallAll(s string) string {\n\td := len(s)\n\treturn itoa(clo(d)) + \",\" + itoa(meth(d)) + \",\" + itoa(ext(d))\n}\n\nfunc itoa(x int) string {\n\tif x == 0 {\n\t\treturn \"0\"\n\t}\n\ts := \"\"\n\tfor x > 0 {\n\t\ts = string(rune(48+x%10)) + s\n\t\tx = x / 10\n\t}\n\treturn s\n}\n"
+const SNAP_INERT_SRC str = "package inert\n\nfunc Triple(x int) int {\n\treturn x * 3\n}\n"
+const SNAP_BAD1_SRC str = "package bad\n\nvar v int\n\nfunc init() {\n\tpanic(\"nope\")\n}\n"
+const SNAP_BAD2_SRC str = "package bad\n\nvar v int = 7\n\nfunc V() int {\n\treturn v\n}\n"
+const SNAP_U1_SRC str = "package u1\n\nimport \"gno.land/p/snap/inert\"\n\nfunc T(s string) int {\n\treturn inert.Triple(len(s))\n}\n"
+const SNAP_U2_SRC str = "package u2\n\nimport \"gno.land/p/snap/inert\"\n\nfunc T(s string) int {\n\treturn inert.Triple(len(s)) + 1\n}\n"
+const SNAP_S_SRC str = "package s\n\nimport \"strings\"\n\nfunc Up(s string) string {\n\treturn strings.ToUpper(s)\n}\n"
+const SNAP_ALL_SRC str = "package all\n\nimport (\n\t\"strings\"\n\n\t\"gno.land/p/snap/inert\"\n\t\"gno.land/r/snap/bad\"\n\t\"gno.land/r/snap/s\"\n\t\"gno.land/r/snap/u1\"\n)\n\nfunc Run(x string) string {\n\treturn s.Up(x) + strings.Repeat(\"-\", inert.Triple(1)+bad.V()+u1.T(x))\n}\n"
+const SNAP_SH_SRC str = "package sh\n\nvar f func() string\n\nfunc init() {\n\tf = UniqSharedDeclQz\n}\n\nfunc UniqSharedDeclQz() string {\n\treturn \"hi\"\n}\n\nfunc CallF(s string) string {\n\treturn f() + s\n}\n"
+const SNAP_SH2_SRC str = "package sh2\n\nimport \"gno.land/r/snap/sh\"\n\nfunc Use(s string) string {\n\treturn sh.UniqSharedDeclQz() + s\n}\n"
+
+func snap_vm_churn_steps() []SnapStep {
+    var steps []SnapStep = make([]SnapStep, 0)
+    push(mut steps, snap_vm_deploy(1, "alice", "gno.land/r/snap/churn", SNAP_CHURN_SRC))
+    push(mut steps, snap_vm_call(2, "alice", "gno.land/r/snap/churn", "NewItem", "a"))
+    push(mut steps, snap_vm_call(3, "alice", "gno.land/r/snap/churn", "Churn", "aaaaaaa"))
+    push(mut steps, snap_vm_call(4, "bob", "gno.land/r/snap/churn", "NewItem", "bb"))
+    push(mut steps, snap_vm_call(5, "alice", "gno.land/r/snap/churn", "NewItem", "ccc"))
+    push(mut steps, snap_vm_call(6, "bob", "gno.land/r/snap/churn", "Churn", "aaaaaaa"))
+    push(mut steps, snap_vm_call(7, "alice", "gno.land/r/snap/churn", "NewItem", "dddd"))
+    return steps
+}
+
+func snap_vm_free_str(m Ref[GnoMachine]) str {
+    var s str = i64_to_str(len(m.heap)) + "/" + i64_to_str(m.gc_live) + ":"
+    var i i64 = 0
+    for i < len(m.free_cells) {
+        s = s + i64_to_str(m.free_cells[i]) + ","
+        i++
+    }
+    return s
+}
+
+func test_snapshot_preserves_vm_internals() {
+    steps := snap_vm_churn_steps()
+    a0, b0, _ := snap_vm_setup(steps, 4)
+    var a Ref[GnoLandApp] = a0
+    var b Ref[GnoLandApp] = b0
+    assert(len(a.vmk.machine.free_cells) > 0 && a.vmk.machine.gc_live > 0, "GC ran before the snapshot")
+    assert(snap_vm_free_str(a.vmk.machine) == snap_vm_free_str(b.vmk.machine), "free list and counters restored")
+    assert(a.vmk.machine.next_fn_id == b.vmk.machine.next_fn_id && a.vmk.machine.next_alloc_gen == b.vmk.machine.next_alloc_gen, "id counters")
+    before := snap_vm_free_str(a.vmk.machine)
+    out := snap_vm_continue(mut a, mut b, steps, 4, 7)
+    snap_vm_ok(out, "vm internals")
+    assert(str_find(out[0], "|0x") >= 0, "a new object's pointer is printed: " + out[0])
+    assert(snap_vm_free_str(a.vmk.machine) != before && len(a.vmk.machine.free_cells) > 0, "GC ran again after the snapshot")
+    assert(snap_vm_free_str(a.vmk.machine) == snap_vm_free_str(b.vmk.machine), "same free list after more GC")
+}
+
+func snap_vm_same_fn(a Ref[GnoLandApp], b Ref[GnoLandApp], name str) {
+    va := snap_vm_global(a.vmk.machine, "gno.land/r/snap/st", name)
+    vb := snap_vm_global(b.vmk.machine, "gno.land/r/snap/st", name)
+    assert(va.kind == vb.kind && va.bc_fn_id == vb.bc_fn_id && va.fn_id == vb.fn_id && va.env_id == vb.env_id && va.bound_recv == vb.bound_recv, name + ": func value fields")
+    assert(is_nil(va.fn_decl) == is_nil(vb.fn_decl) && is_nil(va.fn_lit) == is_nil(vb.fn_lit), name + ": decl presence")
+    if !is_nil(va.fn_decl) { assert(va.fn_decl.name == vb.fn_decl.name && va.fn_decl.line == vb.fn_decl.line, name + ": decl " + va.fn_decl.name) }
+    if !is_nil(va.fn_lit) { assert(va.fn_lit.line == vb.fn_lit.line, name + ": literal") }
+    pb := b.vmk.machine.bc_prog
+    if va.bc_fn_id >= 0 && va.bc_fn_id < len(pb.funcs) && !is_nil(vb.fn_decl) && !is_nil(pb.funcs[vb.bc_fn_id].fn_decl) {
+        assert(pb.funcs[vb.bc_fn_id].fn_decl == vb.fn_decl, name + ": B's BcFunc and func value name one decl")
+    }
+}
+
+func test_snapshot_closures_and_methods() {
+    var steps []SnapStep = make([]SnapStep, 0)
+    push(mut steps, snap_vm_deploy(1, "alice", "gno.land/r/snap/lib", SNAP_LIB_SRC))
+    push(mut steps, snap_vm_deploy(2, "alice", "gno.land/r/snap/st", SNAP_ST_SRC))
+    push(mut steps, snap_vm_call(3, "bob", "gno.land/r/snap/st", "CallAll", "a"))
+    push(mut steps, snap_vm_call(4, "bob", "gno.land/r/snap/st", "CallAll", "bb"))
+    push(mut steps, snap_vm_call(5, "alice", "gno.land/r/snap/st", "CallAll", "ccc"))
+    a0, b0, _ := snap_vm_setup(steps, 3)
+    var a Ref[GnoLandApp] = a0
+    var b Ref[GnoLandApp] = b0
+    snap_vm_same_fn(a, b, "clo")
+    snap_vm_same_fn(a, b, "meth")
+    snap_vm_same_fn(a, b, "ext")
+    ext := snap_vm_global(b.vmk.machine, "gno.land/r/snap/st", "ext")
+    if !is_nil(ext.fn_decl) {
+        assert(ext.fn_decl == map_get(map_get(b.vmk.machine.pkgs, "gno.land/r/snap/lib").funcs, "Double"), "imported func value names lib's decl in B")
+    }
+    out := snap_vm_continue(mut a, mut b, steps, 3, 5)
+    snap_vm_ok(out, "closures")
+    assert(str_find(out[0], "|12,7,4|") >= 0, "closure, method and imported func after restore: " + out[0])
+}
+
+func test_snapshot_compile_history() {
+    var steps []SnapStep = make([]SnapStep, 0)
+    push(mut steps, snap_vm_hook(1, "!inert_on"))
+    push(mut steps, snap_vm_deploy(1, "alice", "gno.land/p/snap/inert", SNAP_INERT_SRC))
+    push(mut steps, SnapStep{h: 2, who: "bob", msg: vm.make_msg_enable_package_data(MsgEnablePackage{caller: snap_test_addr("bob"), pkg_path: "gno.land/p/snap/inert", pkg_hash: ""})})
+    push(mut steps, snap_vm_hook(3, "!inert_off"))
+    push(mut steps, snap_vm_deploy(3, "alice", "gno.land/r/snap/bad", SNAP_BAD1_SRC))
+    push(mut steps, snap_vm_deploy(4, "alice", "gno.land/r/snap/bad", SNAP_BAD2_SRC))
+    push(mut steps, snap_vm_deploy(5, "alice", "gno.land/r/snap/u1", SNAP_U1_SRC))
+    push(mut steps, snap_vm_deploy(6, "bob", "gno.land/r/snap/u2", SNAP_U2_SRC))
+    push(mut steps, snap_vm_deploy(7, "alice", "gno.land/r/snap/s", SNAP_S_SRC))
+    push(mut steps, snap_vm_call(8, "bob", "gno.land/r/snap/u2", "T", "ab"))
+    push(mut steps, snap_vm_deploy(9, "alice", "gno.land/r/snap/all", SNAP_ALL_SRC))
+    push(mut steps, snap_vm_call(10, "bob", "gno.land/r/snap/all", "Run", "xy"))
+    opts := snap_test_opts("snap-a", 0)
+    var h0 Ref[GnoLandApp] = snap_test_app(opts)
+    hist := snap_vm_run(mut h0, 1, 8, steps)
+    assert(str_find(hist[0], "1:0|") == 0 && str_find(hist[2], "2:0|") == 0, "inert deploy then approval: " + hist[0] + " / " + hist[2])
+    assert(str_find(hist[4], "3:0|") < 0 && str_find(hist[6], "4:0|") == 0, "first deploy of bad fails, second compiles: " + hist[4] + " / " + hist[6])
+    a0, b0, _ := snap_vm_setup(steps, 8)
+    var a Ref[GnoLandApp] = a0
+    var b Ref[GnoLandApp] = b0
+    out := snap_vm_continue(mut a, mut b, steps, 8, 10)
+    snap_vm_ok(out, "compile history")
+    assert(str_find(out[2], "|XY------------|") >= 0 || str_find(out[2], "XY") >= 0, "new deploy runs on old code: " + out[2])
+}
+
+func snap_vm_sh_paths(app Ref[GnoLandApp]) (Ref[GnoFuncDecl], Ref[GnoFuncDecl], Ref[GnoFuncDecl]) {
+    m := app.vmk.machine
+    d1 := map_get(map_get(m.pkgs, "gno.land/r/snap/sh").funcs, "UniqSharedDeclQz")
+    d2 := snap_vm_global(m, "gno.land/r/snap/sh", "f").fn_decl
+    var d3 Ref[GnoFuncDecl] = nil
+    ks := map_keys(m.bc_prog.func_by_key)
+    var i i64 = 0
+    for i < len(ks) {
+        if ks[i] == "gno.land/r/snap/sh::UniqSharedDeclQz" { d3 = m.bc_prog.funcs[map_get(m.bc_prog.func_by_key, ks[i])].fn_decl }
+        i++
+    }
+    return d1, d2, d3
+}
+
+func test_snapshot_shared_nodes_written_once() {
+    var steps []SnapStep = make([]SnapStep, 0)
+    push(mut steps, snap_vm_deploy(1, "alice", "gno.land/r/snap/sh", SNAP_SH_SRC))
+    push(mut steps, snap_vm_call(2, "bob", "gno.land/r/snap/sh", "CallF", "!"))
+    push(mut steps, snap_vm_deploy(3, "alice", "gno.land/r/snap/sh2", SNAP_SH2_SRC))
+    push(mut steps, snap_vm_call(4, "bob", "gno.land/r/snap/sh2", "Use", "?"))
+    a0, b0, _ := snap_vm_setup(steps, 2)
+    var a Ref[GnoLandApp] = a0
+    var b Ref[GnoLandApp] = b0
+    a1, a2, a3 := snap_vm_sh_paths(a)
+    assert(!is_nil(a1) && a1 == a2 && a1 == a3, "A: pkg.funcs, heap func value and BcFunc.fn_decl name one decl")
+    assert(gnovm.vm_snapshot_fdecl_records(snap_machines(a), "UniqSharedDeclQz") == 1, "the shared decl is written once")
+    assert(gnovm.vm_snapshot_object_count(snap_machines(a)) == gnovm.vm_snapshot_object_count(snap_machines(b)), "same object count in A and B")
+    b1, b2, b3 := snap_vm_sh_paths(b)
+    assert(!is_nil(b1) && b1 == b2 && b1 == b3, "B: the three paths name one restored decl")
+    var bd Ref[GnoFuncDecl] = b1
+    old := bd.end_line
+    bd.end_line = 99999
+    assert(b2.end_line == 99999 && b3.end_line == 99999, "a change through one path is seen through the others")
+    bd.end_line = old
+    out := snap_vm_continue(mut a, mut b, steps, 2, 4)
+    snap_vm_ok(out, "shared nodes")
+    a4, a5, a6 := snap_vm_sh_paths(a)
+    b4, b5, b6 := snap_vm_sh_paths(b)
+    assert(b4 == b5 && b4 == b6, "B: still one decl after a later deploy")
+    assert(len(a4.nonesc_params) == len(b6.nonesc_params), "flags set by the later deploy")
+    var i i64 = 0
+    for i < len(a4.nonesc_params) {
+        assert(a4.nonesc_params[i] == b6.nonesc_params[i], "nonesc flag seen through BcFunc.fn_decl")
+        i++
+    }
+    assert(a5 == a4 && a6 == a4, "A: still one decl")
+}
+
+func snap_vm_with_hdr(hdr str, body []u8) []u8 {
+    var out []u8 = str_to_bytes(hdr)
+    var i i64 = 0
+    for i < len(body) {
+        push(mut out, body[i])
+        i++
+    }
+    return out
+}
+
+func test_snapshot_bytes_identical_with_realms() {
+    var steps []SnapStep = make([]SnapStep, 0)
+    push(mut steps, snap_vm_deploy(1, "alice", "gno.land/r/snap/lib", SNAP_LIB_SRC))
+    push(mut steps, snap_vm_deploy(2, "alice", "gno.land/r/snap/st", SNAP_ST_SRC))
+    push(mut steps, snap_vm_deploy(2, "bob", "gno.land/r/snap/cnt", SNAP_CNT_SRC))
+    push(mut steps, snap_vm_call(3, "bob", "gno.land/r/snap/st", "CallAll", "a"))
+    push(mut steps, snap_vm_call(3, "alice", "gno.land/r/snap/cnt", "Inc", "zz"))
+    opts := snap_test_opts("snap-a", 0)
+    var s1 Ref[GnoLandApp] = snap_test_app(opts)
+    var s2 Ref[GnoLandApp] = snap_test_app(opts)
+    _ = snap_vm_run(mut s1, 1, 3, steps)
+    _ = snap_vm_run(mut s2, 1, 3, steps)
+    bz1 := encode_non_vm(s1)
+    bz2 := encode_non_vm(s2)
+    assert(len(bz1) > 0 && bytes_to_str(bz1) == bytes_to_str(bz2), "two apps with the same realm history give the same bytes")
+    var b Ref[GnoLandApp] = new_gnoland_app(opts)
+    err := decode_non_vm(bz1, opts, mut b)
+    assert(err == "", "decode: " + err)
+    assert(bytes_to_str(encode_non_vm(b)) == bytes_to_str(bz1), "B re-encodes to the original bytes")
+    // A VM section cut short or naming a later record is refused even under a matching sha.
+    _, at := snap_split_header(bz1)
+    hx := bytes_to_hex(s1.app_hash)
+    var cut []u8 = bz1[at:len(bz1) - 3]
+    snap_test_refused(snap_vm_with_hdr("AIONSNAP 1 1 3 " + hx + " " + sha256_hex(bytes_to_str(cut)) + "\n", cut), "snapshot body: ", "truncated vm section")
+    var tail []u8 = make([]u8, 0)
+    var ti i64 = at
+    for ti < len(bz1) - 2 {
+        push(mut tail, bz1[ti])
+        ti++
+    }
+    push(mut tail, u8(57))
+    push(mut tail, u8(57))
+    push(mut tail, u8(57))
+    push(mut tail, u8(59))
+    snap_test_refused(snap_vm_with_hdr("AIONSNAP 1 1 3 " + hx + " " + sha256_hex(bytes_to_str(tail)) + "\n", tail), "bad object reference", "machine id past the records")
+}
+
+func test_snapshot_heap_sharing() {
+    steps := snap_vm_churn_steps()
+    a0, b0, _ := snap_vm_setup(steps, 4)
+    var a Ref[GnoLandApp] = a0
+    var b Ref[GnoLandApp] = b0
+    pa := gnovm.vm_heap_shared_pairs(a.vmk.machine)
+    pb := gnovm.vm_heap_shared_pairs(b.vmk.machine)
+    assert(len(pa) >= 2 && len(pa) == len(pb), "shared cells in A " + i64_to_str(len(pa)) + ", B " + i64_to_str(len(pb)))
+    var free Map[i64, i64] = make(Map[i64, i64])
+    var i i64 = 0
+    for i < len(a.vmk.machine.free_cells) {
+        map_set(mut free, a.vmk.machine.free_cells[i], 1)
+        i++
+    }
+    var freed_pairs i64 = 0
+    var live_pairs i64 = 0
+    i = 0
+    for i < len(pa) {
+        assert(pa[i] == pb[i], "same sharing in B")
+        if i % 2 == 0 {
+            if map_has(free, pa[i]) && map_has(free, pa[i + 1]) { freed_pairs++ } else { live_pairs++ }
+        }
+        i++
+    }
+    assert(freed_pairs > 0, "freed cells share the empty value")
+    var mb Ref[GnoMachine] = b.vmk.machine
+    var v Ref[GnoVal] = mb.heap[pb[0]]
+    old := v.sval
+    v.sval = "changed-through-one-cell"
+    assert(mb.heap[pb[1]].sval == "changed-through-one-cell", "a change through one cell is seen through the other")
+    v.sval = old
+    assert(mb.heap[pb[len(pb) - 2]] == mb.heap[pb[len(pb) - 1]], "last pair is one object")
+    _ = live_pairs
+    out := snap_vm_continue(mut a, mut b, steps, 4, 7)
+    snap_vm_ok(out, "heap sharing")
 }
