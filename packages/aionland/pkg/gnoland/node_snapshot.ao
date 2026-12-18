@@ -134,7 +134,13 @@ func node_snapshot_decode(bz []u8) (NodeSnapshot, str, bool) {
     if r.pos != len(bz) { return ns, "snapshot body has trailing bytes", false }
     if !ok2 || hh != ns.height { return ns, "header height differs from body height", false }
     if is_nil(ns.vals) || is_nil(ns.next_vals) { return ns, "snapshot has no validator set", false }
-    _, _, ah, ahex := snapshot_header(ns.app_bz)
+    afv, arv, ah, ahex := snapshot_header(ns.app_bz)
+    if afv != SNAP_FORMAT_VERSION {
+        return ns, "app format version " + i64_to_str(afv) + ", this binary reads " + i64_to_str(SNAP_FORMAT_VERSION), true
+    }
+    if arv < 1 || arv > SNAP_MAX_RULES_VERSION {
+        return ns, "rules version " + i64_to_str(arv) + ", this binary supports 1 to " + i64_to_str(SNAP_MAX_RULES_VERSION), true
+    }
     if ah != ns.height || ahex != bytes_to_hex(ns.app_hash) {
         return ns, "app snapshot height or app hash differs from the node section", false
     }
