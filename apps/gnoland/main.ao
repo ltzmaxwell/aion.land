@@ -696,7 +696,10 @@ func snapshot_heights(dir str, tip i64, fix bool) []i64 {
 // ("", 0) to keep running; else the line to log and the exit code: 1 when an applied upgrade needs a
 // newer binary, 0 at the operator's halt height.
 func node_stop_reason(nd Ref[GnoLandNode], halt i64) (str, i64) {
-    if nd.app.needs_binary != "" { return "[upgrade] stopping: " + nd.app.needs_binary, 1 }
+    if nd.app.needs_binary != "" {
+        return "[upgrade] stopping at height " + i64_to_str(gnoland.gnoland_node_height(nd)) + " app_hash " +
+            gnoland.bytes_to_hex(nd.app.app_hash) + ": " + nd.app.needs_binary, 1
+    }
     h := gnoland.gnoland_node_height(nd)
     if halt > 0 && h >= halt {
         return "[halt] reached halt height " + i64_to_str(halt) + " at height " + i64_to_str(h) + "; stopping", 0

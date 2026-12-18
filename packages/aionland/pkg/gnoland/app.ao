@@ -190,6 +190,8 @@ func gnoland_block_refusal(app Ref[GnoLandApp], h i64) str {
     if is_nil(app) {
         return "nil GnoLandApp"
     }
+    // Block U set rules above MAX_RULES: no later block runs here (live, sync or restore).
+    if app.needs_binary != "" { return app.needs_binary }
     if app.opts.halt_height > 0 && h > app.opts.halt_height {
         return "node reached halt_height"
     }
