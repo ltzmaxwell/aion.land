@@ -863,7 +863,7 @@ func vm_call(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgCall) (str, s
     }
 
     var gm Ref[GasMeter] = ctx.gas_meter
-    gerr := store.gas_consume(mut gm, 2000, "vmCall")
+    gerr := store.gas_consume(mut gm, vm_call_base_gas(ctx.rules_version), "vmCall")
     if gerr != "" {
         return "", gerr
     }
@@ -1018,6 +1018,15 @@ func vm_run(mut vmk Ref[VMKeeper], mut ctx Ref[Context], msg VMMsgRun) (str, str
 // =========================================================================
 // 4. Unified VM Message Handler (mirrors handler.go Process)
 // =========================================================================
+
+// Base gas of a realm call; the one constant rules_version 2 changes.
+const VM_CALL_GAS_V1 i64 = 2000
+const VM_CALL_GAS_V2 i64 = 2500
+
+func vm_call_base_gas(rules_version i64) i64 {
+    if rules_version >= 2 { return VM_CALL_GAS_V2 }
+    return VM_CALL_GAS_V1
+}
 
 func vm_process_msg(mut vmk Ref[VMKeeper], mut ctx Ref[Context], md MsgData) (str, str) {
     if md.type_url == TYPE_URL_MSG_ADDPKG {

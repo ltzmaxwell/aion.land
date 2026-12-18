@@ -42,6 +42,7 @@ type Context struct {
     gas_meter      Ref[GasMeter]
     is_check_tx    bool
     events         []Event
+    rules_version  i64 // read from the params store (PARAM_KEY_RULES_VERSION)
 }
 
 // =========================================================================
@@ -461,6 +462,18 @@ func cms_params_get(cms Ref[CacheMultiStore], key str) (str, bool) {
 
 func params_get(ctx Ref[Context], key str) (str, bool) {
     return cms_params_get(ctx.cms, key)
+}
+
+const PARAM_KEY_RULES_VERSION str = "upgrade/rules_version"
+
+// The chain's rules_version from the params store; absent (genesis) means 1.
+func cms_rules_version(cms Ref[CacheMultiStore]) i64 {
+    s, ok := cms_params_get(cms, PARAM_KEY_RULES_VERSION)
+    if !ok || len(s) == 0 || len(s) > 18 { return 1 }
+    v := str_to_i64(s)
+    if i64_to_str(v) != s { return 1 }
+    if v < 1 { return 1 }
+    return v
 }
 
 func auth_acct_key(addr Address) []u8 {

@@ -13,7 +13,6 @@ import "../sdk/vm"
 
 const SNAP_MAGIC str = "AIONSNAP"
 const SNAP_FORMAT_VERSION i64 = 1
-const SNAP_MAX_RULES_VERSION i64 = 1
 const SNAP_MAX_I64 i64 = 9223372036854775807
 
 type SnapRd struct {
@@ -586,8 +585,9 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
     if !ok2 || !ok3 || rv < 1 || hh < 0 {
         return "bad snapshot header"
     }
-    if rv > SNAP_MAX_RULES_VERSION {
-        return "snapshot rules_version " + hdr[2] + " is above the highest this binary supports (" + i64_to_str(SNAP_MAX_RULES_VERSION) + ")"
+    rserr := gnoland_rules_in_range(rv)
+    if rserr != "" {
+        return "snapshot " + rserr
     }
     var r Ref[SnapRd] = new(SnapRd{bz: bz, pos: body_at, err: ""})
     height := snap_r_i64(mut r)
@@ -709,7 +709,7 @@ func decode_non_vm(bz []u8, opts AppOptions, mut app Ref[GnoLandApp]) str {
     bs.global_stamp = bst.global_stamp
     app.opts = opts
     app.upgrade_halt_height = opts.halt_height
-    app.rules_version = rv
+    app.rules_version = sdk.cms_rules_version(store.rms_cache_multi_store(rms))
     app.height = height
     app.app_hash = app_hash
     app.block_gas_used = bgu
