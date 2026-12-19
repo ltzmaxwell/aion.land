@@ -2061,7 +2061,7 @@ func stdlib_json_parse_val(mut m Ref[GnoMachine], s str, pos_in i64, mut dst Ref
                     vm_e.owner_pkg = obj.owner_pkg
                 }
                 if map_has(obj.map_entries, k) == 0 {
-                    push(mut obj.map_keys, k)
+                    map_order_add(mut m, mut obj, k)
                 }
                 map_set(mut obj.map_entries, k, heap_alloc(mut m, vm_e))
                 map_set(mut obj.map_key_cells, k, heap_alloc(mut m, val_str(k)))
@@ -2716,7 +2716,7 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
             sl.length = 1
             sl.capacity = 1
             if map_has(rv.map_entries, k) == 0 {
-                push(mut rv.map_keys, k)
+                map_order_add(mut m, mut rv, k)
                 map_set(mut rv.map_key_cells, k, heap_alloc(mut m, val_str(k)))
             }
             map_set(mut rv.map_entries, k, heap_alloc(mut m, sl))
@@ -2743,7 +2743,7 @@ func eval_stdlib_extra_method(mut m Ref[GnoMachine], prefix str, mn str, recv_ce
                 sl.capacity = 1
                 map_set(mut rv.map_entries, k, heap_alloc(mut m, sl))
                 map_set(mut rv.map_key_cells, k, heap_alloc(mut m, val_str(k)))
-                push(mut rv.map_keys, k)
+                map_order_add(mut m, mut rv, k)
             }
             return val_nil()
         }

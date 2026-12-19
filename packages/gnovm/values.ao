@@ -1325,6 +1325,22 @@ func val_format_plus_rec(m Ref[GnoMachine], v Ref[GnoVal], mut seen Map[i64, i64
     return val_format_rec(m, v, mut seen, depth)
 }
 
+// Records a key new to the map at the end of its order. delete leaves the key in
+// map_keys (range skips absent keys); drop those first so a re-set key appears once.
+func map_order_add(mut m Ref[GnoMachine], mut mv Ref[GnoVal], k str) {
+    if len(mv.map_keys) > len(mv.map_entries) - map_has(mv.map_entries, k) {
+        m_charge(mut m, len(mv.map_keys))
+        var ks []str = make([]str, 0)
+        var i i64 = 0
+        for i < len(mv.map_keys) {
+            if map_has(mv.map_entries, mv.map_keys[i]) == 1 && mv.map_keys[i] != k { push(mut ks, mv.map_keys[i]) }
+            i++
+        }
+        mv.map_keys = ks
+    }
+    push(mut mv.map_keys, k)
+}
+
 func val_map_key(m Ref[GnoMachine], v Ref[GnoVal], depth i64) str {
     if is_nil(v) || v.kind == 0 || depth > 16 {
         return "<nil>"

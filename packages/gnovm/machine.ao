@@ -1807,7 +1807,7 @@ func eval_lvalue_with_container(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i6
             nc := heap_alloc(mut m, zv)
             map_set(mut bv.map_entries, k, nc)
             map_set(mut bv.map_key_cells, k, heap_alloc(mut m, val_copy(mut m, iv)))
-            push(mut bv.map_keys, k)
+            map_order_add(mut m, mut bv, k)
             return nc, ccell
         }
         return -1, -1
@@ -2108,6 +2108,7 @@ func eval_call_fnval_ex(
             var dm Ref[GnoVal] = args[0]
             dk := val_map_key(m, args[1], 0)
             map_del(mut dm.map_entries, dk)
+            if map_has(dm.map_key_cells, dk) == 1 { map_del(mut dm.map_key_cells, dk) }
             return val_nil()
         }
         if bfn == "copy" && len(args) >= 2 && args[0].kind == 5 && args[0].arr_cell >= 0 {
@@ -8186,6 +8187,7 @@ func eval_call_expr(mut m Ref[GnoMachine], e Ref[GnoExpr], env_id i64) Ref[GnoVa
                     var mv Ref[GnoVal] = args[0]
                     k := val_format(m, args[1])
                     map_del(mut mv.map_entries, k)
+                    if map_has(mv.map_key_cells, k) == 1 { map_del(mut mv.map_key_cells, k) }
                 }
                 return val_nil()
             case "panic":
@@ -9157,8 +9159,9 @@ func exec_stmt(mut m Ref[GnoMachine], st Ref[GnoStmt], env_id i64, mut defers []
             }
         } else if rx.kind == 8 {
             var idx i64 = 0
-            for idx < len(rx.map_keys) {
-                k := rx.map_keys[idx]
+            rks := rx.map_keys
+            for idx < len(rks) {
+                k := rks[idx]
                 if map_has(rx.map_entries, k) == 0 {
                     idx++
                     continue
