@@ -312,3 +312,15 @@ func test_restore_twin_halt_height() {
     twin_halt_case("teeee", 3, true, false, "upgrade halt_height reached")
     twin_halt_case("teete", 3, true, true, "upgrade halt_height reached")
 }
+
+// D8: a node with halt height 6 writes the same snapshot (and so the same block responses) at 6 as one without.
+func test_halt_height_not_in_snapshot_or_responses() {
+    var a Ref[GnoLandNode] = twin_node_halt(0, 0)
+    var b Ref[GnoLandNode] = twin_node_halt(6, 0)
+    twin_run(mut a, "teteee")
+    twin_run(mut b, "teteee")
+    sa := bytes_to_str(node_snapshot_encode(a))
+    sb := bytes_to_str(node_snapshot_encode(b))
+    assert(gnoland_node_height(b) == 6 && len(sa) > 0 && sa == sb, "snapshots at 6 differ with halt height 6")
+    assert(str_find(sb, "upgrade_halt") < 0 && str_find(sb, "halt_height") < 0, "no halt event in the snapshot")
+}

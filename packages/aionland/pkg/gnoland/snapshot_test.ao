@@ -270,7 +270,7 @@ func test_snapshot_refuses_unknown_version_and_tampering() {
     e3 := decode_non_vm(snap_test_join("AIONSNAP 1 1 3 " + bad_hx + " " + snap_test_sha(bz) + "\n", bz), opts, mut b)
     assert(str_find(e3, "app hash mismatch") >= 0, "edited header hash: " + e3)
     e6 := decode_non_vm(snap_test_join("AIONSNAP 1 3 3 " + hx + " " + snap_test_sha(bz) + "\n", bz), opts, mut b)
-    assert(str_find(e6, "rules_version 3") >= 0 && str_find(e6, "range 1..2") >= 0, "rules_version above this binary names both: " + e6)
+    assert(str_find(e6, "header rules_version 3 differs from the state's rules_version 1") >= 0, "header vs state names both: " + e6)
     e7 := decode_non_vm(snap_test_join("AIONSNAP 1 999 3 " + hx + " " + snap_test_sha(bz) + "\n", bz), opts, mut b)
     assert(str_find(e7, "rules_version 999") >= 0, "rules_version 999: " + e7)
     e8 := decode_non_vm(snap_test_join("AIONSNAP 01 01 03 " + hx + " " + snap_test_sha(bz) + "\n", bz), opts, mut b)

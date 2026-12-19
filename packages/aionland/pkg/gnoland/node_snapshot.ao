@@ -8,8 +8,9 @@ import "../../../tm2/pkg/store"
 // the consensus state the next block needs and the app snapshot (snapshot.ao) as one string.
 
 const NODE_SNAP_MAGIC str = "AIONNODESNAP"
-// 2: adds the RPC tx and block-result indexes.
-const NODE_SNAP_FORMAT_VERSION i64 = 2
+// 2: adds the RPC tx and block-result indexes. 3: adds the writer's rules_version range.
+const NODE_SNAP_FORMAT_VERSION i64 = 3
+const NODE_SNAP_OLDEST_FORMAT i64 = 2
 
 type NodeSnapshot struct {
     height        i64
@@ -26,12 +27,23 @@ type NodeSnapshot struct {
     tx_res        []GnoTxResultEntry
     blk_results   []BlockResultsEntry
     tx_index      []TxResultEntry
+    writer_min_rules i64 // rules_version range of the binary that wrote it (format 3)
+    writer_max_rules i64
+    migrated_from    i64 // format read from disk when older than this one, else 0
 }
 
 func empty_node_snapshot() NodeSnapshot {
     return NodeSnapshot{height: 0, last_bid: types.zero_block_id(), time_sec: 0, total_txs: 0, vals_changed: 0,
         results_hash: make([]u8, 0), app_hash: make([]u8, 0), last_vals: nil, vals: nil, next_vals: nil, app_bz: make([]u8, 0),
-        tx_res: make([]GnoTxResultEntry, 0), blk_results: make([]BlockResultsEntry, 0), tx_index: make([]TxResultEntry, 0)}
+        tx_res: make([]GnoTxResultEntry, 0), blk_results: make([]BlockResultsEntry, 0), tx_index: make([]TxResultEntry, 0),
+        writer_min_rules: 0, writer_max_rules: 0, migrated_from: 0}
+}
+
+// Format 2 -> 3: every format-2 writer ran rules_version 1 only.
+func node_snapshot_migrate_v2(mut ns NodeSnapshot) {
+    ns.writer_min_rules = 1
+    ns.writer_max_rules = 1
+    ns.migrated_from = 2
 }
 
 func snap_w_valset(mut b []u8, vs Ref[ValidatorSet]) {
@@ -94,6 +106,8 @@ func node_snapshot_encode(nd Ref[GnoLandNode]) []u8 {
     snap_w_valset(mut b, st.next_validators)
     snap_w_bytes(mut b, encode_non_vm(nd.app))
     snap_w_indexes(mut b, nd)
+    snap_w_i64(mut b, MIN_RULES)
+    snap_w_i64(mut b, MAX_RULES)
     var out []u8 = make([]u8, 0)
     snap_w_raw(mut out, NODE_SNAP_MAGIC + " " + i64_to_str(NODE_SNAP_FORMAT_VERSION) + " " +
         i64_to_str(st.last_block_height) + " " + sha256_hex(bytes_to_str(b)) + "\n")
@@ -113,8 +127,9 @@ func node_snapshot_decode(bz []u8) (NodeSnapshot, str, bool) {
         return ns, "not an AIONNODESNAP snapshot", false
     }
     fv, ok := snap_hdr_i64(hdr[1])
-    if !ok || fv != NODE_SNAP_FORMAT_VERSION {
-        return ns, "format version " + hdr[1] + ", this binary reads " + i64_to_str(NODE_SNAP_FORMAT_VERSION), true
+    if !ok || fv < NODE_SNAP_OLDEST_FORMAT || fv > NODE_SNAP_FORMAT_VERSION {
+        return ns, "format version " + hdr[1] + ", this binary reads " + i64_to_str(NODE_SNAP_OLDEST_FORMAT) + " to " +
+            i64_to_str(NODE_SNAP_FORMAT_VERSION), true
     }
     if len(hdr) != 4 { return ns, "bad snapshot header", false }
     if sha256_hex(bytes_to_str(bz[at:len(bz)])) != hdr[3] {
@@ -137,6 +152,12 @@ func node_snapshot_decode(bz []u8) (NodeSnapshot, str, bool) {
     ns.next_vals = snap_r_valset(mut r)
     ns.app_bz = snap_r_bytes(mut r)
     snap_r_indexes(mut r, mut ns)
+    if fv == 2 {
+        node_snapshot_migrate_v2(mut ns)
+    } else {
+        ns.writer_min_rules = snap_r_i64(mut r)
+        ns.writer_max_rules = snap_r_i64(mut r)
+    }
     if r.err != "" { return ns, "snapshot body: " + r.err, false }
     if r.pos != len(bz) { return ns, "snapshot body has trailing bytes", false }
     if !ok2 || hh != ns.height { return ns, "header height differs from body height", false }
@@ -145,9 +166,8 @@ func node_snapshot_decode(bz []u8) (NodeSnapshot, str, bool) {
     if afv != SNAP_FORMAT_VERSION {
         return ns, "app format version " + i64_to_str(afv) + ", this binary reads " + i64_to_str(SNAP_FORMAT_VERSION), true
     }
-    if gnoland_rules_in_range(arv) != "" {
-        return ns, "snapshot " + gnoland_rules_in_range(arv), true
-    }
+    // The state's rules_version is range-checked by the node after loading the body (D6).
+    _ = arv
     if ah != ns.height || ahex != bytes_to_hex(ns.app_hash) {
         return ns, "app snapshot height or app hash differs from the node section", false
     }
@@ -421,9 +441,18 @@ func node_snapshot_check(bz []u8) str {
     hdr, at := snap_split_header(bz)
     if at < 0 || len(hdr) != 4 || hdr[0] != NODE_SNAP_MAGIC { return "not an AIONNODESNAP snapshot" }
     fv, ok := snap_hdr_i64(hdr[1])
-    if !ok || fv != NODE_SNAP_FORMAT_VERSION { return "format version " + hdr[1] }
+    if !ok || fv < NODE_SNAP_OLDEST_FORMAT || fv > NODE_SNAP_FORMAT_VERSION { return "format version " + hdr[1] }
     if sha256_hex(bytes_to_str(bz[at:len(bz)])) != hdr[3] { return "body sha256 differs from the header" }
     return ""
+}
+
+func snap_has_height(hs []i64, h i64) bool {
+    var i i64 = 0
+    for i < len(hs) {
+        if hs[i] == h { return true }
+        i++
+    }
+    return false
 }
 
 const SNAP_FILE_GOOD i64 = 0
@@ -432,9 +461,9 @@ const SNAP_FILE_UNREADABLE i64 = 2
 const SNAP_FILE_MISSING i64 = 3
 
 // Splits listed heights (ascending) into kept and deleted after writing new_h: keeps new_h, a good
-// halt-height one, the 2 newest good older ones and every unreadable one (never counted); deletes bad
-// ones; missing ones leave the list with nothing to delete.
-func gnoland_snapshot_retain(hs []i64, status []i64, new_h i64, halt i64) ([]i64, []i64) {
+// halt-height one (any height in halts), the 2 newest good older ones and every unreadable one (never
+// counted); deletes bad ones; missing ones leave the list with nothing to delete.
+func gnoland_snapshot_retain(hs []i64, status []i64, new_h i64, halts []i64) ([]i64, []i64) {
     var rev []i64 = make([]i64, 0)
     var drop []i64 = make([]i64, 0)
     var regular i64 = 1
@@ -444,7 +473,7 @@ func gnoland_snapshot_retain(hs []i64, status []i64, new_h i64, halt i64) ([]i64
         var st i64 = SNAP_FILE_BAD
         if i < len(status) { st = status[i] }
         if oh != new_h && st != SNAP_FILE_MISSING {
-            if st == SNAP_FILE_UNREADABLE || (st == SNAP_FILE_GOOD && halt > 0 && oh == halt) {
+            if st == SNAP_FILE_UNREADABLE || (st == SNAP_FILE_GOOD && snap_has_height(halts, oh)) {
                 push(mut rev, oh)
             } else if st == SNAP_FILE_GOOD && regular < 3 {
                 push(mut rev, oh)

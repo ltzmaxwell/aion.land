@@ -79,11 +79,11 @@ func test_node_snapshot_bad_version_and_body() {
     var bad []u8 = bz
     bad[len(NODE_SNAP_MAGIC) + 1] = u8(57)
     _, verr, vfatal := node_snapshot_decode(bad)
-    assert(vfatal && verr == "format version 9, this binary reads 2", "version: " + verr)
+    assert(vfatal && verr == "format version 9, this binary reads 2 to 3", "version: " + verr)
     var v1 []u8 = bz
     v1[len(NODE_SNAP_MAGIC) + 1] = u8(49)
     _, v1err, v1fatal := node_snapshot_decode(v1)
-    assert(v1fatal && v1err == "format version 1, this binary reads 2", "version 1 body refused: " + v1err)
+    assert(v1fatal && v1err == "format version 1, this binary reads 2 to 3", "version 1 body refused: " + v1err)
     assert(node_snapshot_check(bz) == "" && node_snapshot_check(v1) != "" && node_snapshot_check(make([]u8, 0)) != "", "check")
     var flip []u8 = bz
     flip[len(flip) - 2] = u8(i64(flip[len(flip) - 2]) ^ 1)
@@ -138,7 +138,9 @@ func ns_retain(hs str, st str, new_h i64, halt i64) str {
         push(mut s, str_to_i64(sl[i]))
         i++
     }
-    keep, drop := gnoland_snapshot_retain(h, s, new_h, halt)
+    var halts []i64 = make([]i64, 0)
+    if halt > 0 { push(mut halts, halt) }
+    keep, drop := gnoland_snapshot_retain(h, s, new_h, halts)
     return "keep " + ns_ints(keep) + " drop " + ns_ints(drop)
 }
 
@@ -161,4 +163,27 @@ func test_snapshot_retain_keeps_unreadable_files() {
     assert(r3 == "keep 10,15,20, drop 5,", "live case: unreadable 10 kept, bad 5 deleted: " + r3)
     r4 := ns_retain("5,10,15", "3,0,0", 20, 0)
     assert(r4 == "keep 10,15,20, drop ", "missing 5 leaves the list, nothing deleted: " + r4)
+}
+
+// A format-2 file (no writer range) decodes through the 2 -> 3 migration.
+func test_node_snapshot_format2_migrates() {
+    var src Ref[GnoLandNode] = ns_test_node()
+    bz := node_snapshot_encode(src)
+    ns3, e3, _ := node_snapshot_decode(bz)
+    assert(e3 == "" && ns3.migrated_from == 0 && ns3.writer_min_rules == MIN_RULES && ns3.writer_max_rules == MAX_RULES, "v3: " + e3)
+    var tail []u8 = make([]u8, 0)
+    snap_w_i64(mut tail, MIN_RULES)
+    snap_w_i64(mut tail, MAX_RULES)
+    hdr, at := snap_split_header(bz)
+    body := bz[at:len(bz) - len(tail)]
+    var v2 []u8 = make([]u8, 0)
+    snap_w_raw(mut v2, NODE_SNAP_MAGIC + " 2 " + hdr[2] + " " + sha256_hex(bytes_to_str(body)) + "\n")
+    var i i64 = 0
+    for i < len(body) {
+        push(mut v2, body[i])
+        i++
+    }
+    ns2, e2, _ := node_snapshot_decode(v2)
+    assert(e2 == "" && ns2.migrated_from == 2 && ns2.writer_min_rules == 1 && ns2.writer_max_rules == 1, "v2: " + e2)
+    assert(node_snapshot_check(v2) == "" && ns2.height == ns3.height, "v2 check")
 }

@@ -247,3 +247,12 @@ func test_upgrade_restored_from_block_store() {
     upg_restore_case(3, false)
     upg_restore_case(3, true)
 }
+
+// After U applies rules above MAX_RULES, every later block is refused with the needs-binary sentence.
+func test_needs_binary_refuses_next_block() {
+    var app Ref[GnoLandApp] = new_gnoland_app(default_app_options("nb"))
+    assert(gnoland_block_refusal(app, 16) == "", "no refusal before U")
+    sentence := gnoland_upgrade_supported(MAX_RULES + 1, 15)
+    app.needs_binary = sentence
+    assert(sentence != "" && gnoland_block_refusal(app, 16) == sentence, "U+1 refused: " + gnoland_block_refusal(app, 16))
+}

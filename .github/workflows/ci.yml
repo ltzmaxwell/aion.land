@@ -119,6 +119,13 @@ jobs:
           bash scripts/verify_snapshot_restart.sh | tee /tmp/aionland-snapshot-restart.log
           grep -q SNAPSHOT_RESTART_PASS /tmp/aionland-snapshot-restart.log
 
+      - name: "[3a2/5] Upgrade Schedule Gate (01e6352 snapshot migration, halt heights, rules range)"
+        working-directory: aion.land
+        run: |
+          git cat-file -e 01e6352^{commit} 2>/dev/null || git fetch --no-tags --depth=1 origin 01e63528e19610aff2a97a827f443bde9ea674d1
+          bash scripts/verify_upgrade_schedule.sh | tee /tmp/aionland-upgrade-schedule.log
+          grep -q UPGRADE_SCHEDULE_PASS /tmp/aionland-upgrade-schedule.log
+
       - name: "[3b/5] Export Ed25519-Signed GnoSight Proof Certificates (aion/cert/v1)"
         working-directory: aion.land
         run: bash scripts/export_gnosight_certs.sh --out-dir /tmp/aionland-gnosight-certs

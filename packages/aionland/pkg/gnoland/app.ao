@@ -41,6 +41,7 @@ type GnoLandApp struct {
     upgrade_halt_height i64
     evidence_slashed    i64
     rules_version       i64 // copy of the params store value, refilled at BeginBlock and snapshot load
+    needs_binary        str // set when an applied upgrade needs rules above MAX_RULES; the node stops
 }
 
 func default_app_options(moniker str) AppOptions {
@@ -77,6 +78,7 @@ func new_gnoland_app(opts AppOptions) Ref[GnoLandApp] {
         upgrade_halt_height: opts.halt_height,
         evidence_slashed: 0,
         rules_version: 1,
+        needs_binary: "",
     })
 }
 
@@ -188,6 +190,8 @@ func gnoland_block_refusal(app Ref[GnoLandApp], h i64) str {
     if is_nil(app) {
         return "nil GnoLandApp"
     }
+    // Block U set rules above MAX_RULES: no later block runs here (live, sync or restore).
+    if app.needs_binary != "" { return app.needs_binary }
     if app.opts.halt_height > 0 && h > app.opts.halt_height {
         return "node reached halt_height"
     }
@@ -1221,14 +1225,11 @@ func gnoland_end_block_tail(mut app Ref[GnoLandApp], h i64, resp ResponseEndBloc
         push(mut uattrs, EventAttribute{key: "rules_version", value: i64_to_str(nv)})
         if ncheck != "" {
             push(mut uattrs, EventAttribute{key: "needs_binary", value: ncheck})
+            app.needs_binary = ncheck
         }
         push(mut r.base.events, Event{kind: "upgrade_applied", attrs: uattrs})
     }
-    if app.upgrade_halt_height > 0 && h >= app.upgrade_halt_height {
-        var attrs []EventAttribute = make([]EventAttribute, 0)
-        push(mut attrs, EventAttribute{key: "halt_height", value: i64_to_str(app.upgrade_halt_height)})
-        push(mut r.base.events, Event{kind: "upgrade_halt", attrs: attrs})
-    }
+    // The halt height is an operator setting (D8): the node layer acts on it, never a response.
     return r
 }
 

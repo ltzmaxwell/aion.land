@@ -693,6 +693,37 @@ func snapshot_heights(dir str, tip i64, fix bool) []i64 {
     return hs
 }
 
+// ("", 0) to keep running; else the line to log and the exit code: 1 when an applied upgrade needs a
+// newer binary, 0 at the operator's halt height.
+func node_stop_reason(nd Ref[GnoLandNode], halt i64) (str, i64) {
+    if nd.app.needs_binary != "" {
+        return "[upgrade] stopping at height " + i64_to_str(gnoland.gnoland_node_height(nd)) + " app_hash " +
+            gnoland.bytes_to_hex(nd.app.app_hash) + ": " + nd.app.needs_binary, 1
+    }
+    h := gnoland.gnoland_node_height(nd)
+    if halt > 0 && h >= halt {
+        return "[halt] reached halt height " + i64_to_str(halt) + " at height " + i64_to_str(h) + "; stopping", 0
+    }
+    return "", 0
+}
+
+// A halt on any path (live, replay, sync) leaves a listed H.snap whatever the interval;
+// returns "" or why it could not, and the node then exits non-zero.
+func write_halt_snapshot(nd Ref[GnoLandNode], halt i64) str {
+    if halt <= 0 || nd.app.needs_binary != "" { return "" }
+    h := gnoland.gnoland_node_height(nd)
+    if h != halt { return "the node is at height " + i64_to_str(h) + ", not at the halt height" }
+    if nd.snap_dir == "" { return "no data directory" }
+    old := snapshot_heights(nd.snap_dir, h, true)
+    if gnoland.snap_has_height(old, h) && file_exists(nd.snap_dir + "/" + i64_to_str(h) + ".snap") {
+        // An interval snapshot at H becomes a halt snapshot: list it so retention keeps it.
+        _, rerr := record_halt(nd, h)
+        return rerr
+    }
+    if gnoland.gnoland_snapshot_blocked(nd) { return "a validator update is pending at the halt height" }
+    return write_snapshot_now(nd, h, halt, old)
+}
+
 func node_halt_height(nd Ref[GnoLandNode]) i64 {
     if nd.app.opts.halt_height > 0 { return nd.app.opts.halt_height }
     return nd.app.upgrade_halt_height
@@ -702,6 +733,8 @@ func node_halt_height(nd Ref[GnoLandNode]) i64 {
 // and at the halt height; keeps the newest 3 plus any halt-height snapshot. A failed write only warns.
 func write_snapshot_if_due(nd Ref[GnoLandNode]) {
     if is_nil(nd) || nd.snap_dir == "" || nd.snap_interval <= 0 { return }
+    // Block U applied rules this binary cannot run: keep only snapshots taken at or before U-1.
+    if nd.app.needs_binary != "" { return }
     h := gnoland.gnoland_node_height(nd)
     halt := node_halt_height(nd)
     if h < 1 { return }
@@ -715,13 +748,40 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
     due, why := gnoland.gnoland_snapshot_due(nd, h, newest, nd.snap_interval, halt)
     if why != "" { print_str("[snapshot] skip height " + i64_to_str(h) + ": " + why + "\n") }
     if !due { return }
+    werr := write_snapshot_now(nd, h, halt, old)
+    if werr != "" { print_str("[snapshot] warn: " + werr + "\n") }
+}
+
+// Halt heights in snapshots/halts (never deleted by retention), with h added when h > 0.
+func record_halt(nd Ref[GnoLandNode], h i64) ([]i64, str) {
+    var halts []i64 = make([]i64, 0)
+    if file_exists(nd.snap_dir + "/halts") {
+        hs0, _ := gnoland.parse_snapshot_heights(file_read_text(nd.snap_dir + "/halts"), 999999999999999999)
+        halts = hs0
+    }
+    if h <= 0 || gnoland.snap_has_height(halts, h) { return halts, "" }
+    push(mut halts, h)
+    var hl str = ""
+    var hi i64 = 0
+    for hi < len(halts) {
+        hl = hl + i64_to_str(halts[hi]) + "\n"
+        hi++
+    }
+    herr := storage.write_file_atomic(nd.snap_dir + "/halts", str_to_bytes(hl))
+    if herr != "" { return halts, "cannot write the halt list: " + herr }
+    return halts, ""
+}
+
+// Writes h.snap, records a halt height, applies retention; "" or what failed.
+func write_snapshot_now(nd Ref[GnoLandNode], h i64, halt i64, old []i64) str {
     _ = dir_mkdir_all(nd.snap_dir)
     path := nd.snap_dir + "/" + i64_to_str(h) + ".snap"
     werr := storage.write_file_atomic(path, gnoland.node_snapshot_encode(nd))
-    if werr != "" {
-        print_str("[snapshot] warn: cannot write " + path + ": " + werr + "\n")
-        return
-    }
+    if werr != "" { return "cannot write " + path + ": " + werr }
+    var rec i64 = 0
+    if halt > 0 && h == halt { rec = h }
+    halts, herr := record_halt(nd, rec)
+    if herr != "" { return herr }
     var status []i64 = make([]i64, 0)
     var why_bad Map[i64, str] = make(Map[i64, str])
     // The directory listing tells an absent file from one present but unreadable.
@@ -756,7 +816,7 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
         push(mut status, st)
         gi++
     }
-    keep, drop := gnoland.gnoland_snapshot_retain(old, status, h, halt)
+    keep, drop := gnoland.gnoland_snapshot_retain(old, status, h, halts)
     var list str = ""
     var i i64 = 0
     for i < len(keep) {
@@ -764,10 +824,7 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
         i++
     }
     lerr := storage.write_file_atomic(nd.snap_dir + "/heights", str_to_bytes(list))
-    if lerr != "" {
-        print_str("[snapshot] warn: cannot write the snapshot list: " + lerr + "\n")
-        return
-    }
+    if lerr != "" { return "cannot write the snapshot list: " + lerr }
     i = 0
     for i < len(drop) {
         dp := nd.snap_dir + "/" + i64_to_str(drop[i]) + ".snap"
@@ -778,6 +835,7 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
         i++
     }
     print_str("[snapshot] wrote height " + i64_to_str(h) + " to " + path + "\n")
+    return ""
 }
 
 // Newest snapshot at or below the block store tip whose app hash the chain confirms (block H+1's
@@ -822,6 +880,14 @@ func load_newest_snapshot(mut nd Ref[GnoLandNode], dir str, dbs Ref[DiskBlockSto
         if rerr != "" {
             print_str("[snapshot] skip " + path + ": " + rerr + "\n")
             continue
+        }
+        // D6: the loaded state's rules_version (params store, not the header) must be one this binary runs.
+        rverr := gnoland.gnoland_rules_in_range(nd.app.rules_version)
+        if rverr != "" { return 0, nil, "snapshot " + path + ": " + rverr }
+        if ns.migrated_from > 0 {
+            print_str("[snapshot] migrated " + path + " from format " + i64_to_str(ns.migrated_from) + " to " +
+                i64_to_str(gnoland.NODE_SNAP_FORMAT_VERSION) + " (writer rules_version " + i64_to_str(ns.writer_min_rules) +
+                ".." + i64_to_str(ns.writer_max_rules) + ")\n")
         }
         var k i64 = 1
         var cur Block = blk_h
@@ -5639,6 +5705,7 @@ func main() i64 {
         var minimal_genesis bool = false
         var allow_shutdown bool = false
         var snap_interval i64 = 100
+        var halt_height i64 = 0
         var full_node bool = false
         var ai i64 = 2
         for ai < args_len() {
@@ -5701,6 +5768,9 @@ func main() i64 {
                 ai = ai + 1
             } else if a == "--snapshot-interval" && ai + 1 < args_len() {
                 snap_interval = str_to_i64(args_get(ai + 1))
+                ai = ai + 2
+            } else if a == "--halt-height" && ai + 1 < args_len() {
+                halt_height = str_to_i64(args_get(ai + 1))
                 ai = ai + 2
             } else if a == "--full-node" {
                 full_node = true
@@ -5903,11 +5973,18 @@ func main() i64 {
             }
             dkv = dkv0
             storage.disk_kv_set_auto_compact(mut dkv, 512, 4)
-            if snap_interval > 0 {
-                var nd_s Ref[GnoLandNode] = nd
-                nd_s.snap_dir = data_dir + "/snapshots"
-                nd_s.snap_interval = snap_interval
-            }
+            // The directory is set even with interval 0: a halt snapshot is always written.
+            var nd_s Ref[GnoLandNode] = nd
+            nd_s.snap_dir = data_dir + "/snapshots"
+            if snap_interval > 0 { nd_s.snap_interval = snap_interval }
+        }
+        // Operator setting (D8): set before any snapshot load, which keeps app.opts.
+        if halt_height > 0 {
+            var app_hh Ref[GnoLandApp] = nd.app
+            var o_hh AppOptions = app_hh.opts
+            o_hh.halt_height = halt_height
+            app_hh.opts = o_hh
+            app_hh.upgrade_halt_height = halt_height
         }
         peers := parse_peer_endpoints(peers_csv)
 
@@ -5945,6 +6022,13 @@ func main() i64 {
             if snap_err != "" {
                 print_str("CRITICAL: " + snap_err + "\n")
                 return 1
+            }
+            if snap_h == 0 {
+                gverr := gnoland.gnoland_rules_in_range(nd.app.rules_version)
+                if gverr != "" {
+                    print_str("CRITICAL: no usable snapshot and the genesis " + gverr + "\n")
+                    return 1
+                }
             }
             if snap_h > 0 {
                 rs = snap_rs
@@ -5987,6 +6071,21 @@ func main() i64 {
         }
         // 2. Fast-Sync any missed blocks from live peers before binding/joining consensus!
         synced := fast_sync_from_peers(mut nd, p2p_transport, peers, p2p_port, wal_file, mut dbs, mut dkv)
+        stop_why, stop_code := node_stop_reason(nd, halt_height)
+        if stop_why != "" {
+            var stop_rc i64 = stop_code
+            if stop_code == 0 {
+                hserr := write_halt_snapshot(nd, halt_height)
+                if hserr != "" {
+                    print_str("CRITICAL: halt height " + i64_to_str(halt_height) + " reached but no halt snapshot: " + hserr + "\n")
+                    stop_rc = 1
+                }
+            }
+            print_str(stop_why + "\n")
+            storage.disk_bs_close(mut dbs)
+            storage.disk_kv_close(mut dkv)
+            return stop_rc
+        }
 
         rpc_fd := tcp_listen(rpc_port)
         if rpc_fd < 0 {
@@ -6018,6 +6117,7 @@ func main() i64 {
         rpc_worker_tids := spawn_rpc_worker_pool(rpc_fd, rpc_workers, rpc_pool)
 
         var running bool = true
+        var halt_status i64 = 0
         var last_block_ms i64 = time_ms()
         var last_stall_ms i64 = last_block_ms
         var cur_round i64 = 0
@@ -6191,6 +6291,21 @@ func main() i64 {
             if snap_dirty {
                 rpc_pool_publish(rpc_pool, build_node_rpc_snapshot(mut nd, val_cnt, len(peers), tracked_rpc_addrs))
             }
+            lw, lc := node_stop_reason(nd, halt_height)
+            if lw != "" {
+                var lrc i64 = lc
+                if lc == 0 {
+                    lherr := write_halt_snapshot(nd, halt_height)
+                    if lherr != "" {
+                        print_str("CRITICAL: halt height " + i64_to_str(halt_height) + " reached but no halt snapshot: " + lherr + "\n")
+                        lrc = 1
+                    }
+                }
+                print_str(lw + "\n")
+                _ = flush_stdout()
+                halt_status = lrc
+                running = false
+            }
         }
 
         rpc_pool_stop(rpc_pool)
@@ -6203,6 +6318,7 @@ func main() i64 {
         }
         var status i64 = 0
         if block_save_failed(dbs) { status = 1 }
+        if halt_status != 0 { status = halt_status }
         storage.disk_bs_close(mut dbs)
         storage.disk_kv_close(mut dkv)
         _ = tcp_close(rpc_fd)
