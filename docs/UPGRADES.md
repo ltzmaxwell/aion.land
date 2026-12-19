@@ -23,7 +23,8 @@
 2. **Halt**. Restart the node with `--halt-height H` (an operator setting, never stored in a
    snapshot). At height `H` (live, or while replaying stored blocks at start; `H+1` is never
    applied) the node writes `snapshots/H.snap`, logs
-   `[halt] reached halt height H`, and exits 0. Halt heights are listed in `snapshots/halts`;
+   `[halt] reached halt height H`, and exits 0. This holds even with `--snapshot-interval 0`; if
+   H.snap cannot be written (or a validator update is pending at H) it exits 1 and says why. Halt heights are listed in `snapshots/halts`;
    retention never deletes those snapshots.
 
 3. **Restart** with the new binary on the same `--data-dir`. It loads the newest snapshot,
