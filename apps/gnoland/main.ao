@@ -715,7 +715,11 @@ func write_halt_snapshot(nd Ref[GnoLandNode], halt i64) str {
     if h != halt { return "the node is at height " + i64_to_str(h) + ", not at the halt height" }
     if nd.snap_dir == "" { return "no data directory" }
     old := snapshot_heights(nd.snap_dir, h, true)
-    if gnoland.snap_has_height(old, h) && file_exists(nd.snap_dir + "/" + i64_to_str(h) + ".snap") { return "" }
+    if gnoland.snap_has_height(old, h) && file_exists(nd.snap_dir + "/" + i64_to_str(h) + ".snap") {
+        // An interval snapshot at H becomes a halt snapshot: list it so retention keeps it.
+        _, rerr := record_halt(nd, h)
+        return rerr
+    }
     if gnoland.gnoland_snapshot_blocked(nd) { return "a validator update is pending at the halt height" }
     return write_snapshot_now(nd, h, halt, old)
 }
@@ -748,29 +752,36 @@ func write_snapshot_if_due(nd Ref[GnoLandNode]) {
     if werr != "" { print_str("[snapshot] warn: " + werr + "\n") }
 }
 
+// Halt heights in snapshots/halts (never deleted by retention), with h added when h > 0.
+func record_halt(nd Ref[GnoLandNode], h i64) ([]i64, str) {
+    var halts []i64 = make([]i64, 0)
+    if file_exists(nd.snap_dir + "/halts") {
+        hs0, _ := gnoland.parse_snapshot_heights(file_read_text(nd.snap_dir + "/halts"), 999999999999999999)
+        halts = hs0
+    }
+    if h <= 0 || gnoland.snap_has_height(halts, h) { return halts, "" }
+    push(mut halts, h)
+    var hl str = ""
+    var hi i64 = 0
+    for hi < len(halts) {
+        hl = hl + i64_to_str(halts[hi]) + "\n"
+        hi++
+    }
+    herr := storage.write_file_atomic(nd.snap_dir + "/halts", str_to_bytes(hl))
+    if herr != "" { return halts, "cannot write the halt list: " + herr }
+    return halts, ""
+}
+
 // Writes h.snap, records a halt height, applies retention; "" or what failed.
 func write_snapshot_now(nd Ref[GnoLandNode], h i64, halt i64, old []i64) str {
     _ = dir_mkdir_all(nd.snap_dir)
     path := nd.snap_dir + "/" + i64_to_str(h) + ".snap"
     werr := storage.write_file_atomic(path, gnoland.node_snapshot_encode(nd))
     if werr != "" { return "cannot write " + path + ": " + werr }
-    // Halt snapshots are listed in snapshots/halts and never deleted by retention.
-    var halts []i64 = make([]i64, 0)
-    if file_exists(nd.snap_dir + "/halts") {
-        hs0, _ := gnoland.parse_snapshot_heights(file_read_text(nd.snap_dir + "/halts"), h)
-        halts = hs0
-    }
-    if halt > 0 && h == halt && !gnoland.snap_has_height(halts, h) {
-        push(mut halts, h)
-        var hl str = ""
-        var hi i64 = 0
-        for hi < len(halts) {
-            hl = hl + i64_to_str(halts[hi]) + "\n"
-            hi++
-        }
-        herr := storage.write_file_atomic(nd.snap_dir + "/halts", str_to_bytes(hl))
-        if herr != "" { return "cannot write the halt list: " + herr }
-    }
+    var rec i64 = 0
+    if halt > 0 && h == halt { rec = h }
+    halts, herr := record_halt(nd, rec)
+    if herr != "" { return herr }
     var status []i64 = make([]i64, 0)
     var why_bad Map[i64, str] = make(Map[i64, str])
     // The directory listing tells an absent file from one present but unreadable.
