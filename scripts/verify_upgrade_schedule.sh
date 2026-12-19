@@ -20,6 +20,7 @@ PID=""
 LOG="$TMP/none.log"
 
 cleanup() {
+    chmod 755 "$TMP/home_r/snapshots" 2>/dev/null || true
     if [[ -n "$PID" ]]; then kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
     rm -rf "$TMP"
 }
@@ -105,7 +106,7 @@ wait_height() {  # height, what
 tip() { echo $(($(wc -c <"$1/blockstore.db.idx") / 24)); }
 snap_fmt() { head -n 1 "$1" | LC_ALL=C cut -d ' ' -f 2; }
 
-echo "[0/8] build $OLD_REV and two patched builds of this tree (MIN_RULES=3, MAX_RULES=1)"
+echo "[0/10] build $OLD_REV and two patched builds of this tree (MIN_RULES=3, MAX_RULES=1)"
 prepare_tree "$TMP/old" old
 prepare_tree "$TMP/min3" new
 patch_const "$TMP/min3" MIN_RULES 3
@@ -120,14 +121,14 @@ wait "$B3" || { LOG="$TMP/max1.build.log"; fail "MAX_RULES=1 build"; }
 for b in old min3 max1; do [[ -x "$TMP/$b/gnoland" ]] || fail "build $b produced no binary"; done
 HOME_A="$TMP/home"
 
-echo "[1/8] $OLD_REV runs to height 10 (format-2 snapshot) and stops"
+echo "[1/10] $OLD_REV runs to height 10 (format-2 snapshot) and stops"
 start_node "$TMP/old/gnoland" "$HOME_A" "$TMP/old.log" 3000
 wait_height 10 "old build height 10"
 stop_node
 [[ "$(tip "$HOME_A")" -eq 10 ]] || fail "old build stopped at $(tip "$HOME_A"), want 10"
 [[ "$(snap_fmt "$HOME_A/snapshots/10.snap")" == 2 ]] || fail "10.snap is not format 2"
 
-echo "[2/8] this tree, halt 12: loads 10 through 2->3, schedules (15, 2) from the authority only"
+echo "[2/10] this tree, halt 12: loads 10 through 2->3, schedules (15, 2) from the authority only"
 start_node "$GNOLAND" "$HOME_A" "$TMP/run12.log" 5000 --halt-height 12
 wait_height 10 "restart on the old home"
 grep -q "migrated $HOME_A/snapshots/10.snap from format 2 to 3" "$LOG" || fail "log shows no 2->3 migration of 10.snap"
@@ -145,7 +146,7 @@ grep -q "reached halt height 12" "$LOG" || fail "no halt line"
 [[ "$(snap_fmt "$HOME_A/snapshots/12.snap")" == 3 ]] || fail "12.snap is not format 3"
 cp -R "$HOME_A" "$TMP/home12"
 
-echo "[3/8] restart, halt 22: loads 12, passes 15 (rules_version 2), 12.snap survives retention"
+echo "[3/10] restart, halt 22: loads 12, passes 15 (rules_version 2), 12.snap survives retention"
 start_node "$GNOLAND" "$HOME_A" "$TMP/run22.log" 500 --halt-height 22
 wait_exit 120
 [[ "$RC" -eq 0 ]] || fail "halt at 22 exited $RC"
@@ -154,13 +155,13 @@ grep -q "loaded snapshot at height 12" "$LOG" || fail "did not load snapshot 12"
 [[ -f "$HOME_A/snapshots/12.snap" ]] || fail "retention deleted the halt snapshot 12.snap: $(ls "$HOME_A/snapshots" | tr '\n' ' ')"
 grep -a -q "AIONSNAP 1 2 22 " "$HOME_A/snapshots/22.snap" || fail "22.snap state is not at rules_version 2"
 
-echo "[4/8] MIN_RULES=3 build refuses that home"
+echo "[4/10] MIN_RULES=3 build refuses that home"
 start_node "$TMP/min3/gnoland" "$HOME_A" "$TMP/min3.log" 500
 wait_exit 120
 [[ "$RC" -ne 0 ]] || fail "MIN_RULES=3 build exited 0"
 grep -q "state rules_version 2 is outside this binary's supported range 3\.\.2" "$LOG" || fail "no range sentence (r=2, MIN=3)"
 
-echo "[5/8] MAX_RULES=1 build on a copy of the halt-12 home halts at 15"
+echo "[5/10] MAX_RULES=1 build on a copy of the halt-12 home halts at 15"
 start_node "$TMP/max1/gnoland" "$TMP/home12" "$TMP/max1.log" 500
 wait_exit 120
 [[ "$RC" -ne 0 ]] || fail "MAX_RULES=1 build exited 0"
@@ -169,7 +170,7 @@ grep -q "upgrade to rules_version 2 at height 15 needs a newer binary (this one 
 [[ "$(tip "$TMP/home12")" -eq 15 ]] || fail "MAX_RULES=1 build stopped at $(tip "$TMP/home12"), want 15"
 [[ ! -f "$TMP/home12/snapshots/15.snap" ]] || fail "MAX_RULES=1 build wrote a snapshot at 15"
 
-echo "[6/8] this tree continues past 15 on that home (no new snapshots, so 12 stays the newest)"
+echo "[6/10] this tree continues past 15 on that home (no new snapshots, so 12 stays the newest)"
 SNAP_IV=0 start_node "$GNOLAND" "$TMP/home12" "$TMP/after.log" 500
 wait_height 17 "past the upgrade"
 LIVE15="$(curl -sf --max-time 3 "http://127.0.0.1:$((BASE + 1))/blocks?limit=100000" | python3 -c 'import json,sys
@@ -180,7 +181,7 @@ stop_node
 grep -q "loaded snapshot at height 12" "$LOG" || fail "did not load snapshot 12 after the MAX_RULES=1 stop"
 ! grep -q "needs a newer binary" "$LOG" || fail "this tree stopped for a newer binary"
 
-echo "[7/8] MAX_RULES=1 build restoring that home (block store past 15) stops at the end of 15"
+echo "[7/10] MAX_RULES=1 build restoring that home (block store past 15) stops at the end of 15"
 TIP_BEFORE="$(tip "$TMP/home12")"
 SNAPS_BEFORE="$(ls "$TMP/home12/snapshots" | tr '\n' ' ')"
 start_node "$TMP/max1/gnoland" "$TMP/home12" "$TMP/max1-restore.log" 500
@@ -195,7 +196,7 @@ GOT15="$(echo "$STOP" | sed -n 's/.*app_hash \([0-9a-fA-F]*\):.*/\1/p' | tr 'A-F
 [[ "$(tip "$TMP/home12")" -eq "$TIP_BEFORE" ]] || fail "block store moved: $(tip "$TMP/home12") vs $TIP_BEFORE"
 [[ "$(ls "$TMP/home12/snapshots" | tr '\n' ' ')" == "$SNAPS_BEFORE" ]] || fail "MAX_RULES=1 restore changed the snapshots"
 
-echo "[8/8] a home with stored tip > 7 and no snapshot, restarted with halt 7, stops at 7 with 7.snap"
+echo "[8/10] a home with stored tip > 7 and no snapshot, restarted with halt 7, stops at 7 with 7.snap"
 HOME_R="$TMP/home_r"
 SNAP_IV=0 start_node "$GNOLAND" "$HOME_R" "$TMP/r-fill.log" 500
 wait_height 9 "fill the block store"
@@ -214,5 +215,25 @@ wait_exit 120
 [[ "$RC" -eq 0 ]] || fail "second halt-7 start exited $RC"
 grep -q "loaded snapshot at height 7," "$LOG" || fail "7.snap from the replay halt did not load"
 grep -q "reached halt height 7 at height 7;" "$LOG" || fail "second start did not stop at 7"
+
+echo "[9/10] --snapshot-interval 0 with halt 4 still leaves a loadable 4.snap (live loop)"
+HOME_Z="$TMP/home_z"
+SNAP_IV=0 start_node "$GNOLAND" "$HOME_Z" "$TMP/z-halt.log" 500 --halt-height 4
+wait_exit 120
+[[ "$RC" -eq 0 ]] || fail "interval-0 halt exited $RC"
+grep -q "reached halt height 4 at height 4;" "$LOG" || fail "interval-0 run did not stop at 4"
+[[ -f "$HOME_Z/snapshots/4.snap" ]] || fail "interval-0 halt left no 4.snap"
+SNAP_IV=0 start_node "$GNOLAND" "$HOME_Z" "$TMP/z-again.log" 500 --halt-height 4
+wait_exit 120
+[[ "$RC" -eq 0 ]] && grep -q "loaded snapshot at height 4," "$LOG" || fail "interval-0 4.snap did not load"
+
+echo "[10/10] a halt snapshot that cannot be written exits non-zero"
+chmod 555 "$HOME_R/snapshots"
+start_node "$GNOLAND" "$HOME_R" "$TMP/r-ro.log" 500 --halt-height 8
+wait_exit 120
+chmod 755 "$HOME_R/snapshots"
+[[ "$RC" -ne 0 ]] || fail "unwritable halt snapshot exited 0"
+grep -q "halt height 8 reached but no halt snapshot: cannot write" "$LOG" || fail "no clear halt-snapshot error"
+[[ ! -f "$HOME_R/snapshots/8.snap" ]] || fail "8.snap written into a read-only directory"
 
 echo "UPGRADE_SCHEDULE_PASS"
